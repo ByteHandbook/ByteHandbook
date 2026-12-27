@@ -2,6 +2,7 @@ import createMDX from '@next/mdx';
 
 const withMDX = createMDX({
   extension: /\.mdx?$/,
+  options: { remarkPlugins: [['remark-gfm']] },
 });
 
 // A project site such as https://user.github.io/repo needs "/repo" as its base path.
