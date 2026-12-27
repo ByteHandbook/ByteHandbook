@@ -9,6 +9,13 @@ export const metadata: Metadata = {
   title: { default: SITE_TITLE, template: `%s — ${SITE_NAME}` },
   description: SITE_DESCRIPTION,
   applicationName: SITE_NAME,
+  keywords: ['computer science', 'technology', 'programming', 'cybersecurity', 'artificial intelligence', 'web development', 'how computers work'],
+  authors: [{ name: 'ByteHandbook Team', url: `${SITE_URL}/authors/bytehandbook-team/` }],
+  creator: SITE_NAME,
+  publisher: SITE_NAME,
+  category: 'technology',
+  robots: { index: true, follow: true, googleBot: { index: true, follow: true, 'max-image-preview': 'large', 'max-snippet': -1, 'max-video-preview': -1 } },
+  alternates: { types: { 'application/rss+xml': `${SITE_URL}/rss.xml`, 'application/feed+json': `${SITE_URL}/feed.json` } },
   verification: {
     google: process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION,
     other: process.env.NEXT_PUBLIC_BING_SITE_VERIFICATION ? { 'msvalidate.01': process.env.NEXT_PUBLIC_BING_SITE_VERIFICATION } : {},
@@ -20,8 +27,11 @@ export const viewport: Viewport = { themeColor: '#c8f169' };
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return <html lang="en"><head>
     <link rel="preconnect" href="https://fonts.googleapis.com"/>
+    <link rel="preconnect" href="https://www.googletagmanager.com"/>
+    <link rel="dns-prefetch" href="https://www.google-analytics.com"/>
     <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous"/>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&amp;family=DM+Sans:wght@400;500;600;700;800&amp;family=Manrope:wght@400;500;600;700;800&amp;display=swap"/>
+    {/* eslint-disable-next-line @next/next/next-script-for-ga */}
     <script async src="https://www.googletagmanager.com/gtag/js?id=G-CN6285NH3B"/>
     <script dangerouslySetInnerHTML={{__html:"window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag('js',new Date());gtag('config','G-CN6285NH3B');"}}/>
   </head><body><Header/>{children}<Footer/></body></html>;

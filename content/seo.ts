@@ -8,6 +8,8 @@ type Options = {
   image?: string;
   absoluteTitle?: boolean;
   type?: 'website' | 'article' | 'profile';
+  keywords?: string[];
+  category?: string;
 };
 
 export const feeds = {
@@ -15,12 +17,18 @@ export const feeds = {
   'application/feed+json': absoluteUrl('/feed.json'),
 };
 
-export function pageMetadata({ title, description, path, image = DEFAULT_IMAGE, absoluteTitle, type = 'website' }: Options): Metadata {
+export function pageMetadata({ title, description, path, image = DEFAULT_IMAGE, absoluteTitle, type = 'website', keywords, category }: Options): Metadata {
   const url = absoluteUrl(path);
   const images = [{ url: image, width: 1200, height: 630, alt: title }];
   return {
     title: absoluteTitle ? { absolute: title } : title,
     description,
+    keywords,
+    category,
+    creator: SITE_NAME,
+    publisher: SITE_NAME,
+    referrer: 'origin-when-cross-origin',
+    formatDetection: { email: false, address: false, telephone: false },
     alternates: { canonical: url, types: feeds },
     robots: { index: true, follow: true, googleBot: { index: true, follow: true, 'max-image-preview': 'large', 'max-snippet': -1, 'max-video-preview': -1 } },
     openGraph: { type, siteName: SITE_NAME, locale: 'en_US', title, description, url, images },
