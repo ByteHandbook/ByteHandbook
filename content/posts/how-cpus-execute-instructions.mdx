@@ -1,0 +1,181 @@
+import { Callout } from '@/components/Callout';
+
+## The machine under every program
+
+Every app you open, every web page you scroll, and every game you play eventually becomes a stream of very small orders given to a processor: add these two numbers, load a value from memory, compare two values, jump somewhere else if the comparison came out a certain way. A modern CPU can carry out billions of these orders per second, yet each individual order is almost embarrassingly simple. The magic of computer architecture is not that any single instruction is clever. The magic is the machinery that keeps millions of simple instructions flowing, in the right order, with the right data, without ever letting the pipeline run dry.
+
+This article walks through that machinery from the ground up. We will follow an instruction through its life — fetch, decode, execute, memory access, and write-back — then look at the two ideas that make modern processors fast: pipelining (with its close cousins, superscalar execution and out-of-order execution) and the cache hierarchy. Along the way we will answer practical questions that matter to working programmers: Why is a cache miss so expensive? Why does the order in which you loop over an array change your program's speed by ten times? And why do clock-speed numbers on a box tell you so little about real performance?
+
+<Callout title="The one-sentence version" tone="green">
+A CPU is a machine that repeatedly fetches an instruction from memory, figures out what it means, performs a tiny operation, and moves on — and almost all of its engineering exists to hide the fact that memory is far slower than the processor itself.
+</Callout>
+
+## Instructions: the vocabulary of the machine
+
+Before a CPU can execute anything, your code has to be translated into its native vocabulary. Compilers turn source code in languages like C, Rust, or Go into machine code: a sequence of binary-encoded instructions defined by an instruction set architecture, or ISA. Intel and AMD desktop processors implement the x86-64 ISA; phones and Apple laptops use ARM64; a growing ecosystem uses RISC-V. The ISA is a contract. It defines the registers (small, fast storage slots inside the CPU), the instruction formats, and the exact effect each instruction has. It does not define how fast anything runs — that is the job of the microarchitecture, the actual circuitry, which changes every generation even when the ISA stays the same.
+
+A typical instruction is made of a few fields packed into bits:
+
+| Field | What it tells the CPU | Example |
+| --- | --- | --- |
+| Opcode | Which operation to perform | ADD, LOAD, JUMP |
+| Destination | Where the result goes | Register R3 |
+| Source operands | Where the inputs come from | Registers R1 and R2, or a memory address |
+| Immediate value | A constant embedded in the instruction | Add the number 42 |
+
+So a line of assembly such as `ADD R3, R1, R2` means "add the values in registers R1 and R2 and put the result in R3." Registers matter enormously: a modern core has dozens of general-purpose registers, each holding 64 bits, and reading one takes effectively no time at all because it sits inside the execution circuitry. Everything else in the memory system exists because registers are so few and so precious.
+
+Consider a tiny C function and the shape of what a compiler makes of it:
+
+```c
+int sum_array(const int *a, int n) {
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        total += a[i];
+    }
+    return total;
+}
+```
+
+Compiled for ARM64, the hot loop becomes roughly four instructions: load an element from memory, add it to the running total, advance the pointer, and branch back if more elements remain. That is the whole program, as far as the hardware is concerned. The rest of this article is about how the CPU chews through loops like that one at billions of iterations per second — and what stops it from doing so.
+
+## The instruction cycle, step by step
+
+Textbooks describe the life of an instruction in five stages. Real processors split these into many more micro-steps, but the five-stage model is the right mental picture.
+
+### 1. Fetch
+
+The CPU keeps a special register called the program counter (PC), which holds the address of the next instruction to execute. During fetch, the CPU reads the instruction bytes at that address from the instruction cache (more on caches shortly) and advances the PC to point at the following instruction. Fetch sounds trivial, but it hides a hard problem: branches. Roughly one in five instructions in typical code is a branch — an if statement, a loop jump, a function call. Until the branch is evaluated, the CPU does not know which instruction comes next. Modern processors solve this with branch prediction, guessing the direction of each branch based on its past behavior, and they guess correctly well over 95 percent of the time. When a guess is wrong, the wrongly fetched instructions are thrown away, which costs a noticeable chunk of cycles. This is why predictable branches are fast and data-dependent, coin-flip branches are slow.
+
+### 2. Decode
+
+The fetched bytes are just bits. Decode circuitry interprets the opcode and operand fields and translates the instruction into internal control signals — or, on x86 processors, into one or more simpler internal operations called micro-operations (micro-ops). A single x86 instruction that loads a value from memory, adds it to a register, and stores it back might crack into three micro-ops. ARM and RISC-V instructions are already simple, so they usually map one-to-one. Decode also reads the source registers so their values are ready for the next stage.
+
+### 3. Execute
+
+Execution is where the actual work happens, in units such as:
+
+- **ALUs (arithmetic logic units)** for integer addition, subtraction, comparison, and bit operations.
+- **Floating-point and vector units** for decimal math and SIMD operations that process 4, 8, or 16 values at once.
+- **Load/store units** that compute memory addresses and talk to the cache.
+- **Branch units** that resolve jumps and check the branch predictor's guess.
+
+A modern performance core might have four or more ALUs, two or three load/store units, and several vector units, all working in parallel on different instructions. An individual addition takes a single clock cycle — at 4 GHz, about a quarter of a nanosecond. A multiplication takes a few cycles, a division takes dozens, and a square root takes longer still. Latency (how long one operation takes) and throughput (how many can start per cycle) are different things, and both matter.
+
+### 4. Memory access
+
+If the instruction loads or stores data, it goes to the data cache. A hit in the fastest cache (L1) delivers data in about 4 cycles. A miss sends the request down the hierarchy, and the instruction — and everything depending on it — waits. This stage is where most real-world performance is won and lost, so we will give the cache hierarchy its own full section below.
+
+### 5. Write-back
+
+Finally, the result is written into the destination register, making it available to later instructions. At that point the instruction retires: its effects become permanent and visible to the program. Retirement happens in the original program order, even though — as we are about to see — execution itself often does not.
+
+![Illustration of a CPU core with glowing data pathways flowing from layered cache memory blocks into the processor](/images/how-cpus-execute-instructions.jpg)
+
+## Pipelining: the assembly line
+
+If the CPU finished one instruction completely before starting the next, most of its circuitry would sit idle most of the time. Pipelining fixes this the same way a factory assembly line does: while one instruction is executing, the next is being decoded and the one after that is being fetched. With a five-stage pipeline, up to five instructions are in flight at once, and in the ideal case one instruction completes every clock cycle even though each instruction still takes five cycles from start to finish.
+
+Real pipelines are deeper — 14 to 20 stages is common in high-performance cores — because splitting work into smaller steps lets the clock tick faster. But depth has a price. The pipeline only flows smoothly when each stage's work is independent, and three kinds of hazards break that independence:
+
+| Hazard | What goes wrong | Typical fix |
+| --- | --- | --- |
+| Data hazard | An instruction needs a result that is not ready yet | Forwarding paths, or stalling |
+| Control hazard | A branch changes what should be fetched next | Branch prediction |
+| Structural hazard | Two instructions want the same unit at once | More units, or stalling |
+
+A stall is a bubble: a cycle where some stage does nothing useful. A CPU running at 4 GHz that stalls half the time delivers the throughput of a 2 GHz CPU with no stalls, which is one reason raw gigahertz is such a poor measure of speed.
+
+## Superscalar and out-of-order execution
+
+Pipelining completes at most one instruction per cycle. Superscalar designs go further, fetching and decoding several instructions per cycle — four to eight in current flagship cores — and dispatching them to parallel execution units. In theory, a 4 GHz core that retires six instructions per cycle could execute 24 billion instructions per second. In practice, real code rarely offers that much independent work in a row, because instructions depend on each other's results.
+
+Out-of-order execution attacks exactly that problem. Instead of executing instructions strictly in program order, the core looks ahead across a window of a few hundred instructions, finds the ones whose inputs are ready, and executes those first — even if an earlier instruction is still waiting on a slow memory load. Results are held in a reorder buffer and retired in order, so the program sees exactly the behavior it expected; only the timing changes. This is the single most important performance idea in modern CPU design, and it is why a cache miss does not always stop the world: the core can often find other useful work to do while the data travels back from memory. But the window is finite. Fill it with instructions that all depend on one missing value, and the pipeline drains and stalls.
+
+<Callout title="Why dependencies rule everything" tone="orange">
+A chain like `total += a[i]` in a loop forces each addition to wait for the previous one. The CPU cannot parallelize a true dependency chain, no matter how many ALUs it has. Splitting the sum into several partial totals is a classic optimization precisely because it breaks the chain and gives out-of-order hardware independent work to overlap.
+</Callout>
+
+## The cache hierarchy: hiding the memory wall
+
+Here is the central tension of computer architecture. A CPU core can do useful work every quarter of a nanosecond. Main memory (DRAM) takes roughly 80 to 100 nanoseconds to deliver a value — about 300 clock cycles. If every load waited on DRAM, the processor would spend over 99 percent of its life idle. Caches exist to bridge that gap, exploiting two patterns in how programs use memory:
+
+- **Temporal locality:** data used recently is likely to be used again soon (loop variables, hot objects).
+- **Spatial locality:** data near recently used data is likely to be used soon (the next elements of an array).
+
+A cache is a small, fast memory that keeps copies of recently used chunks of RAM. Chunks move in fixed-size blocks called cache lines, almost always 64 bytes. When you read a single 4-byte integer, the hardware fetches the surrounding 64 bytes — sixteen integers — because spatial locality says you will probably want the neighbors next. The hierarchy looks like this (figures are typical for a modern desktop core; exact numbers vary by model):
+
+| Level | Typical size | Typical latency | Shared by |
+| --- | --- | --- | --- |
+| Registers | ~1 KB total | 0 cycles | One core |
+| L1 cache | 32–64 KB | ~4 cycles | One core |
+| L2 cache | 256 KB – 2 MB | ~12–16 cycles | One core |
+| L3 cache | 8–64 MB | ~40–50 cycles | All cores on the chip |
+| Main memory (DRAM) | 8–64 GB | ~200–300 cycles | Whole system |
+| SSD storage | 256 GB – 4 TB | ~100,000+ cycles | Whole system |
+
+Each level is bigger and slower than the one before. The genius of the design is that hit rates are high: in well-behaved code, 95 percent or more of accesses hit in L1 or L2, so the average access feels almost as fast as L1 even though DRAM is 75 times slower.
+
+### How a cache decides what to keep
+
+A cache cannot hold everything, so it needs rules. Each cache line is tagged with the address it came from. When the CPU requests an address, the cache checks whether a line with a matching tag is present: a hit returns data immediately; a miss fetches the line from the next level, possibly evicting another line to make room. Most caches are set-associative, meaning each address can live in a small set of possible slots (8 or 16 ways is common), which balances flexibility against lookup speed. Eviction policies approximate least-recently-used, betting that the line untouched for longest is the safest to discard.
+
+Two more mechanisms deserve mention. Hardware prefetchers watch your access patterns and fetch lines before you ask — streaming through an array triggers aggressive prefetching that can hide DRAM latency almost completely. And cache coherence protocols keep multiple cores' caches consistent, so when one core writes a value, other cores do not keep reading a stale copy. Coherence is essential for correctness, but it has a sharp edge: if two cores repeatedly write to different variables that happen to share one 64-byte cache line, the line ping-pongs between them. This false sharing can slow a multithreaded program by an order of magnitude, and the fix is often as simple as padding the variables apart.
+
+## What this means for your code
+
+You do not need to write assembly to benefit from understanding the machine. A few habits consistently pay off:
+
+1. **Prefer contiguous data.** Arrays of structs that are scanned in order stream through cache beautifully. Linked lists chase pointers to scattered addresses, missing the cache at nearly every node. This is the biggest reason arrays so often beat linked lists in benchmarks, even for insertions in the middle.
+2. **Loop in memory order.** In languages like C, JavaScript, and Python (with NumPy), a two-dimensional array is stored row by row. Traversing row-first touches memory sequentially; column-first jumps by a full row each step and can be 10 to 50 times slower on large matrices.
+3. **Keep hot data small.** If a loop only needs two fields of a large object, a separate compact array of just those fields (a structure-of-arrays layout) fits far more useful data per cache line.
+4. **Make branches predictable.** Sorting data before a branch-heavy loop, or replacing branches with arithmetic where sensible, helps the predictor and avoids pipeline flushes.
+5. **Respect the dependency chain.** Accumulating into one variable serializes a loop. Multiple accumulators, or letting the compiler vectorize, unlocks the parallel units you already paid for.
+
+None of this means micro-optimizing everything. It means that when a profiler points at a hot loop, you will know which knobs exist: fewer cache misses, fewer mispredicted branches, shorter dependency chains, and more independent work per cycle.
+
+<Callout title="A quick experiment you can run" tone="green">
+Time a loop that sums a large array of integers, then time the same loop stepping through the array with a stride of 16 elements (64 bytes), touching the same number of elements. The strided version defeats spatial locality and prefetching, and on most machines it runs several times slower per element — the cache hierarchy, made visible with ten lines of code.
+</Callout>
+
+## Clock speed, cores, and the limits of parallelism
+
+For decades, performance grew by raising clock frequency, until power and heat put a ceiling around 3 to 5 GHz for mainstream parts. The industry's answer was more cores: multiple independent pipelines on one chip, each with its own L1 and L2 caches, sharing L3 and memory. Multicore helps only when work can be split into independent pieces, and Amdahl's law puts a hard cap on the benefit — if 10 percent of a program is inherently serial, no number of cores can speed it up more than tenfold. Meanwhile, specialized units keep multiplying inside each core: vector engines for media and AI math, matrix units, and media codecs. The modern CPU is less a single calculator than a small city of cooperating specialists, coordinated by fetch, decode, and retirement logic that still honors the simple five-stage story we started with.
+
+## Frequently asked questions
+
+### What is the difference between a CPU core and a thread?
+
+A core is physical hardware: fetch units, ALUs, caches. A hardware thread (such as Intel Hyper-Threading or AMD SMT) is a second set of architectural state — registers and program counter — sharing one core's execution units. When one thread stalls on memory, the other can use the idle units. Two threads per core typically add 20 to 30 percent throughput, not double.
+
+### Why do programs run slower the first time?
+
+Cold caches, branch predictors that have not learned your branches yet, just-in-time compilers that have not optimized hot code, and pages that must be loaded from storage all conspire against the first run. Benchmarks therefore always warm up before measuring.
+
+### Is a bigger cache always better?
+
+Mostly, but with diminishing returns and real costs: larger caches are slower to search, consume die area and power, and help only if your working set actually fits. The jump from L2 to a large L3 matters most for workloads whose data is too big for L2 but reused often — databases and games are classic examples.
+
+### What does "instructions per cycle" (IPC) mean?
+
+IPC measures how many instructions a core retires per clock cycle on real code. A wide, out-of-order core might sustain an IPC of 2 to 4 on general-purpose software. Performance is roughly frequency multiplied by IPC, which is why a newer 3.5 GHz core can beat an older 4.5 GHz one.
+
+### Do I need to think about all this as a web developer?
+
+At the level of everyday features, no — but the same principles explain why database indexes help, why CDN edge caches cut latency, and why batching requests beats chatty ones. Locality is a universal idea; the CPU is just where it bites hardest.
+
+## Conclusion
+
+A CPU executes instructions through a beautifully layered set of tricks. The instruction cycle — fetch, decode, execute, memory access, write-back — defines the contract. Pipelining overlaps those stages; superscalar width and out-of-order execution find parallel work inside ordinary sequential code; branch prediction keeps the front of the machine fed; and the cache hierarchy hides a memory system that would otherwise leave the core idle 99 percent of the time. None of these ideas changed what programs mean. All of them changed how fast meaning happens.
+
+The practical takeaway is encouraging: you do not need to outsmart the hardware, only to cooperate with it. Sequential access, compact hot data, predictable control flow, and independent work are the shapes of code the machine was built to run. Write code in those shapes, and billions of instructions per second stop being a marketing number and start being your program's actual speed.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the low-level ideas in this article:
+
+- [Number Base Converter](https://meridianparagon.com/number-base-converter) — convert values between binary, decimal, and hexadecimal while exploring how instructions and addresses are encoded.
+- [Binary Hex Text Converter](https://meridianparagon.com/binary-hex-text-converter) — translate text to and from binary and hex to see exactly what bytes a machine stores.
+- [Text to Binary Converter](https://meridianparagon.com/text-to-binary-converter) — turn any string into its binary representation, one byte at a time.
+- [Data Size Converter](https://meridianparagon.com/data-size-converter) — convert between bytes, kilobytes, megabytes, and gigabytes when comparing cache and memory sizes.
+- [Unicode ASCII Converter](https://meridianparagon.com/unicode-ascii-converter) — look up the numeric codes behind characters, the same codes your CPU loads and compares.

@@ -1,0 +1,157 @@
+import { Callout } from '@/components/Callout';
+
+## The polite fiction of doing everything at once
+
+Your computer is lying to you, kindly and constantly. As you read this sentence, your machine may be playing music, syncing files, indexing documents, checking for updates, rendering a browser tab, and waiting for your next keystroke. It feels simultaneous. On a single processor core, it is not. At any instant, one stream of instructions owns the core, and everything else is paused, frozen mid-thought, waiting its turn. The operating system switches between these streams thousands of times per second, fast enough that the illusion of parallelism holds.
+
+That switching, and the policy that decides who runs next and for how long, is process scheduling. It is one of the oldest and most consequential jobs in computing. A good scheduler makes a machine feel responsive under load, shares resources fairly between competing programs, keeps audio smooth, and still finishes heavy computation quickly. A bad scheduler makes the same hardware feel broken: the mouse stutters, video drops frames, and a background task somehow starves the application you are actually looking at. Scheduling is where abstract computer science meets the felt experience of using a machine, and it is inseparable from the other great illusion the operating system maintains — virtual memory, which gives every process the impression of a large, private, contiguous address space.
+
+This article explains how modern operating systems schedule processes and threads, what time slices and priorities really mean, how classic algorithms evolved into the schedulers inside Linux, Windows, and macOS, and how virtual memory interacts with scheduling to determine whether a system glides or thrashes. Whether you write software, administer servers, or simply want to know why your laptop fans spin up when a browser tab misbehaves, these are the mechanisms underneath.
+
+<Callout title="The one-sentence version" tone="green">
+  A scheduler repeatedly picks the next runnable thread, lets it run for a short time slice, and switches context so quickly that dozens of programs appear to run at once — while virtual memory gives each of them a private illusion of memory to run in.
+</Callout>
+
+## Processes, threads, and what the scheduler actually schedules
+
+A process is a program in execution, together with its private resources: an address space, open files, permissions, and at least one thread of execution. A thread is the schedulable unit — a sequence of instructions with its own stack, registers, and program counter, sharing the process's memory with its sibling threads. When people say the scheduler runs a process, they usually mean it runs one of that process's threads. A browser with fifty threads can occupy several cores at once; a single-threaded script can occupy only one, no matter how many cores sit idle.
+
+At any moment, each thread is in one of a small set of states. It is running on a core, runnable and waiting in a queue, or blocked waiting for something — disk input, network data, a lock, a timer, or user input. Blocked threads consume no processor time, which is why a machine can host hundreds of processes without slowing to a crawl: most of them, most of the time, are asleep. The scheduler's real problem is choosing among the runnable ones, which may number far fewer than the total processes but still far more than the available cores.
+
+| State | Meaning | Consumes CPU? |
+| --- | --- | --- |
+| Running | Executing on a core right now | Yes |
+| Runnable (ready) | Could run, waiting for a core | No, but competing |
+| Blocked (waiting) | Waiting for I/O, a lock, or an event | No |
+| Sleeping | Blocked on a timer | No |
+| Zombie / terminated | Finished, awaiting cleanup by parent | No |
+
+The transition between threads is a context switch. The kernel saves the outgoing thread's registers and program counter into a data structure, restores the incoming thread's saved state, possibly switches the memory map, and resumes execution exactly where that thread left off. A context switch itself takes on the order of a microsecond or a few, which sounds free until you count the indirect costs: the new thread's data is not in the processor caches, its translations may not be in the translation lookaside buffer, and the branch predictor has been trained on somebody else's code. Switching too often wastes real work; switching too rarely makes the system feel unresponsive. That tension shapes everything that follows.
+
+## Time slices: how long is a turn?
+
+In a preemptive multitasking system — which describes every mainstream operating system today — a running thread does not decide when to stop. The kernel sets a timer, and when the thread's time slice, also called a quantum, expires, an interrupt fires and the scheduler reconsiders. The thread may be allowed to continue if nothing more deserving is waiting, or it may be moved back to a run queue while another thread takes the core. Preemption is what prevents one greedy or buggy program from freezing the whole machine, the fate of older cooperative systems where a program that never yielded could lock up the desktop.
+
+Choosing the length of a slice is a balancing act. Very short slices, say one millisecond, give snappy responsiveness and fine-grained fairness, but context-switch overhead and cache disruption eat a growing share of total throughput. Very long slices, say one hundred milliseconds, maximize throughput for computation-bound work but make interactive programs feel laggy, because a keystroke handler might wait behind a long-running thread. Modern systems adapt: interactive threads that wake frequently and block quickly are recognized and favored, while CPU-bound threads receive longer, less frequent turns. Typical effective slices fall in the range of a few milliseconds to a few tens of milliseconds, adjusted dynamically by load and policy.
+
+It helps to distinguish two kinds of work. CPU-bound threads want long, uninterrupted stretches to crunch numbers. I/O-bound threads run briefly, issue a request, and block; their performance depends on waking up promptly when data arrives, not on long slices. A scheduler that treats both identically will disappoint both. Much of scheduler design is really workload classification: inferring, from recent behavior, whether a thread is interactive, batch, or something in between, and treating it accordingly without requiring the programmer to declare it.
+
+<Callout title="Why your music does not skip" tone="orange">
+  Audio playback needs a small buffer refilled every few milliseconds. If the scheduler made the audio thread wait behind a long computation, you would hear gaps. Operating systems therefore boost threads that wake regularly and block quickly, so latency-sensitive work jumps the queue without needing special privileges.
+</Callout>
+
+## The classic algorithms, and what they teach
+
+Textbooks introduce scheduling through a family of simple algorithms. Real systems rarely use any of them in pure form, but each isolates a trade-off that still matters.
+
+First-come, first-served runs threads in arrival order until they finish or block. It is simple and fair in one sense, yet a single long job at the front delays every short job behind it — the convoy effect, familiar to anyone stuck behind a slow truck on a two-lane road. Shortest job first minimizes average waiting time, which is mathematically optimal when runtimes are known, but runtimes are almost never known in advance, and long jobs can starve indefinitely. Round robin gives each runnable thread an equal slice in rotation; it is fair and responsive, but it treats a text editor and a video encoder as equals, which users rarely want.
+
+Priority scheduling assigns each thread a rank and always runs the highest-ranked runnable thread. That matches human intent — the foreground application matters more than a background indexer — but it introduces starvation: a steady stream of high-priority work can postpone low-priority work forever. The classic remedy is aging, gradually raising the effective priority of threads that have waited a long time until they finally run. Multilevel feedback queues combine these ideas: threads move between queues of different priorities based on their behavior, so interactive threads that block quickly stay near the top while CPU hogs sink. For decades, variants of the multilevel feedback queue were the backbone of Unix and Windows scheduling, and their behavioral logic — reward threads that yield, demote threads that consume — still echoes in modern designs.
+
+| Algorithm | Strength | Weakness |
+| --- | --- | --- |
+| First-come, first-served | Simple, predictable | Convoy effect, poor responsiveness |
+| Shortest job first | Minimal average wait | Needs runtimes, starves long jobs |
+| Round robin | Fair, responsive | Ignores importance |
+| Priority | Matches user intent | Starvation without aging |
+| Multilevel feedback queue | Adapts to behavior | Complex to tune |
+
+## Priorities, niceness, and fairness in real systems
+
+Modern schedulers moved beyond fixed priorities toward proportional fairness: each thread should receive a share of the processor proportional to its weight, measured over time. The Linux Completely Fair Scheduler, introduced in 2007 and used for well over a decade, embodied this idea elegantly. It tracked a virtual runtime for each thread — how much processor time it had received, adjusted by its weight — and always ran the thread with the smallest virtual runtime. Threads that had received less than their fair share went first; threads that had hogged the core waited. A red-black tree kept the run queue ordered efficiently, and the result was a system that behaved well across an enormous range of workloads without manual tuning. Linux has since adopted a newer scheduling core, EEVDF, which refines the fairness model with explicit attention to latency: threads that deserve service soonest, based on their virtual deadlines, run first. The philosophy remains the same — fairness measured continuously, not priority granted statically.
+
+On Unix-like systems, users influence weight through the nice value, a number from −20, the highest priority, to 19, the lowest. The name is literal: a process with a high nice value is being nice to others, accepting a smaller share. Only privileged users can decrease niceness to claim more than the default share, which prevents a free-for-all. Windows uses a different vocabulary of priority classes and dynamic boosts, temporarily raising the priority of threads that wake from waiting on input or I/O so the foreground application responds crisply, then letting the boost decay. macOS and iOS organize work into quality-of-service classes — user-interactive, user-initiated, utility, background — and let the system balance responsiveness against battery life, even steering background work to efficiency cores on Apple silicon.
+
+Real-time scheduling sits apart from all of this. Some tasks — audio processing, industrial control, robotics, telecommunications — have deadlines where late is equivalent to wrong. Operating systems offer real-time policies, such as FIFO and round-robin within a fixed priority range, where a real-time thread preempts ordinary work and runs until it blocks or yields. Used carefully, this guarantees the low latency those tasks need. Used carelessly, a real-time thread that never blocks can starve the entire system, including the tools you would use to kill it. The power is real, and so is the footgun.
+
+```text
+# On Linux, inspect scheduling for a process
+ps -o pid,ni,pri,cls,comm -p <pid>
+
+# Start a background job being nice to others
+nice -n 10 ./heavy-computation
+
+# Adjust a running process (higher nice = smaller share)
+renice +5 -p <pid>
+```
+
+## Multicore scheduling: more cores, new problems
+
+Everything so far assumed one core. Modern processors offer many cores, often of two kinds: performance cores for demanding work and efficiency cores for background tasks. The scheduler must now decide not only who runs next, but where. Keeping a thread on the same core preserves its cache warmth, a property called affinity, but rigid affinity can leave one core overloaded while another idles. Schedulers therefore balance load periodically, migrating threads from busy cores to idle ones, while trying not to migrate so eagerly that caches are constantly cold. Simultaneous multithreading, where one physical core presents two logical processors, adds another wrinkle: two threads sharing a core also share its execution units, so pairing two heavy threads on sibling logical processors yields less than pairing each with a light one. Good schedulers understand the topology — which cores share caches, which are fast, which are efficient — and place work accordingly. On a laptop, this placement is also an energy decision: finishing a burst quickly on a performance core and returning to sleep can use less total energy than dawdling on an efficiency core, a race-to-idle effect that makes scheduling part of power management.
+
+![A CPU core surrounded by queued process blocks and layered memory pages, illustrating operating system scheduling and virtual memory](/images/how-operating-systems-schedule-processes.jpg)
+
+## Virtual memory: the other great illusion
+
+Scheduling shares the processor in time. Virtual memory shares physical memory in space, and the two systems constantly interact. Each process sees a virtual address space — on a 64-bit system, an astronomically large range of addresses — that the hardware and kernel translate to physical memory through page tables. Memory is managed in pages, typically four kilobytes, sometimes larger for efficiency. A process's pages may be scattered across physical RAM, shared with other processes, backed by a file, or not present at all until touched. This indirection buys three things: isolation, so one process cannot read or corrupt another's memory; flexibility, so programs need not be loaded at fixed addresses; and overcommitment, so the sum of virtual memory promised can exceed physical RAM, because not every promised page is used at once.
+
+When a thread touches a page that is not currently in RAM, the processor raises a page fault and the kernel steps in. A minor fault is cheap: the page exists in memory, perhaps shared or cached, and only the mapping needs fixing. A major fault requires reading from disk or decompressing a swapped page, which takes orders of magnitude longer. During that wait, the thread blocks, and the scheduler runs something else. This is the partnership at work: virtual memory creates waits, and scheduling fills them with useful work. A system with fast storage and enough RAM faults rarely and feels effortless. A system short on RAM faults constantly, and the scheduler spends its time switching between threads that are all waiting for pages — the pathological state called thrashing, where the machine is busy everywhere and accomplishing nothing.
+
+| Concept | What it does | Why it matters |
+| --- | --- | --- |
+| Page table | Maps virtual pages to physical frames | Isolation and flexible placement |
+| Page fault | Signals a missing or protected page | Triggers loading, copy-on-write, or errors |
+| TLB | Caches recent translations in hardware | Makes translation nearly free |
+| Swap | Stores evicted pages on disk | Extends memory, at high latency cost |
+| Copy-on-write | Shares pages until one side writes | Makes process creation cheap |
+| Memory compression | Compresses idle pages in RAM | Avoids disk swaps on modern systems |
+
+Several elegant mechanisms hide inside this design. Copy-on-write lets a parent process fork a child without copying its memory: both share pages read-only until one writes, at which point only the written page is duplicated. Demand paging loads program code and data only when first touched, so starting a large application reads just the pages it actually uses. Memory-mapped files let a process treat a file as memory, with the kernel paging content in and out behind the scenes. Shared libraries are mapped into many processes but stored once in RAM. When memory runs short, the kernel reclaims pages — dropping clean file cache first, compressing or swapping anonymous pages if necessary — guided by estimates of which pages will be needed again soonest. On phones, where swap to flash is limited, the system instead terminates background applications under memory pressure, expecting them to save state and restart invisibly. Every one of these decisions affects which threads are runnable, which are blocked on faults, and therefore what the scheduler can do.
+
+## When scheduling and memory collide
+
+The deepest performance problems usually live at the intersection. Consider a server whose working set slightly exceeds RAM. Threads fault, block, and wake to fault again; the run queue churns; context switches multiply; caches stay cold; throughput collapses even though the processor looks busy. Adding processor cores makes it worse, because more threads fault concurrently. The fix is memory, or a smaller working set, not more scheduling cleverness. Conversely, a machine with abundant RAM but a single hot lock can show the same symptoms for a different reason: threads wake, contend for the lock, and block again, spending their slices on synchronization rather than work. Experienced performance engineers therefore read scheduling and memory statistics together — run-queue length, context-switch rate, page-fault rate, swap activity — because each tells only half the story.
+
+Containers and cloud systems add another layer. Control groups, or cgroups, let administrators cap or weight the processor and memory available to a group of processes, so one tenant's batch job cannot starve another's web service on the same host. CPU quotas can throttle a container that exceeds its allowance, pausing its threads for the remainder of a period even while cores idle — a behavior that surprises people who see high latency alongside low host utilization. Memory limits trigger the out-of-memory killer within the container when exceeded. In effect, the scheduler now operates hierarchically: fairness between groups first, then fairness between threads within each group. The principles are the same ones from the textbook, applied recursively.
+
+<Callout title="Thrashing is a memory problem wearing a CPU costume" tone="green">
+  When every thread blocks on page faults, the processor can look busy while useful throughput collapses. Before tuning priorities or adding cores, check fault rates and swap activity — the cure is usually more memory or a smaller working set.
+</Callout>
+
+## What this means for the software you write
+
+You do not need to write a scheduler to benefit from understanding one. A few practical consequences follow directly. First, threads are not free: thousands of runnable threads mean constant switching and cold caches, which is why event-driven designs and thread pools sized near the core count outperform thread-per-connection designs at scale. Second, blocking matters: a thread that blocks on I/O frees its core, so overlapping I/O with computation — asynchronously or with a modest pool — is the fundamental way to keep a machine busy. Third, priorities are a blunt instrument: raising your application's priority may help it and hurt everything else, including the system services it depends on, so prefer fixing the algorithmic problem. Fourth, memory locality is performance: data structures that fit in cache and pages that stay resident beat clever instruction sequences that fault. Finally, measure before tuning. Tools that report context switches, run-queue latency, and page faults will tell you whether your bottleneck is scheduling, memory, locking, or simply too much work for the hardware.
+
+- Keep runnable thread counts near the number of cores for CPU-bound work.
+- Use asynchronous I/O or bounded pools instead of blocking thousands of threads.
+- Treat real-time priority as a specialized tool, not a performance knob.
+- Watch page faults and swap alongside CPU use when diagnosing slowness.
+- In containers, check CPU quotas and memory limits before blaming the host.
+
+## Frequently asked questions
+
+### What is the difference between a process and a thread?
+
+A process owns resources such as an address space and open files; a thread is a stream of execution within a process, with its own stack and registers. Schedulers schedule threads. Threads of the same process share memory, which makes communication cheap but requires synchronization to avoid data races.
+
+### How long is a typical time slice?
+
+It varies by system and load, from about a millisecond to a few tens of milliseconds. Modern schedulers adjust dynamically, favoring interactive threads that wake and block quickly while giving CPU-bound threads longer, less frequent turns to protect throughput.
+
+### What happens during a context switch?
+
+The kernel saves the outgoing thread's registers and program counter, selects the next thread, restores its state, and switches memory mappings if the process changes. The direct cost is small, but cache and translation warm-up make frequent switching expensive in practice.
+
+### Why does my computer slow down when memory is full?
+
+When RAM fills, the kernel reclaims pages by compressing or swapping them to disk. Threads then block on major page faults, waiting for storage instead of computing. In the extreme, thrashing means the system spends nearly all its time moving pages rather than doing work.
+
+### Can I make a program faster by raising its priority?
+
+Only if it is competing for the processor with other runnable work, and only at their expense. Priority does not create capacity. If your program is slow while cores sit idle, the bottleneck is elsewhere — I/O, locking, memory faults, or a container CPU quota.
+
+## Conclusion
+
+An operating system is, at heart, a manager of scarcity and a manufacturer of illusions. Scheduling slices one processor into the appearance of many; virtual memory stretches finite RAM into private, roomy address spaces; and the two cooperate so that while one thread waits for a page or a packet, another is always ready to use the core. The algorithms have grown sophisticated — fairness measured in virtual runtime, deadlines tracked explicitly, work steered between performance and efficiency cores, quotas enforced hierarchically in containers — but the goal has not changed since the first time-sharing systems: keep the machine busy, keep it responsive, and keep it fair.
+
+Once you see the machinery, everyday mysteries dissolve. The stuttering mouse, the fan that spins for a background tab, the server that collapses under memory pressure, the container throttled on an idle host — each is a scheduling or memory decision made visible. Understanding those decisions is the difference between guessing at performance and engineering it.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy companions when you are building and testing systems software:
+
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — create unique identifiers for processes, sessions, and distributed records.
+- [Random String Generator](https://meridianparagon.com/random-string-generator) — generate test data, tokens, and sample inputs in seconds.
+- [Password Generator](https://meridianparagon.com/password-generator) — produce strong credentials for servers and admin accounts.
+- [QR Code Generator](https://meridianparagon.com/qr-code-generator) — turn links and configuration text into scannable codes.
+- [Barcode Generator](https://meridianparagon.com/barcode-generator) — create barcodes for asset labels and inventory tracking.

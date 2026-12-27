@@ -1,0 +1,163 @@
+import { Callout } from '@/components/Callout';
+
+## The difference between a library and a pile of books
+
+Imagine a library with ten million books and no catalog. Finding one title means walking every shelf, reading every spine, until you stumble on it. Now imagine the same library with a card catalog: a few drawers of alphabetized cards, each pointing to a shelf. You check a handful of cards, walk straight to the right shelf, and pick up the book. The books did not change. The building did not change. Only the existence of an organized shortcut changed a day-long search into a minute-long one.
+
+A database index is that card catalog. It is an auxiliary data structure that a database maintains alongside your table so that finding rows does not require reading every row. The effect is not incremental. On a large table, the right index routinely turns a query that scans a hundred million rows into one that touches a few dozen pages — the difference between a report that times out and a page that loads before your finger leaves the mouse. Yet indexes are also widely misunderstood: added superstitiously to every column, blamed for slow writes, or missing exactly where they are needed. This guide explains how indexes actually work under the hood, why the B-tree dominates their design, and how to reason about them like the engineers who built the database.
+
+## The problem: sequential scans and the cost of looking
+
+Without an index, a database answering a question such as "find the customer with this email address" has one option: a sequential scan, reading the table row by row and testing each one. For a table of a thousand rows, that is nothing. For a table of a hundred million rows, it means reading gigabytes from storage, evicting useful data from memory caches, and competing with every other query for disk bandwidth — all to return a single row.
+
+The mathematics is unforgiving. A scan costs time proportional to the size of the table, written as O(n). Double the table and the query takes twice as long. That growth pattern is survivable for a hobby project and fatal for a growing business, because the query that took a second at launch takes a minute a year later, with no code change to blame. Indexes change the shape of that curve. A well-indexed lookup grows with the logarithm of the table size, O(log n), which means going from a million rows to a billion rows adds only a few extra steps. That single fact — logarithmic instead of linear growth — is the entire economic case for indexes.
+
+<Callout title="An index is a trade, not a free upgrade" tone="orange">
+  Every index speeds up some reads while slowing down writes and consuming storage, because the database must update the index on every insert, update, and delete. The skill is not adding indexes everywhere; it is choosing the few that match your real query patterns and removing the rest.
+</Callout>
+
+## What an index actually contains
+
+Strip away the implementation details and an index is a sorted list of keys with pointers. For an index on a customer's email column, each entry holds an email address and a reference to where the full row lives in the table — in PostgreSQL, a tuple identifier naming the page and offset; in InnoDB, the primary key value. Because the entries are kept sorted, the database can binary-search them: compare against the middle, discard half, repeat. Sorting is what converts searching from reading everything into reading almost nothing.
+
+Two consequences follow immediately. First, an index only helps queries that filter, join, or sort by the indexed columns in a way that respects that order. An index on last name does nothing for a search by first name, just as a phone book sorted by surname cannot find everyone named James. Second, the index is redundant data. It duplicates a slice of your table in a different order, which is precisely why it costs storage and write time. You are paying disk and maintenance to buy speed, and like any purchase, it should be deliberate.
+
+## Why the B-tree won
+
+The dominant index structure in relational databases — PostgreSQL, MySQL, Oracle, SQL Server, SQLite — is the B-tree, or more precisely its close relative the B+tree. Invented in 1970 by Rudolf Bayer and Edward McCreight, it was designed for exactly the constraint databases live under: data too large for memory, stored on devices that read in blocks.
+
+A B-tree is a balanced tree in which each node holds many keys, not just one. A node typically fills a database page of four to sixteen kilobytes and may contain hundreds of keys, each with a pointer to a child node covering a range of values. Because each node fans out so widely, the tree stays remarkably shallow. With a fan-out of a few hundred, three levels can address tens of millions of entries, and four levels reach into the billions. A lookup descends from the root, choosing the right child at each level, and arrives at the leaf in three or four page reads — and the upper levels are almost always cached in memory, so the real cost is often a single disk access.
+
+Balance is the other half of the design. The tree maintains the invariant that every leaf sits at the same depth, splitting nodes as they fill and merging them as they empty. That guarantee means no unlucky key is buried deeper than any other; performance is predictable, which matters as much as raw speed when you are promising users a response time. In a B+tree, all actual entries live in the leaves, and the leaves are linked in order, so a range query — all orders placed last week, all names between "M" and "P" — can find its starting point with a descent and then simply walk sideways through the leaves.
+
+```text
+                        [  M  |  T  ]
+                       /      |       \
+              [D | H]     [P | R]     [W | Y]
+              /  |  \     /  |  \     /  |  \
+           leaves hold the sorted entries, linked left to right
+```
+
+## A lookup, step by step
+
+Consider a table of fifty million users and this query:
+
+```sql
+SELECT id, name, created_at
+FROM users
+WHERE email = 'ada-at-example-dot-com';
+```
+
+With an index on email, the database descends the tree: the root node narrows the search to one of a few hundred ranges, the next level narrows again, and within about three steps it reaches the leaf containing that email address, or confirms it does not exist. It then follows the pointer to the table page and fetches the row. Total work: a handful of page reads, independent of whether the table holds fifty million rows or five hundred million.
+
+Without the index, the same query reads all fifty million rows. On fast storage that might take several seconds; under load, with the table competing for cache, it can take far longer and slow every other query in the process. This is why a missing index is one of the most common causes of a production database suddenly falling over as data grows: the query plan was always a scan, but the scan only became expensive once the table got big.
+
+![Illustration of a glowing B-tree structure above organized data rows, with one highlighted search path to a single record](/images/how-database-indexes-work.jpg)
+
+## Composite indexes and the leftmost prefix rule
+
+Real queries rarely filter on one column. A common pattern might look up orders by customer and date, or products by category and price. A composite index covers several columns at once, sorting entries by the first column, then the second within equal values of the first, and so on — exactly like a phone book sorted by surname, then first name.
+
+That ordering creates the leftmost prefix rule: the index can be used efficiently for queries that constrain a prefix of its columns, in order. An index on (customer_id, created_at) serves a lookup by customer alone, and a lookup by customer and date range beautifully, but a lookup by date alone cannot use it, because dates are only sorted within each customer, not across the whole index. Column order in a composite index is therefore a design decision, not an afterthought. As a rule of thumb, equality columns come first, then the range or sorting column, because once a range condition is applied, later columns can no longer narrow the search in the same way.
+
+<Callout title="One good composite index beats three single ones" tone="green">
+  If your application constantly filters by customer and sorts by date, a single index on (customer_id, created_at) serves the filter, the sort, and customer-only lookups — while costing less to maintain than separate indexes on each column. Design indexes around queries, not around columns.
+</Callout>
+
+## Covering indexes: answering from the catalog alone
+
+Sometimes the index contains everything a query needs. If a query asks only for columns present in the index, the database can answer entirely from the index structure and never visit the table at all. PostgreSQL calls this an index-only scan; other systems describe it as a covering index. The saving is significant because the table visit is often the most expensive step, involving a random page read per row.
+
+You can deliberately widen an index to cover a frequent query, adding extra columns that are stored in the leaves but do not participate in ordering. The trade is the usual one: a larger index, slower writes, in exchange for reads that never touch the table. For a hot query executed thousands of times per second — a session lookup, a permissions check — that trade is frequently worth it. For an occasional report, it is not.
+
+## The other index families
+
+The B-tree is the default, but databases offer specialized structures for specialized questions.
+
+| Index type | Best for | How it works |
+| --- | --- | --- |
+| B-tree | Equality, ranges, sorting, most queries | Balanced tree of sorted keys |
+| Hash | Exact equality only | Hashes the key to a bucket; no ordering |
+| GiST / R-tree | Geographic and geometric data | Bounding boxes in a tree |
+| GIN | Full-text search, arrays, JSON keys | Inverted index: value to list of rows |
+| BRIN | Huge, naturally ordered tables | Min/max summary per block range; tiny footprint |
+| Bloom | Many-column equality filters | Probabilistic signatures; may need recheck |
+
+Hash indexes answer "exactly this value" quickly but cannot help with ranges or sorting, and since a B-tree handles equality nearly as well, hash indexes are rarely the right choice. Inverted indexes power search features: instead of mapping a row to its words, they map each word to the rows containing it, the same idea behind web search engines. BRIN indexes are a quiet marvel for append-only data such as logs or time series, where rows arrive in order; storing only the minimum and maximum per range of blocks gives most of the benefit of an index at a fraction of the size. Knowing these exist matters less than knowing the B-tree deeply, but recognizing when a problem is geometric or textual rather than ordered can save you from forcing the wrong tool.
+
+## How the query planner decides
+
+Creating an index does not guarantee it will be used. Every modern database includes a query planner, or optimizer, that estimates the cost of each possible strategy — sequential scan, index scan, bitmap scan, various join methods — and picks the cheapest. Its estimates rest on statistics: histograms of column values, counts of distinct entries, correlations between columns. When those statistics are stale, the planner can make baffling choices, scanning a huge table while a perfect index sits idle, or using an index to fetch half the table one random page at a time when a scan would have been faster.
+
+This explains a classic observation: an index may be ignored for a query that returns a large fraction of the table, and rightly so. Fetching thirty percent of rows through an index means thirty percent of the table's pages visited in random order, which is slower than reading the table straight through. The planner's job is to know where the crossover lies. Your job is to keep statistics fresh, write queries the planner can reason about, and read execution plans when performance surprises you. In PostgreSQL, prefixing a query with EXPLAIN ANALYZE shows the chosen plan with real timings; it is the single most valuable diagnostic habit a database user can build.
+
+```sql
+EXPLAIN ANALYZE
+SELECT *
+FROM orders
+WHERE customer_id = 4217
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+A healthy result shows an index scan using your composite index, returning twenty rows in well under a millisecond, with no separate sort step because the index already provides the order.
+
+## The write side of the bargain
+
+Every insert must add an entry to every index on the table. Every update to an indexed column must move an entry. Every delete must eventually clean entries up. A table with twelve indexes does roughly thirteen writes for each logical insert, and the indexes themselves compete for cache space with the data. This is why write-heavy systems — event ingestion, logging, high-volume transactions — keep index counts lean, and why a forgotten index from a long-deleted feature is not harmless.
+
+There are subtler costs too. Index maintenance can cause page splits when a full leaf must divide, and random inserts into a large index touch pages scattered across storage, defeating the sequential efficiency that makes appends cheap. None of this argues against indexes; it argues for treating each one as a standing expense that must earn its keep through measured query benefit. Periodically reviewing which indexes are actually used — every major database exposes usage statistics — and dropping the unused ones is routine hygiene that often speeds up writes noticeably.
+
+<Callout title="Indexes on low-cardinality columns rarely help alone" tone="orange">
+  A column with only a few distinct values, such as a boolean flag, seldom benefits from its own index: each value matches a huge share of the table, so the planner will usually prefer a scan. Such columns can still earn a place inside a composite index, where they refine a search already narrowed by other columns.
+</Callout>
+
+## Index design in practice
+
+Pulling the threads together, a practical workflow for indexing a real application looks like this.
+
+1. **Start from queries, not tables.** Collect the slow and frequent queries from logs or monitoring. An index exists to serve a query pattern; without one in mind, you are guessing.
+2. **Index foreign keys and lookup columns.** Joins and point lookups by identifier, email, or slug are the highest-value targets and the most commonly missed.
+3. **Order composite columns deliberately.** Equality columns first, then range or sort columns, respecting the leftmost prefix rule.
+4. **Consider covering the hottest queries.** If a query runs constantly and needs few columns, widening its index can eliminate table visits entirely.
+5. **Measure before and after.** Compare execution plans and timings with realistic data volumes. A thousand-row test table will happily scan and tell you nothing.
+6. **Audit and prune.** Review index usage statistics on a schedule. Drop what nothing uses; the write savings are real.
+7. **Use partial indexes where they fit.** Indexing only active rows, or only recent orders, gives the benefit at a fraction of the size when queries always include that condition.
+
+Two anti-patterns deserve special mention. Wrapping an indexed column in a function — searching on the lowercased email when the index stores the original case — prevents index use unless a matching expression index exists. And implicit type conversions, such as comparing a text column to a number, can silently disable an index in some databases. When a query that "should" use an index does not, these are the first suspects after stale statistics.
+
+## Frequently asked questions
+
+### How many indexes should a table have?
+
+There is no magic number. A small lookup table may need only its primary key; a heavily queried table might justify five or six. The right count is the one where each index serves a measured query pattern and the write cost remains acceptable. If you cannot name the query an index serves, it is a candidate for removal.
+
+### Does an index help with sorting?
+
+Yes. Because B-tree entries are stored in order, an index matching the sort columns lets the database return rows already sorted, skipping a separate sort step. Combined with a limit, this is how "the twenty most recent orders" stays fast on a table of any size.
+
+### Why is my indexed query still slow?
+
+Common causes include stale statistics misleading the planner, a function or type conversion wrapped around the column, a condition that matches too much of the table for an index to help, or the query returning so many columns that table visits dominate. An execution plan with real timings will usually point at the culprit.
+
+### What is the difference between a clustered and a non-clustered index?
+
+In a clustered arrangement, the table rows themselves are stored in index order, so the index and the table are one structure; InnoDB organizes tables this way around the primary key. In a non-clustered design, the index is separate and points into a heap of unordered rows, as in PostgreSQL. The distinction affects how secondary index lookups behave, but the B-tree principles are the same.
+
+### Should I index every column used in a WHERE clause?
+
+No. Index the combinations your queries actually use, in the order they use them. Single-column indexes on everything bloat writes and storage while often losing to one well-designed composite index. Let query patterns, not column lists, drive the design.
+
+## Conclusion
+
+A database index is a sorted, self-maintaining shortcut, and the B-tree is the structure that makes that shortcut work at planetary scale: shallow because each node fans out widely, balanced so every lookup costs the same few steps, and ordered so ranges and sorting come almost for free. That is how one data structure turns a scan of a hundred million rows into a descent of three or four pages, and why the difference between a sluggish application and a snappy one is so often a single missing index. But the shortcut is rented, not owned — paid for in storage, write time, and design attention. The engineers who use indexes well share a habit: they start from real queries, measure with real data, read their execution plans, and prune what does not earn its keep. Adopt that habit, and the catalog will always be there when you need to find the book.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with database work and moving data between formats:
+
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — tidy messy queries into readable, consistently indented SQL.
+- [CSV to JSON](https://meridianparagon.com/csv-to-json) — convert spreadsheet-style exports into JSON for APIs and applications.
+- [JSON to CSV](https://meridianparagon.com/json-to-csv) — flatten JSON records into rows you can open in a spreadsheet.
+- [CSV to Excel](https://meridianparagon.com/csv-to-excel) — turn raw CSV data into a proper Excel workbook for sharing.
+- [Excel to CSV](https://meridianparagon.com/excel-to-csv) — extract clean CSV from spreadsheets, ready to import into a database.
