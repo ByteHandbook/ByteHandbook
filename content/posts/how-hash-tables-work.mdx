@@ -1,0 +1,206 @@
+import { Callout } from '@/components/Callout';
+
+## The data structure you use a thousand times a day
+
+Every time you look up a word in a Python dictionary, check whether a JavaScript object has a property, ask a Java `HashMap` for a value, count word frequencies in a log file, or let a database find a row by its key, you are almost certainly using a hash table. It is arguably the most successful data structure in the history of computing: simple enough to explain on a whiteboard, fast enough that looking something up in a table with ten entries takes about the same time as looking it up in a table with ten million, and flexible enough to sit underneath dictionaries, sets, caches, symbol tables in compilers, routing tables, spell checkers, and the deduplication logic of half the software you own.
+
+That speed feels like magic the first time you see it. Searching a list for an item takes time proportional to the length of the list, because in the worst case you check every element. Searching a balanced tree is faster — logarithmic — because each comparison discards half the remaining candidates. A hash table claims to do better than both: on average, constant time, written O(1), no matter how large the table grows. How can a structure find an item without searching for it?
+
+The answer is that it does not search. It calculates. A hash table turns each key into a number, uses that number to compute exactly where the key's value should live in an array, and goes straight there. The whole design is a trade: spend a little arithmetic and some extra memory to buy the ability to jump directly to the right neighborhood instead of scanning. Everything else about hash tables — collisions, load factors, resizing, the choice of hash function, the difference between chaining and open addressing, and the security attacks that have been built against them — follows from that one idea and its consequences.
+
+This article builds the idea from the ground up. We will look at what a hash function must do, why collisions are unavoidable and how the two great families of designs handle them, why tables must periodically grow and rehash everything, what "average O(1)" really promises and when it breaks, how real languages implement their dictionaries, and where hash tables are the wrong tool despite their reputation. By the end, the dictionary in your favorite language should feel less like magic and more like a well-understood piece of engineering — one whose failure modes you can predict.
+
+## From searching to calculating: the core idea
+
+Start with the simplest possible lookup structure: an array indexed by integers. If your keys are the numbers 0 through 999, storing a value for key `k` is trivial — put it at position `k` — and retrieving it is equally trivial, because the key *is* the address. Arrays give constant-time access precisely because the index tells you where to go without any searching.
+
+The problem is that real keys are rarely small integers. They are strings like `"username"`, email addresses, URLs, product SKUs, IP addresses, or objects. You cannot use `"username"` as an array index, and even if your keys were large integers — say, 64-bit IDs — an array with one slot per possible ID would need more slots than there are atoms available for the job.
+
+A hash table bridges the gap with a function. A **hash function** takes a key of any type and produces an integer, called the hash code. That integer is then reduced to the size of the underlying array — typically with a modulo operation or a bitmask — to produce a **bucket index**. To store a key-value pair, you compute the index and place the pair in that bucket. To retrieve it, you compute the same index again and look in the same bucket. Because the function is deterministic — the same key always hashes to the same code — the lookup lands in exactly the place the insertion used, without scanning anything else.
+
+A toy example makes this concrete. Suppose the table has 8 buckets, numbered 0 to 7, and our hash function for strings adds up the character codes and multiplies by 31 along the way (a classic recipe). For the key `"cat"`, the computation might produce some large integer; taking it modulo 8 yields, say, bucket 5. We store `("cat", "a small domesticated mammal")` in bucket 5. Later, looking up `"cat"` recomputes the same hash, the same modulo, the same bucket 5 — and there it is. The size of the table never entered the calculation, which is why the cost stays flat as the table grows.
+
+<Callout title="The one-sentence version" tone="green">
+  A hash table uses a hash function to turn each key into an array index, so lookups jump straight to the right bucket instead of searching — average constant time, paid for with extra memory and careful collision handling.
+</Callout>
+
+Two ingredients decide whether this works well. The first is the hash function: it must spread keys evenly across buckets, because if many keys land in the same bucket, that bucket becomes a slow little list and the magic evaporates. The second is what happens when two different keys *do* land in the same bucket — a **collision**. Collisions are not a sign of a bad hash function; they are mathematically guaranteed. There are infinitely many possible strings and only finitely many buckets, so by the pigeonhole principle some bucket must eventually receive more than one key. Even with a perfect hash function and a table only half full, the birthday paradox says collisions appear surprisingly early: with 365 buckets, you need only about 23 random keys before two of them probably share a bucket. A hash table is therefore not a way to avoid collisions. It is a way to make them cheap.
+
+![Illustration of glowing keys flowing through a hash function funnel into an array of buckets, some holding short chains of linked nodes](/images/how-hash-tables-work.jpg)
+
+## What makes a good hash function
+
+A hash function for a hash table has a different job from a cryptographic hash function, and confusing the two leads to bad choices in both directions. A cryptographic hash (SHA-256 and its relatives) is designed to be irreversible and collision-resistant against deliberate attack; it is also relatively slow. A hash-table hash function needs three properties, none of which is cryptographic strength.
+
+First, it must be **deterministic and consistent with equality**: equal keys must produce equal hash codes, every time, for as long as they are in the table. If two equal strings hashed differently, you could store a value under one and never find it under the other. This sounds obvious, but it has teeth: if you use a mutable object as a key and then mutate the fields its hash depends on, the object is effectively lost inside the table — it sits in the bucket its old hash chose, while lookups compute the new hash and look elsewhere. Languages warn about this for a reason.
+
+Second, it must be **fast**. The hash is computed on every insertion, lookup, and deletion, so a slow hash function taxes every operation. Modern table hash functions — SipHash in Python and Rust, the string hashes in Java and JavaScript engines, FNV, xxHash, wyhash — process data at gigabytes per second, often faster than memory can supply it. For small keys like short strings or integers, the hash computation can actually dominate the cost of the whole operation, which is why some implementations cache the hash code inside the key object after computing it once. Java's `String` does exactly this.
+
+Third, and most subtly, it must **distribute well**: for the keys you actually insert, the resulting bucket indices should look uniformly random. A function that maps similar keys to similar buckets is dangerous, because real key sets are full of similarity — sequential IDs, URLs sharing a prefix, timestamps, names. The classic failure is hashing integers by using them directly with a power-of-two table size: the bucket index then depends only on the low bits of the key, and if your keys are all even numbers, half the buckets stay empty forever while the other half do double duty. Good hash functions therefore include an avalanche step: a final mixing round of multiplications and xor-shifts that makes every output bit depend on every input bit, so that keys differing in one character land in unrelated buckets.
+
+There is one more consideration that only became widely understood after a famous series of attacks in 2011: if an attacker can predict your hash function, they can craft thousands of keys that all collide in the same bucket, turning your O(1) table into an O(n) list and your web server into a sitting duck. This is the **hash flooding** attack, and it hit PHP, Python, Ruby, Java, and others. The defense is to make the hash function depend on a random secret seed chosen at process startup, so an attacker cannot precompute colliding keys. That is why Python uses SipHash with a per-process random key for strings, and why your Python string hashes change between runs. The lesson generalizes: a hash function is part of your security surface whenever keys come from untrusted input.
+
+## Collisions, part one: chaining
+
+The oldest and most conceptually simple collision strategy is **separate chaining**: each bucket holds a small collection — classically a linked list — of the entries that hashed there. Insertion computes the bucket and adds the entry to its list. Lookup computes the bucket and walks the list, comparing keys for equality until it finds a match or runs out. Deletion unlinks the entry from its list.
+
+Chaining has real virtues. It is easy to implement correctly, deletion is trivial, and the table degrades gracefully: even if the number of entries exceeds the number of buckets, everything still works, just with longer chains. The load factor — entries divided by buckets — can exceed 1 without catastrophe. For a long time, chaining was the default in textbooks and in production: Java's `HashMap` used it for years, and many standard libraries still do.
+
+Its costs are equally real. Each entry typically lives in its own heap-allocated node with a pointer to the next, so a lookup that follows a chain is chasing pointers to scattered memory locations. Modern CPUs are extraordinarily fast at arithmetic and extraordinarily slow, by comparison, at fetching data that is not already in cache. A chain walk that touches three nodes in three different cache lines can cost hundreds of cycles, dwarfing the hash computation. Chaining also spends memory on pointers — eight bytes per entry on a 64-bit system, before alignment — and the per-node allocation overhead adds more.
+
+Java's designers responded to the worst case directly: since Java 8, when a `HashMap` bucket's chain grows beyond eight entries and the table is large enough, the chain is converted into a balanced red-black tree, capping the damage from pathological collisions at logarithmic instead of linear. It is an admission that chaining's simplicity needs a safety net when keys are adversarial or merely unlucky.
+
+## Collisions, part two: open addressing
+
+The other great family, **open addressing**, stores every entry directly in the bucket array itself. When a key's home bucket is occupied by a different key, the table **probes** — checks another bucket determined by a rule — and keeps probing until it finds the key or an empty slot. Insertion places the entry in the first empty slot along its probe sequence; lookup follows the same sequence. There are no per-entry nodes and no pointers; the array is the whole structure.
+
+The probe rule defines the flavor. **Linear probing** checks the next bucket, then the next: home, home+1, home+2, and so on, wrapping around. It is beautifully cache-friendly, because consecutive buckets tend to share cache lines, so a probe sequence often costs one memory fetch. Its weakness is **primary clustering**: entries pile into contiguous runs, and a run, once formed, grows faster than isolated buckets because any key hashing into the run extends it. **Quadratic probing** steps by increasing squares — home+1, home+4, home+9 — which breaks up clusters at the cost of worse cache behavior. **Double hashing** uses a second hash function to choose the step size per key, so different keys with the same home bucket follow different probe sequences; it distributes best and caches worst.
+
+Deletion is open addressing's awkward operation. You cannot simply empty a slot, because another key's probe sequence may pass through that slot on its way to its own position; emptying it would make that other key unfindable, since lookup stops at the first empty slot. The standard fix is a **tombstone**: mark the slot as deleted-but-occupied, so lookups probe past it while insertions may reuse it. Tombstones accumulate, lengthening probe sequences, until the next resize cleans them out. Some designs, like Robin Hood hashing, avoid tombstones with a smarter deletion that shifts entries backward to fill the gap.
+
+Modern high-performance tables overwhelmingly use open addressing, often with a twist borrowed from CPU architecture: **group probing**, popularized by Google's SwissTable (used in Abseil and adopted by Rust's `hashbrown`, which powers Rust's standard `HashMap`). SwissTable stores, alongside the entries, a compact array of one-byte control tags — the top bits of each entry's hash, or markers for empty and deleted. A lookup loads 16 control bytes at once and uses SIMD instructions to compare all 16 against the target tag in parallel, only touching the actual entries that match. The result is a table that wastes almost no memory fetches on non-matching keys. Python's dictionary, meanwhile, uses a different elegant layout — a compact array of entries in insertion order plus a sparse index array of small integers pointing into it — which is why Python dictionaries preserve insertion order and use less memory than they used to. The details differ, but the direction of travel is consistent: fewer pointer chases, more cache awareness, more work done by vector units.
+
+## Load factor and resizing: why tables grow
+
+A hash table's speed depends on how full it is. The **load factor**, usually written α (alpha), is the number of entries divided by the number of buckets. At a load factor of 0.5, half the buckets are empty and collisions are occasional. As the load factor climbs toward 1, probe sequences lengthen and chains grow; the expected number of probes for a successful lookup under linear probing, for example, rises from about 1.5 at α = 0.5 to about 2.5 at α = 0.75 and roughly 5.5 at α = 0.9 — and unsuccessful lookups, which must probe until an empty slot, degrade far faster. An open-addressing table that is completely full cannot accept another entry at all.
+
+So tables **resize**. When the load factor crosses a threshold — 0.75 is the classic default in Java, around two-thirds in many open-addressing designs, lower in performance-focused ones — the table allocates a new bucket array, typically twice the size, and **rehashes** every entry into it: recompute each key's bucket under the new size and place it accordingly. Resizing is O(n) work done all at once, which raises an obvious objection: if one insertion occasionally triggers a full rehash, how is insertion O(1)?
+
+The answer is **amortized analysis**. Because the table doubles each time, resizes become rarer as the table grows: the rehash that copies a million entries is preceded by half a million cheap insertions that "pay" for it. Averaged over any long sequence of insertions, the cost per insertion is constant. Amortized O(1) is a genuine guarantee about total work, but it is not a guarantee about any single operation — the unlucky insertion that triggers the resize still takes O(n) time. For most software that latency spike is invisible. For latency-sensitive systems — trading engines, game loops, real-time audio — it can matter, and specialized tables use **incremental rehashing**, moving a few entries on each operation so no single operation pays the whole bill. Redis famously does this, which is one reason it can serve as a cache without periodic stalls.
+
+Two practical corollaries follow. First, if you know roughly how many entries a table will hold, telling the implementation up front — `HashMap`'s initial capacity in Java, `reserve` in C++ and Rust — avoids repeated rehashing and is one of the cheapest optimizations available. Second, shrinking matters too: a table that grew to hold a million entries and then had most of them deleted keeps its huge bucket array, wasting memory and cache. Some implementations shrink when the load factor falls very low; others, like Java's, never do, leaving it to you to rebuild the map if memory matters.
+
+<Callout title="Average is not worst case" tone="orange">
+  Hash table operations are O(1) on average and amortized, not in the worst case. A single resize is O(n), and a table full of colliding keys degrades toward O(n) per lookup. If you need a hard per-operation guarantee, that is a different data structure — or a hash table with a tree fallback and incremental rehashing.
+</Callout>
+
+## The honest complexity picture
+
+It is worth stating the performance contract precisely, because "hash tables are O(1)" is true in a way that misleads people into expecting miracles.
+
+Under the assumption that the hash function distributes keys uniformly — the **simple uniform hashing** assumption — the expected chain length in a chaining table is exactly the load factor α, so expected lookup time is O(1 + α), which is O(1) as long as resizing keeps α bounded by a constant. For open addressing the expected probe counts are small constants at moderate load factors, as computed above. These are expectations over the randomness of the hash function, not promises about your particular key set. A bad hash function, a pathological key set, or an attacker who knows your seed can all void them.
+
+There is also a constant-factor story that big-O hides. A hash table lookup involves computing the hash (cheap for integers, more for long strings), a memory access to a essentially random location in a potentially large array (a cache miss if the table is big), and key comparisons. A balanced tree lookup involves O(log n) comparisons but each step is also a pointer chase to a random location, so in practice hash tables beat trees by a wide margin for pure lookup — often several times faster — while using more memory. For small collections, though, the calculus flips: scanning a tiny array of eight elements that fits in one cache line can beat hashing altogether, which is why some implementations switch strategies by size, and why "just use a list" is sometimes the fastest correct answer.
+
+Memory overhead is the other hidden cost. A hash table deliberately keeps a fraction of its buckets empty — that emptiness is what buys the speed — so you pay for perhaps 1.5 to 3 times the raw entry storage once load factor, control bytes or pointers, and alignment are counted. For a cache holding millions of small entries, that overhead is the difference between fitting in RAM and not, and it motivates compact designs like Python's split index, SwissTable's one-byte tags, and the many specialized tables used inside databases and language runtimes.
+
+## How the languages you use actually do it
+
+Seeing the design space mapped onto familiar tools makes the trade-offs concrete:
+
+| Implementation | Collision strategy | Notable choices |
+| --- | --- | --- |
+| Python `dict` | Open addressing | Compact entries array plus sparse index; insertion-ordered; SipHash with random seed for strings |
+| Java `HashMap` | Chaining, treeified past 8 per bucket | Load factor 0.75; hash spreading step; not thread-safe |
+| JavaScript objects / `Map` | Engine-specific open addressing or chaining | Hidden classes for objects; `Map` for arbitrary keys |
+| Rust `HashMap` (hashbrown) | Open addressing, group probing | SwissTable design with SIMD control bytes; SipHash by default, faster hashers opt-in |
+| Go `map` | Chaining with 8-entry buckets | Buckets hold 8 key-value pairs; incremental growth to avoid pauses |
+| C++ `unordered_map` | Chaining | Node-based; widely considered slow; many codebases replace it |
+| Redis hash | Open addressing (dict) | Incremental rehashing; converts small hashes to compact encodings |
+
+A few patterns stand out. Everyone who cares about performance has moved toward open addressing and cache-conscious layouts; the textbook linked-list chain survives mainly where simplicity or standard-mandated node stability matters, as in C++. Randomized hashing for string keys is now standard wherever keys might be attacker-controlled. And several runtimes cheat happily at small sizes: Go's buckets, Redis's compact encodings, and Python's index all exist because real programs hold enormous numbers of tiny tables, and overhead per table matters as much as speed per lookup.
+
+Concurrency adds another dimension. A plain hash table is not safe for simultaneous writers, and making one that scales across cores is genuinely hard: resizing while other threads read is the crux. Java's `ConcurrentHashMap` uses fine-grained locking per bucket region plus cooperative helping during resize — threads that encounter a table being resized pitch in to move entries. Lock-free designs like Cliff Click's exist but are famously subtle. If you have ever wondered why "just use a concurrent map" is advice rather than a triviality, this is why.
+
+## Sets, caches, and the structures built on top
+
+The hash table's most common relative is the **hash set**: a table that stores keys with no values, answering only "have I seen this before?" Membership tests power deduplication, visited-node tracking in graph search, spell checking, and the `IN` lists of query engines. Everything said about hash functions, collisions, and load factors applies unchanged; a set is a map whose values you ignore.
+
+Caches are the second great application, with a twist: a cache must also decide what to evict when full. The classic design pairs a hash table (for O(1) lookup by key) with a doubly linked list (for O(1) reordering by recency), giving an LRU cache where both operations are constant time. Neither structure alone can do it — the list cannot find entries, the table cannot order them — and the combination is a small masterpiece of data-structure composition that sits inside browsers, databases, CDNs, and operating systems. Modern caches refine the eviction policy (segmented LRU, TinyLFU admission in Caffeine and similar libraries), but the hash-table-plus-list skeleton endures.
+
+Beyond those, hash tables quietly implement symbol tables in compilers and interpreters, interned strings, object property storage in dynamic languages, join operations in databases (the hash join builds a table on the smaller relation and probes it with the larger), and the consistent-hashing rings that distribute data across servers — where the hash function maps both servers and keys onto a circle so that adding a server only remaps a small fraction of keys. Bloom filters, the probabilistic membership structures, are cousins: several hash functions marking bits in an array, trading certainty for extreme compactness. Once you learn to see the pattern — hash to a location, handle collisions, keep the load factor sane — you start noticing it everywhere.
+
+## When a hash table is the wrong tool
+
+For all its dominance, the hash table has clear boundaries, and choosing it reflexively can cost you.
+
+It does not maintain **order**. Iteration order in a hash table is an artifact of hash values and table size, effectively arbitrary, and it can change when the table resizes. If you need keys sorted, range queries ("all keys between A and M"), nearest-neighbor lookups, or ordered iteration, you need a balanced tree (Java's `TreeMap`, C++'s `std::map`, a B-tree in a database) and must accept O(log n) operations as the price of order. Some structures, like Java's `LinkedHashMap` or Python's dict, bolt insertion order onto a hash table, but sorted order is a different promise.
+
+It is also a poor fit when **keys are not hashable** in a meaningful way — floating-point values with NaN quirks, mutable objects, or keys whose equality is fuzzy. And for **tiny collections** it is overkill: the hashing, allocation, and empty buckets cost more than a linear scan of a small array, which is why performance-critical code often keeps small sets in plain arrays and only promotes them to tables past a threshold.
+
+Finally, worst-case behavior matters in some contexts. If an adversary controls your keys and your hash seed leaks or is absent, hash flooding turns your table into a list. If a single operation must never stall, amortized resizing is a liability. These are solvable — randomized hashing, treeified buckets, incremental rehashing — but they must be solved deliberately, not assumed away by the O(1) slogan.
+
+## A small implementation, to make it real
+
+Writing a minimal chaining table in Python strips away the production machinery and leaves the essence: a bucket array, a hash function, equality checks, and growth when the load factor demands it.
+
+```python
+class HashTable:
+    def __init__(self, capacity=8):
+        self.buckets = [[] for _ in range(capacity)]
+        self.size = 0
+
+    def _index(self, key):
+        return hash(key) % len(self.buckets)
+
+    def put(self, key, value):
+        if (self.size + 1) / len(self.buckets) > 0.75:
+            self._resize(len(self.buckets) * 2)
+        bucket = self.buckets[self._index(key)]
+        for i, (k, v) in enumerate(bucket):
+            if k == key:
+                bucket[i] = (key, value)
+                return
+        bucket.append((key, value))
+        self.size += 1
+
+    def get(self, key, default=None):
+        for k, v in self.buckets[self._index(key)]:
+            if k == key:
+                return v
+        return default
+
+    def _resize(self, new_capacity):
+        old = self.buckets
+        self.buckets = [[] for _ in range(new_capacity)]
+        self.size = 0
+        for bucket in old:
+            for key, value in bucket:
+                self.put(key, value)
+```
+
+Every idea from this article is visible in those thirty lines: the hash decides the bucket, collisions share a bucket's list, equality — not hash equality — decides identity, and the load-factor check triggers a doubling rehash whose cost is amortized across insertions. Production tables add open addressing, cached hash codes, SIMD probing, and randomized seeds, but they are refinements of exactly this skeleton. If you implement it once and instrument the chain lengths as you insert a few thousand keys, the theory becomes tactile: chains stay short, resizes are rare, and lookups feel instant at every size.
+
+<Callout title="Try this experiment" tone="green">
+  Insert 100,000 random strings into a dictionary and time lookups; then insert keys engineered to collide — for example, integers that are all multiples of the table size in a naive implementation — and time them again. The contrast between average-case and worst-case behavior is the whole story of hash tables in one measurement.
+</Callout>
+
+## FAQ
+
+### Why is hash table lookup O(1) instead of O(log n) like a tree?
+
+Because a tree finds items by comparison, discarding part of the search space at each step, while a hash table computes the item's location directly from its key. There is no search space to narrow: the hash function and bucket index arithmetic point at the right bucket in one step, and only the few entries that collided there need checking. The price is extra memory, no ordering, and guarantees that hold on average rather than in the worst case.
+
+### What happens when two keys have the same hash code?
+
+They land in the same bucket and the collision strategy takes over: chaining stores both in the bucket's list, open addressing probes for the next available slot. Either way, the table distinguishes them by comparing the actual keys for equality, never by hash alone. Identical hash codes for different keys are legal and expected; they only become a performance problem if they happen far more often than chance would predict.
+
+### Why do hash tables need to resize if lookup is already constant time?
+
+Because constant-time behavior depends on buckets staying mostly empty. As the load factor rises, chains lengthen and probe sequences stretch, and an open-addressing table eventually has no empty slot for a new entry. Resizing to a larger array and rehashing restores a healthy load factor. Doubling each time keeps the total rehashing cost amortized to O(1) per insertion.
+
+### Can I use any object as a dictionary key?
+
+Only if it is hashable: it must provide a hash code that stays consistent with equality and does not change while the object is in the table. Immutable types like strings, numbers, and tuples of immutables qualify in most languages. Mutable objects are risky or forbidden as keys, because changing a field that affects the hash strands the entry in the wrong bucket.
+
+### What is hash flooding, and should I worry about it?
+
+Hash flooding is an attack where someone who can control your keys — form fields, JSON object keys, query parameters — submits many keys crafted to collide, degrading your table to linear time and potentially stalling your server. Modern runtimes defend by seeding string hashes with a per-process random secret. You mainly need to worry if you implement your own table or choose a fast non-randomized hasher for untrusted keys; in that case, use a keyed hash like SipHash.
+
+### Hash table or balanced tree: how do I choose?
+
+Choose a hash table when you need point lookups, insertions, and deletions by exact key and do not care about order — the overwhelmingly common case. Choose a balanced tree when you need sorted iteration, range queries, or predecessor/successor lookups, or when worst-case per-operation guarantees matter more than average speed. When in doubt, the hash table is the default for a reason.
+
+## Conclusion
+
+The hash table earns its place as computing's default lookup structure through one elegant exchange: arithmetic and memory in return for the abolition of searching. A good hash function spreads keys evenly and unpredictably; collisions, which mathematics guarantees, are absorbed by chaining or open addressing; load-factor thresholds and doubling resizes keep the average cost constant; and modern implementations layer on cache-conscious layouts, SIMD probing, and randomized seeds to defend both performance and security. Its limits are equally clear — no order, no hard worst-case guarantee, real memory overhead — and knowing them is what separates using a dictionary from understanding one. The next time a lookup returns instantly from a table with millions of entries, you will know it is not magic. It is a function, an array, and fifty years of refinement, doing exactly what the mathematics promised.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with working on encoded data, numbers, and everyday developer chores:
+
+- [Base64 Image Decoder](https://meridianparagon.com/base64-image-decoder) — turn a Base64 string back into a viewable, downloadable image.
+- [Image to Base64 Converter](https://meridianparagon.com/image-base64-converter) — encode any image as a Base64 string for embedding in code or CSS.
+- [Roman Numeral Converter](https://meridianparagon.com/roman-numeral-converter) — convert between Roman numerals and ordinary numbers instantly.
+- [Fraction Calculator](https://meridianparagon.com/fraction-calculator) — add, subtract, multiply, and simplify fractions step by step.
+- [Random Name Picker](https://meridianparagon.com/random-name-picker) — pick a fair random winner from any list of names.

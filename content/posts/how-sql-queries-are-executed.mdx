@@ -1,0 +1,142 @@
+import { Callout } from '@/components/Callout';
+
+## You describe the answer; the database invents the procedure
+
+SQL is unusual among programming languages because it is declarative. When you write a query, you describe the result you want — which rows, which columns, in what order — and say nothing about how to find them. You do not specify whether to scan a table from the first row to the last, whether to use an index, in what order to join three tables, or whether to sort before or after grouping. The database engine must invent a procedure that produces exactly the result your text describes, and it must invent a fast one, because the difference between a good procedure and a bad one is often not 20 percent. It is the difference between 5 milliseconds and 5 minutes.
+
+That invention process is the subject of this article. We will follow a query from the moment its text arrives at the server through parsing, semantic analysis, rewriting, cost-based optimization, and finally execution by a tree of operators pulling rows from storage. Along the way we will meet the statistics the optimizer relies on, the join algorithms it chooses among, the reason `EXPLAIN` output looks the way it does, and the practical lessons that follow: why the same query can be fast on Monday and slow on Friday, why adding an index sometimes changes nothing, and why the order you write clauses in is not the order anything happens.
+
+The details differ between PostgreSQL, MySQL, SQL Server, Oracle, and SQLite, but the architecture is shared so broadly that learning it once lets you read any engine's query plan with confidence. Examples here use a small shop schema — `customers`, `orders`, and `order_items` — and PostgreSQL-flavored plan output, with notes where other engines diverge.
+
+<Callout title="The one-sentence version" tone="green">
+  A SQL query is parsed into a tree, checked against the catalog, rewritten into simpler forms, and handed to a cost-based optimizer that estimates the price of many possible execution plans using table statistics, picks the cheapest, and runs it as a tree of operators — scans, joins, sorts, aggregates — that pull rows up from storage.
+</Callout>
+
+## Stage one: parsing text into a tree
+
+Execution begins with the least glamorous and most exacting stage: turning characters into structure. The parser first lexes the text into tokens — keywords, identifiers, literals, operators — and then applies the grammar of SQL to build a parse tree, an abstract syntax tree that captures the query's shape. `SELECT name FROM customers WHERE country = 'US'` becomes a tree whose root is a select node with children for the target list, the from clause, and the where clause, the last containing an equality operator with a column reference on one side and a string literal on the other.
+
+Parsing is purely syntactic. The parser does not know whether a table called `customers` exists, whether it has a column called `country`, or whether comparing that column to a string makes sense. It knows only that the text is grammatical SQL. This separation is why a misspelled table name produces a different error from a missing comma: one is caught by the parser, the other by the next stage. It is also why prepared statements are valuable. When an application sends a parameterized query — with placeholders instead of literal values — the engine can parse and plan it once and execute it many times with different parameters, skipping repeated parsing and, in many engines, reusing the plan. Parameterization is also the correct defense against SQL injection, because parameters are never re-parsed as SQL text; the parse tree's shape is fixed before any user data arrives.
+
+## Stage two: semantic analysis against the catalog
+
+The parse tree now goes through analysis, sometimes called binding or semantic checking. The analyzer walks the tree and resolves every name against the system catalog — the database's own tables describing tables, columns, types, functions, and permissions. `customers` resolves to a specific relation; `country` resolves to a specific column with a known type; the equality operator resolves to a specific comparison function for that type. Ambiguities are rejected here: if two joined tables both have an `id` column and you write bare `id`, analysis fails and asks you to qualify it. Type mismatches surface here too, along with implicit casts the engine inserts — comparing an integer column to a string literal may silently add a conversion, a detail that later matters because a cast wrapped around a column can prevent index use.
+
+Analysis also expands conveniences. `SELECT *` becomes the explicit list of columns. Views are replaced by their defining queries, so a view is not a stored result but a stored piece of text that is spliced into your query and optimized as part of the whole — which is why a query against a view can be exactly as fast, or as slow, as the underlying query. Common table expressions (the `WITH` clause) are similarly inlined or materialized depending on the engine and hints; modern PostgreSQL inlines single-use CTEs by default, treating them as subqueries rather than optimization fences.
+
+The output of analysis is a query tree: fully resolved, typed, and unambiguous, but still a description of *what* is wanted rather than *how* to get it. Nothing has touched your data yet, and for a simple query everything so far has taken microseconds.
+
+![Illustration of a query plan tree with table, filter, join, and sort nodes flowing into a glowing database cylinder](/images/how-sql-queries-are-executed.jpg)
+
+## Stage three: rewriting — the same answer, simpler question
+
+Before optimizing, most engines run a rewrite stage that transforms the query tree into an equivalent but cheaper-to-plan form. Some rewrites are algebraic: pushing predicates down toward the scans so rows are filtered as early as possible, pulling predicates up out of subqueries, flattening nested subqueries into joins where semantics allow, removing redundant `DISTINCT` or outer joins that provably cannot change the result, and converting `IN` subqueries into semi-joins. Others are rule-driven: row-level security policies, in PostgreSQL, are implemented by rewriting queries to add policy predicates; Oracle's query rewrite can substitute a materialized view for the tables it summarizes.
+
+A classic example is predicate pushdown. Consider joining orders to customers and then filtering on the customer's country. Filtering customers first — before the join — means the join processes fewer rows, and the result is identical because the filter references only one side of an inner join. The rewrite and optimization stages hunt for exactly these equivalences. The important insight for query writers is that the engine already performs many of the "optimizations" people attempt by hand. Reordering inner joins in your text, moving a condition between `WHERE` and `ON` for an inner join, or restructuring a subquery into a join usually changes nothing, because the optimizer considers those forms equivalent and explores them all. What the engine cannot do is change your query's meaning — and the places where meaning is subtle, such as outer joins, `NULL` handling, and duplicate rows, are exactly where rewrites must be conservative.
+
+## Stage four: the optimizer and the tyranny of estimates
+
+Now comes the heart of the system: the cost-based optimizer. Its job is to consider candidate execution plans — combinations of access methods (sequential scan, index scan, index-only scan, bitmap scan), join orders, and join algorithms — estimate each plan's cost, and choose the cheapest. The space of candidates explodes combinatorially: joining ten tables has millions of possible orders, so optimizers use dynamic programming for moderate join counts and switch to greedy or randomized search (genetic algorithms, in PostgreSQL's case) beyond a threshold. Nobody finds the provably optimal plan for a twelve-table join; the goal is a good plan found quickly, because planning time itself is part of your query's latency.
+
+Costs are expressed in abstract units calibrated to the hardware: roughly, the price of reading a page from disk sequentially versus randomly, processing a row, comparing values, and so on. PostgreSQL's defaults, for instance, charge 1.0 for a sequential page read, 4.0 for a random page read, and small fractions per row and per operator. The absolute numbers mean nothing; only comparisons between plans matter. A plan estimated at cost 120 is predicted to be about twice as expensive as one at 60, in whatever mixture of I/O and CPU the model captures.
+
+Every estimate rests on statistics. The engine maintains, per table and column, an approximate row count, the number of distinct values, a histogram of value distribution, the fraction of nulls, and correlations between physical and logical order. These are refreshed by `ANALYZE` (PostgreSQL), `ANALYZE TABLE` (MySQL), or automatic background processes that sample the data — sampling, because scanning a billion-row table to count distinct values exactly would defeat the purpose. From these statistics the optimizer estimates selectivity: the fraction of rows a predicate will keep. `country = 'US'` might keep 40 percent of customers; `email = 'a@example.com'` keeps one row. Selectivity estimates compound through the plan — rows out of a filter feed the join estimate, which feeds the aggregate estimate — so a modest error early can produce a wildly wrong row count at the top, and a wrong row count is the root cause of most bad plans. When a query is mysteriously slow, the first suspects are stale statistics, a predicate the estimator cannot model (a function of two columns, a skewed distribution with no histogram), or a parameter value very different from the average the plan was built for.
+
+<Callout title="Why plans change without the query changing" tone="orange">
+  Because plans are chosen from statistics, they are a function of the data, not just the text. As a table grows, crosses a size threshold, or its value distribution shifts, the optimizer may switch from an index scan to a sequential scan, or reorder joins — sometimes for the better, sometimes off a cliff. A query that "suddenly got slow" after a data load usually has a new plan, not a broken database. Compare EXPLAIN output before and after, and check whether statistics were refreshed.
+</Callout>
+
+## Access methods: how rows are fetched
+
+At the leaves of every plan sit scans, the operators that produce rows from storage. A sequential scan reads the whole table page by page and tests each row against the filter. It sounds crude, and for fetching one row from a million it is; but for fetching 30 percent of a table it is often the fastest option, because sequential disk reads are cheap and there is no per-row index overhead. An index scan walks a B-tree index to find matching entries, then fetches each row from the table — superb for a handful of rows, ruinous for hundreds of thousands, because each fetch is effectively a random page read. Between them sits the bitmap scan (PostgreSQL's term; others have equivalents): collect all matching row locations from the index first, sort them by page, then read the table pages in order, touching each page once. An index-only scan skips the table entirely when every column the query needs is stored in the index — the reason "covering indexes" that include extra columns can make reporting queries dramatically faster.
+
+The optimizer picks among these by estimated row count, which is why the same predicate can produce different scans at different data sizes, and why an index can exist yet go unused: if the filter keeps half the table, the index plan genuinely costs more, and the optimizer is right to ignore your index. Conversely, a function wrapped around the indexed column — `WHERE lower(email) = 'a@example.com'` against a plain index on `email` — makes the index unusable unless a matching expression index exists, because the index is sorted by `email`, not by `lower(email)`.
+
+## Join algorithms: three ways to combine tables
+
+Joins are where plan choice matters most, and engines implement three classic algorithms. A nested loop join takes each row from the outer table and probes the inner table for matches, ideally through an index. It is unbeatable when the outer side is small — ten orders, each looking up its customer by primary key — and catastrophic when both sides are large and unindexed, because the work is the product of the two row counts. A hash join builds an in-memory hash table on the smaller input, then streams the larger input past it, probing for matches. It handles large unsorted joins efficiently, at the cost of memory; if the hash table exceeds its budget, the engine spills partitions to disk, which works but slows things down. A merge join requires both inputs sorted on the join key — from indexes or explicit sorts — and then walks them in lockstep like merging two sorted lists. It shines when sorted output is needed anyway for `ORDER BY` or grouping, letting one sort serve two purposes.
+
+Consider a concrete query:
+
+```sql
+SELECT c.name, COUNT(*) AS order_count, SUM(o.total) AS revenue
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+WHERE c.country = 'US'
+  AND o.created_at >= DATE '2026-01-01'
+GROUP BY c.name
+ORDER BY revenue DESC
+LIMIT 10;
+```
+
+A plausible plan filters customers by country (index or sequential scan depending on selectivity), joins to orders — nested loop with an index on `orders.customer_id` if few customers survive, hash join if many do — filters orders by date, aggregates with a hash aggregate grouping by name, sorts the grouped rows by revenue, and stops after ten. Note what the plan does not do: it does not sort all orders, and the `LIMIT` does not reduce the join or aggregate work, because the top ten by revenue cannot be known until every group is computed. `LIMIT` only short-circuits work when the plan can produce rows in the required order incrementally — for example, an index scan on `created_at` with `ORDER BY created_at DESC LIMIT 10` reads ten rows and stops.
+
+## Execution: a tree of operators pulling rows
+
+Once chosen, the plan executes as a tree of operators in what is called the volcano or iterator model: each operator implements a "next row" operation, and parents pull rows from children one at a time (or in batches, in vectorized engines). The top operator asks its child for a row; the child asks its children; eventually a scan reads a page from the buffer pool — the in-memory cache of recently used table and index pages — and returns a qualifying row, which bubbles up through filters, join probes, and projections until it reaches the client. Blocking operators break the streaming pattern: a sort must consume all its input before emitting its first row, and a hash aggregate must see every row before finalizing groups, while a group aggregate over sorted input can emit each group as soon as the key changes.
+
+This model explains several things you can observe. Streaming plans return the first row quickly even if the full result takes long; plans with a top-level sort make you wait. Memory settings such as PostgreSQL's `work_mem` matter because sorts and hash tables that fit in memory are fast, and those that spill to disk are not — and the budget is per operator, so a complex plan may allocate it several times over. Parallel execution, now standard in major engines, splits scans and joins across worker processes and gathers the partial results, which is why a plan may show a Gather node above a Parallel Seq Scan; parallelism helps big analytical queries and is deliberately avoided for small ones, where coordination would cost more than the work.
+
+Writes follow the same machinery with extra steps. An `UPDATE` first finds rows with a plan like a `SELECT`, then modifies them, maintains every index on the table, and records the change in the write-ahead log so it survives a crash. That is why updating an indexed column is more expensive than updating an unindexed one, and why a bulk load is often faster with indexes dropped and rebuilt afterward.
+
+## Reading EXPLAIN without fear
+
+`EXPLAIN` shows the chosen plan with estimated costs and row counts; `EXPLAIN ANALYZE` actually runs the query and annotates each node with real row counts and timings. Reading one is a skill with a short learning curve. Start from the leaves — the scans — and work up, asking at each node: how many rows did the optimizer expect, how many actually came out, and where did the time go? Large estimate-versus-actual gaps point at statistics problems. A nested loop with a huge loop count points at a join-order or selectivity mistake. A sequential scan is not automatically bad; it is bad when it reads a million rows to return three. Sorts that spill to disk, hash joins with many batches, and filters that discard 99.99 percent of scanned rows are the usual smoking guns.
+
+| Plan node | What it does | Healthy sign | Warning sign |
+| --- | --- | --- | --- |
+| Seq Scan | Reads whole table, applies filter | Returns a large fraction of rows | Returns a handful from a huge table |
+| Index Scan | B-tree lookup, then row fetches | Few rows, fast lookups | Thousands of random fetches |
+| Index Only Scan | Answers from the index alone | No table access at all | Heap fetches reported as high |
+| Nested Loop | Probes inner side per outer row | Small outer side, indexed inner | Large loop count, no inner index |
+| Hash Join | Builds hash table, probes it | Fits in memory, one batch | Many batches, disk spill |
+| Sort | Orders rows | In-memory, small input | External merge sort on disk |
+| Hash Aggregate | Groups via hash table | Group count fits memory | Spilling; estimate far from actual |
+
+Two cautions. `EXPLAIN ANALYZE` on a write statement really performs the write, so wrap experiments in a transaction you roll back. And costs are estimates in arbitrary units — compare plans to each other, not to milliseconds.
+
+<Callout title="The optimizer is not your adversary" tone="green">
+  When a plan looks wrong, the cause is almost never a stupid optimizer. It is missing information: stale statistics, no index supporting the access pattern, a predicate shape the estimator cannot model, or a data distribution the histogram does not capture. Fix the information — analyze the table, add the index, rewrite the predicate to be sargable — and the same optimizer will usually find the good plan on its own.
+</Callout>
+
+## What this means for how you write queries
+
+Practical guidance falls directly out of the machinery. Write predicates the optimizer can use: compare bare columns to values (`created_at >= DATE '2026-01-01'`) rather than wrapping columns in functions (`DATE(created_at) = ...`), unless you build a matching expression index. Index for your actual access patterns — foreign keys used in joins, columns filtered with high selectivity, and composite indexes ordered equality-columns-first, range-column-last — and remember every index taxes writes and storage. Keep statistics fresh after bulk loads. Select only the columns you need; it enables index-only scans and reduces the data moving through every operator. Be deliberate with `OR` conditions and `LIKE '%pattern%'` searches, which often defeat B-tree indexes and may want specialized index types. And when a query matters, look at its plan on production-like data volumes, because the plan that wins on a thousand test rows may be a different plan entirely at a hundred million.
+
+None of this requires outsmarting the engine. SQL's declarative bargain is that you state the result and the database sweats the procedure; understanding the procedure simply tells you what information to give it — indexes, statistics, sargable predicates — so its invention is a good one.
+
+## FAQ
+
+### Why does the database not always use my index?
+
+Because sometimes the index plan genuinely costs more. If a filter matches a large fraction of the table, fetching those rows through an index means many random page reads, while a sequential scan reads the table once in order. The optimizer compares estimated costs and picks the cheaper. An unused index on a low-selectivity column is usually the optimizer being right; an unused index on a highly selective lookup suggests stale statistics or a predicate shape, such as a function around the column, that the index cannot serve.
+
+### What is the difference between EXPLAIN and EXPLAIN ANALYZE?
+
+`EXPLAIN` shows the plan the optimizer chose, with estimated costs and row counts, without running the query. `EXPLAIN ANALYZE` runs the query and reports actual row counts and timings per node, which is how you find where estimates went wrong. Because it executes, use it carefully on `UPDATE` or `DELETE` — wrap the statement in a transaction and roll back.
+
+### Why did my query get slow after more data was added?
+
+Plans depend on statistics, so growth can flip a plan from an index scan to a sequential scan, change join order, or push a hash table past its memory budget into disk spill. Sometimes the new plan is correct for the new size and the query is simply doing more work; sometimes an estimate crosses a threshold and picks a much worse strategy. Compare plans, refresh statistics, and check whether indexes still match the access pattern.
+
+### Does the order of joins in my SQL text matter?
+
+For inner joins, almost never: the optimizer explores join orders itself and treats your textual order as a hint at most. Outer joins are different, because reordering them can change results, so the optimizer's freedom is limited there. What does matter is the meaning you express — join types, conditions, and `NULL` handling — not the sequence you typed.
+
+### What makes a predicate "sargable"?
+
+A sargable predicate is one an index can be searched with: a bare column compared to a value or range, such as `price > 100` or `email = 'a@example.com'`. Wrapping the column in a function, arithmetic, or a cast — `lower(email) = ...`, `price * 2 > 200` — usually prevents plain index use, unless a matching expression index exists. Rewriting the predicate to isolate the column is one of the cheapest performance fixes available.
+
+## Conclusion
+
+A SQL query's journey — text to parse tree, tree to resolved query, query to rewritten form, form to a costed plan chosen from a combinatorial space using sampled statistics, plan to a tree of operators pulling rows from cached pages — is one of computing's great success stories. You write a sentence describing an answer; a small artificial intelligence of heuristics, histograms, and cost models invents the procedure, adapts it as data grows, and usually invents a good one. When it does not, the failure is legible in the plan: an estimate gone wrong, a scan doing too much, a join in the wrong order. Learn to read that plan, feed the optimizer honest statistics and usable indexes, and the declarative bargain of SQL keeps its side — fast answers to questions you never had to proceduralize.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with working with structured data, spreadsheets, and text:
+
+- [JSON to XML](https://meridianparagon.com/json-to-xml) — convert JSON data into clean, well-formed XML in your browser.
+- [Excel to PDF](https://meridianparagon.com/excel-to-pdf) — turn spreadsheets into shareable PDF documents.
+- [PDF to Excel](https://meridianparagon.com/pdf-to-excel) — extract tables from PDFs back into editable spreadsheet form.
+- [Line Sorter](https://meridianparagon.com/line-sorter) — sort lines of text alphabetically or numerically with one click.
+- [Number to Words](https://meridianparagon.com/number-to-words) — spell out numbers in English words for documents and checks.

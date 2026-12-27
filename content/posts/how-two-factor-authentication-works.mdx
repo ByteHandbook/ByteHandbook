@@ -1,0 +1,152 @@
+import { Callout } from '@/components/Callout';
+
+## A password is a claim, a second factor is evidence
+
+Every login begins with a claim: "I am the owner of this account." For decades, the only evidence most websites asked for was a password — a shared secret that the user types and the server checks against a stored hash. The weakness of that arrangement is now well understood. Passwords are reused across sites, so one breach unlocks many accounts. They are guessed, phished, keylogged, bought in bulk from credential-stuffing lists, and typed into convincing fake pages. A password, once copied, works perfectly for the attacker and leaves no trace that anything was taken. It is a bearer secret with no expiry and no binding to a device, a place, or a moment in time.
+
+Two-factor authentication, usually shortened to 2FA, changes the shape of the evidence. Instead of one secret, the login requires proofs from two different categories, called factors. The classic categories are something you know (a password or PIN), something you have (a phone, a hardware key, an authenticator app), and something you are (a fingerprint or face scan). The point is independence: stealing one factor should not give the attacker the other. A phished password alone is not enough if the account also demands a code generated on a phone the attacker does not hold. A stolen phone alone is not enough if it is locked behind a biometric or PIN and the account still wants a password or a passkey unlock.
+
+This article explains how the main forms of second factor actually work under the hood: time-based one-time codes (TOTP) from authenticator apps, push approvals that ask you to tap "approve" on your phone, SMS codes and why they are the weakest common option, hardware security keys, and passkeys — the FIDO2/WebAuthn credentials that are quietly replacing passwords altogether. Along the way we will look at enrollment, recovery codes, the attacks each method does and does not stop, including real-time phishing proxies and MFA fatigue, and how to choose and configure 2FA so that it protects you without locking you out of your own accounts.
+
+<Callout title="The one-sentence version" tone="green">
+  Two-factor authentication requires two independent kinds of proof at login, so a stolen password by itself is no longer enough; the strongest modern forms — passkeys and hardware keys — use public-key cryptography bound to the real website, which makes them resistant to phishing in a way typed codes are not.
+</Callout>
+
+## The three factors, and what "independent" really means
+
+Security textbooks list three factor categories, and the categories matter because two proofs from the same category are not two factors. A password plus a security question is still just knowledge; an attacker who phishes one form can phish both. A password plus a code from an authenticator app is genuinely two factors, because the code depends on a secret stored on a physical device.
+
+- **Something you know:** passwords, PINs, passphrases. Cheap and portable, but copyable and phishable.
+- **Something you have:** a phone running an authenticator app, a hardware security key, a smart card. Harder to copy remotely, but losable.
+- **Something you are:** fingerprint, face, voice. Convenient and hard to forget, but not secret and not changeable — which is why biometrics are almost always used to unlock a device or a key locally, never sent to the server as the credential itself.
+
+That last point deserves emphasis because it is widely misunderstood. When your phone asks for your fingerprint to approve a sign-in, your fingerprint does not travel to the website. The biometric check happens inside the phone's secure hardware and simply authorizes the release or use of a cryptographic key stored there. The server sees a signature, not your face. This design means a server breach cannot leak your biometric data, and you are not "sending your fingerprint to the internet" every time you log in.
+
+Independence also has practical limits. If your password manager and your authenticator app both live on the same unlocked phone, and that phone is stolen while unlocked, the two factors collapse into one object. Good setups keep this in mind: a strong device lock, biometrics required to open sensitive apps, and recovery options that do not quietly bypass everything.
+
+![Illustration of a smartphone showing a six-digit one-time code and fingerprint prompt beside a glowing shield and padlock, with a laptop login screen behind](/images/how-two-factor-authentication-works.jpg)
+
+## TOTP: the six-digit code that changes every 30 seconds
+
+The most familiar second factor is the rotating six-digit code from apps such as Google Authenticator, Microsoft Authenticator, Authy, or the authenticator built into password managers. These codes implement TOTP, the Time-based One-Time Password algorithm, standardized in RFC 6238 and built on the older counter-based HOTP algorithm from RFC 4226.
+
+Enrollment works like this. When you enable authenticator-app 2FA, the server generates a random secret — typically 160 bits — and shows it to you as a QR code encoding an `otpauth://` URL containing the secret, the account name, and the issuer. Your app scans the code and stores the secret. The server stores the same secret in its database. From that moment, both sides can independently compute the same codes forever, with no further communication. That is why TOTP works in airplane mode, in a basement, on a phone with no signal: it is pure local computation from a shared secret and the current time.
+
+The computation itself is elegant. Both sides take the current Unix time, divide it by the time step (almost always 30 seconds), and use the resulting counter as the message in an HMAC — a keyed hash — using the shared secret as the key, traditionally with SHA-1. The HMAC output is then truncated: the low nibble of the last byte selects an offset, four bytes are read from that offset, the top bit is masked off to avoid sign issues, and the result is reduced modulo 10^6 to produce six digits. In pseudocode:
+
+```text
+counter  = floor(current_unix_time / 30)
+hash     = HMAC-SHA1(secret, counter as 8-byte big-endian)
+offset   = hash[last byte] AND 0x0F
+binary   = ((hash[offset] AND 0x7F) << 24)
+         | ((hash[offset+1] AND 0xFF) << 16)
+         | ((hash[offset+2] AND 0xFF) << 8)
+         |  (hash[offset+3] AND 0xFF)
+code     = binary mod 1,000,000   (zero-padded to 6 digits)
+```
+
+When you type the code, the server computes the expected code for the current 30-second window and compares. Because clocks drift and typing takes time, servers usually accept the previous and next window too, giving an effective validity of roughly 60 to 90 seconds. Good servers also remember which code was last used and reject replays of the same code, and rate-limit attempts, because six digits is only a million possibilities — trivially brute-forceable if a server allowed unlimited guesses, but safe when guesses are throttled and the code expires in half a minute.
+
+TOTP's strengths are real: it is an open standard, works offline, costs nothing, and is supported by thousands of services. Its weaknesses are structural. The shared secret exists in two places, so a server-side database leak can expose every user's TOTP secret, letting an attacker generate valid codes forever until re-enrollment. More importantly, a TOTP code is a bearer token typed by a human: whatever page you type it into gets a code that works. A real-time phishing proxy — a fake login page that relays your entries to the real site instantly — can capture your password and your fresh TOTP code and complete the login within the validity window. TOTP stops credential stuffing and password reuse attacks cold, which is most of the everyday threat, but it does not stop a targeted, real-time phishing attack. That limitation is exactly what passkeys were designed to remove.
+
+<Callout title="Why SHA-1 is still fine here" tone="orange">
+  TOTP's default use of SHA-1 worries people who know SHA-1's collision resistance is broken. But HMAC does not rely on collision resistance the way signatures do; HMAC-SHA1 remains considered secure for this purpose, and the code's short lifetime and server-side rate limiting do the rest. The algorithm choice is not TOTP's weak point — phishing is.
+</Callout>
+
+## Push approvals: tapping "yes" instead of typing digits
+
+Many services — banks, Microsoft and Google accounts, Duo-protected workplaces — replace typed codes with a push notification. You enter your password on the website; the service sends a notification to the app registered on your phone; you tap Approve (often after a biometric unlock) and the login completes. Under the hood, the app holds a cryptographic key pair or a shared secret registered during enrollment, and approving signs or confirms a challenge tied to that specific login attempt, usually with context: the service name, approximate location, device, and time.
+
+Push is more usable than codes — no typing, no clock worries — and the context display can help you spot an approval you did not initiate. But push introduced its own famous attack: MFA fatigue, also called push bombing. An attacker who has your password triggers approval requests again and again, at 2 a.m., dozens of times, betting that you will eventually tap Approve just to make the buzzing stop, or tap it by reflex while half asleep. This technique has succeeded against real companies, including in the 2022 Uber breach, where repeated push requests plus a convincing message to the employee led to an approval.
+
+Defenses against fatigue are now standard in mature systems. Number matching asks you to type or select the two-digit number shown on the login screen into the phone app, proving you are looking at the actual login attempt rather than blindly approving. Rate limiting caps how many pushes can be sent. Additional context — a map, the requesting device — makes an attacker's request look wrong. Some systems add risk signals and simply refuse push for logins that look anomalous. If your provider offers number matching, turn it on; it converts push from a reflex into a check.
+
+Push also depends on infrastructure TOTP does not: the phone needs connectivity, the push service (Apple's or Google's) must deliver promptly, and the enrollment is bound to one app installation. Lose the phone and you are into recovery flows. That trade — convenience and context in exchange for connectivity and fatigue risk — is reasonable for many people, provided number matching is enabled.
+
+## SMS codes: better than nothing, weaker than everything else
+
+The oldest widespread second factor sends a code by text message. You log in, the service texts a six-digit code to your phone number, you type it back. SMS 2FA undeniably stops the most common attacks: a leaked password alone cannot get in. For accounts where it is the only option, it is far better than no second factor at all.
+
+Its weaknesses, though, are well documented, and the U.S. National Institute of Standards and Technology (NIST) has for years treated SMS as a restricted authenticator in its digital identity guidelines. The core problem is that a phone number is not a device you hold; it is an entry in a carrier's routing table. In a SIM-swap attack, a criminal convinces or bribes a carrier employee to move your number to a SIM the criminal controls, and thereafter your texts — including every login code — arrive on the attacker's phone. Number port-out fraud, SS7 signaling interception, malware on the phone reading messages, and simple notification previews on a lock screen add further exposure. SMS codes are also typed codes, so real-time phishing proxies defeat them just as they defeat TOTP, with the added risk that the code may arrive on a device the attacker has already taken over.
+
+The practical guidance is a hierarchy, not absolutism. Prefer passkeys or hardware keys; then authenticator-app TOTP or number-matching push; then SMS only when nothing better is offered. If you must use SMS, protect the number itself: set a carrier account PIN or port-out lock, since the carrier account becomes part of your security perimeter.
+
+## Hardware security keys and passkeys: cryptography bound to the real site
+
+The strongest widely available authentication today comes from the FIDO Alliance standards: FIDO2, which combines the WebAuthn API in browsers with the CTAP protocol for authenticators. Its credentials are called passkeys when they are discoverable, synced credentials managed by a platform such as Apple, Google, or Microsoft, and security keys when they live on a dedicated USB/NFC hardware token such as a YubiKey. The cryptography underneath is the same, and it is fundamentally different from codes.
+
+Registration creates a fresh public-key pair for that one website. The private key never leaves the authenticator — the phone's secure enclave, the computer's TPM, or the hardware key. The server stores only the public key. At login, the server sends a random challenge; the browser checks that the site's origin matches the credential's registered relying-party identifier; the authenticator, after you confirm presence or pass a biometric/PIN check, signs the challenge together with data that includes a hash of the origin. The server verifies the signature with the stored public key.
+
+Every property that matters falls out of that design. There is no shared secret on the server, so a database breach leaks only public keys, which are useless for impersonation. Each site gets a different key pair, so credentials cannot be correlated or replayed across sites. Most importantly, the signature is bound to the genuine origin: a phishing site at a lookalike domain literally cannot obtain a valid signature for the real domain, because the browser and authenticator will only sign for the domain the credential was created for, and the user cannot be talked into overriding that — there is no code to read out, type, or approve on the wrong site. Real-time phishing proxies, the attack that defeats TOTP, SMS, and push, simply do not work against passkeys.
+
+Passkeys also collapse the two factors into one gesture. Possession of the device plus a biometric or PIN unlock is two factors — have and are/know — delivered in a single tap, often replacing the password entirely rather than supplementing it. Synced passkeys are encrypted and synchronized through your platform account (iCloud Keychain, Google Password Manager, and similar), so losing one phone does not lose the credential; device-bound passkeys on hardware keys never leave the token, which some high-security policies prefer. The trade-offs are ecosystem maturity: recovery when you lose access to the syncing account, uneven support across older devices and browsers, and the need to plan for the day the platform account itself is the thing you cannot get into. None of that changes the direction of travel — passkeys are where consumer authentication is going, because they are simultaneously easier and harder to phish than everything before them.
+
+<Callout title="The phishing test" tone="green">
+  Ask of any login method: if I were tricked into using it on a perfect copy of the real site, would the attacker get in? Typed codes and push approvals: yes, if relayed in real time. Passkeys and hardware keys: no, because the credential is cryptographically bound to the real domain and the browser enforces it. That single question explains most of modern authentication design.
+</Callout>
+
+## Comparing the methods honestly
+
+| Method | How it proves you | Works offline | Phishing-resistant | Main weakness |
+| --- | --- | --- | --- | --- |
+| SMS code | Code texted to your number | No | No | SIM swap, interception, phishing relay |
+| TOTP app code | Shared secret + current time | Yes | No | Real-time phishing; secret stored on server |
+| Push approval | App confirms a login challenge | No | No (better with number matching) | MFA fatigue; needs connectivity |
+| Hardware security key | Signs challenge; key never leaves token | Yes (local tap) | Yes | Cost; can be lost; needs a spare |
+| Passkey (synced) | Signs challenge; key in secure hardware, synced encrypted | Yes, on device | Yes | Depends on platform account recovery |
+
+No row in that table is "bad" in absolute terms — SMS 2FA on an account that offers nothing else still blocks the mass credential-stuffing attacks that compromise most accounts. The table is about matching strength to stakes. Email, banking, password-manager, and platform accounts are the keys to everything else — password resets for dozens of services flow through your inbox — so those deserve passkeys or hardware keys. A forum account can live with TOTP. The mistake is not choosing a mid-tier method; it is leaving the crown-jewel accounts on password-only while carefully protecting trivia.
+
+## Enrollment, recovery codes, and the lockout problem
+
+Every 2FA system has a second, quieter system attached: recovery. When you enable an authenticator app, most services offer a set of one-time backup codes. Each code works once, in place of the second factor, if you lose your phone. These codes are, in effect, spare keys to the account, and they deserve treatment to match: store them in your password manager or printed in a safe place, not in a screenshot that syncs to the same cloud account the codes are meant to rescue. Regenerate them if you suspect exposure, and remember that using one usually invalidates only that code, not the set.
+
+Recovery design is where security and usability collide. Make recovery too easy — "we texted a code to the number on file," a support agent who can be socially engineered — and attackers skip the strong front door and walk through recovery instead. Make it too hard and legitimate users lose accounts permanently, which is why consumer services keep weaker fallback paths and why your personal planning matters: enroll a second authenticator or a spare hardware key before you need it, keep backup codes current, and make sure the email account that receives reset links is itself protected by the strongest method you have.
+
+A few habits prevent most lockouts. When you get a new phone, transfer authenticator secrets or re-enroll before wiping the old one; many authenticator apps now offer encrypted cloud backup, which is convenient but makes that cloud account a high-value target to protect accordingly. Register two hardware keys where supported — one on your keychain, one at home — because a single key is a single point of failure. And test your recovery path once, calmly, rather than discovering its gaps during a crisis.
+
+## Sessions: the factor you already passed
+
+One more piece completes the picture. After you pass both factors, the site typically sets a session cookie, and subsequent requests present that cookie instead of re-asking for credentials. That cookie becomes a bearer token: malware or a stolen browser profile can hijack the session without knowing your password or passing 2FA at all. This is why "remember this device for 30 days" is a real security decision, why sensitive actions such as changing your password, adding a new authenticator, or moving money should demand a fresh factor check (step-up authentication), and why signing out of unknown sessions in account settings is worth doing after any scare. 2FA guards the front door at login time; session hygiene guards everything after.
+
+## A practical setup that balances safety and sanity
+
+For most people in the United States and elsewhere, a sensible configuration looks like this. Turn on passkeys wherever offered, especially for email, banking, Apple/Google/Microsoft accounts, and your password manager. Where passkeys are unavailable, use an authenticator app or number-matching push rather than SMS. Save backup codes in your password manager and, for the most critical accounts, on paper at home. Protect your carrier account with a PIN and port lock if any account still depends on SMS. Keep your phone locked with a strong passcode and biometrics, since the phone now holds your second factors. Review active sessions and authorized devices a few times a year, and remove anything you do not recognize.
+
+None of this requires expertise — an afternoon of enrollment buys protection that holds against the attacks actually used at scale: credential stuffing from breach dumps, password spraying, and opportunistic phishing. Targeted attackers with real-time proxies are rarer, and passkeys close even that door.
+
+## FAQ
+
+### Is two-factor authentication the same as two-step verification?
+
+They are used interchangeably in everyday language. Strictly, two-factor means proofs from two different categories (know, have, are), while two-step can mean two proofs of any kind, including two passwords. Most consumer "two-step verification" is genuine 2FA — a password plus a code or approval — but the distinction is why a password plus a security question adds little.
+
+### Can someone bypass 2FA if they steal my password?
+
+With TOTP, push, or SMS, a stolen password alone is not enough; the attacker also needs your code or approval, which is the point. The known bypasses are social and procedural rather than mathematical: real-time phishing that relays your code as you type it, MFA fatigue against push, SIM swap against SMS, weak account-recovery flows, and session-cookie theft after login. Passkeys and hardware keys resist the phishing and relay routes entirely.
+
+### What happens if I lose my phone?
+
+You fall back on whatever recovery you set up: backup codes, a second enrolled authenticator or hardware key, synced passkeys restored to a new device through your platform account, or the service's account-recovery process. This is why enrolling a spare method and storing backup codes before anything goes wrong matters more than which app you choose.
+
+### Are passkeys really safer than an authenticator app?
+
+Yes, in the ways that matter most. A passkey's private key never leaves your device, the server stores only a public key, and the signature is bound to the real website's domain, so phishing pages cannot capture anything reusable. TOTP codes can be relayed by a fake site in real time and the shared secret sits on the server. TOTP remains a solid second factor; passkeys are simply a stronger design.
+
+### Should I use SMS codes if that is the only option?
+
+Yes. SMS 2FA still blocks the most common mass attacks, where criminals replay leaked passwords. Just protect the phone number with a carrier PIN or port-out lock, and upgrade to an app, push with number matching, or a passkey if the service later offers one.
+
+## Conclusion
+
+Two-factor authentication works by demanding independent evidence, not just a repeated secret. TOTP codes derive that evidence from a shared secret and the clock — simple, offline, and effective against password theft, but relayable by a convincing fake page. Push approvals trade typing for context and must be defended against fatigue with number matching. SMS codes tie your security to a carrier's routing table and should be a last resort. Passkeys and hardware keys change the underlying cryptography: a private key that never leaves your device signs a challenge bound to the genuine site, leaving phishers with nothing to steal and servers with nothing worth leaking. Choose the strongest method each important account offers, plan recovery before you need it, and the humble login prompt stops being the weakest link in your digital life.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with staying safe online and handling everyday documents and links:
+
+- [What Is Phishing?](https://meridianparagon.com/blog/what-is-phishing) — learn how phishing attacks work and how to spot the fake pages that try to steal codes.
+- [What Is Cybersecurity?](https://meridianparagon.com/blog/what-is-cybersecurity) — a plain-English tour of the core ideas behind protecting accounts and data.
+- [Blur Face](https://meridianparagon.com/blur-face) — blur faces in photos before sharing them, right in your browser.
+- [Unlock PDF](https://meridianparagon.com/unlock-pdf) — remove a password you know from a PDF so it opens without prompting.
+- [WhatsApp Link Generator](https://meridianparagon.com/whatsapp-link-generator) — create click-to-chat WhatsApp links with a prefilled message.

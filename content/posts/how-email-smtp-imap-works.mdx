@@ -1,0 +1,167 @@
+import { Callout } from '@/components/Callout';
+
+## The oldest app on the internet still runs the world
+
+Email predates the web by roughly two decades. The first networked messages moved between machines on ARPANET in 1971, the familiar `user@host` address format dates to that same era, and the core protocols that carry your mail today were standardized in the early 1980s. Yet email is not a museum piece. It remains the identity layer of the internet: password resets, receipts, contracts, job offers, two-factor codes, and legal notices all flow through it. Somewhere north of 300 billion messages are sent every day, and almost every account you own is anchored to an inbox.
+
+What surprises most people is how little of that system resembles a modern app. There is no single company, no central server, and no real-time connection between sender and recipient. Email is a store-and-forward system built from independent servers that hand messages to each other using plain-text conversations you could type by hand. When you press Send, your message begins a journey through at least four distinct systems: a submission server that accepts it from you, a relay that routes it across the internet, a receiving server that decides whether to trust it, and a mailbox server that stores it until the recipient's phone, laptop, and tablet all synchronize the same view of it. Three protocols divide that labor. SMTP moves mail between servers. IMAP keeps mailboxes synchronized across devices. And a supporting cast — DNS records, TLS encryption, and authentication standards like SPF, DKIM, and DMARC — decides whether a message is delivered, filed as spam, or rejected outright.
+
+This article follows one message through that entire journey. You will see what actually happens in the seconds after you press Send, why email sometimes arrives instantly and sometimes takes hours, why a message can land in spam even though it is perfectly legitimate, and why the protocol designed for a trusting academic network in 1982 now carries an enormous defensive apparatus that its inventors never imagined.
+
+<Callout title="The one-sentence version" tone="green">
+  SMTP pushes a message from server to server until it reaches the recipient's mail server, which stores it in a mailbox; IMAP then lets every one of the recipient's devices view and manipulate that same server-side mailbox, so read state, folders, and deletions stay in sync everywhere.
+</Callout>
+
+## First principles: store-and-forward, not a phone call
+
+To understand email, abandon the mental model of a chat app. In messaging, both parties connect to one company's servers, and delivery is a database write. Email has no such center. Anyone can run a mail server for a domain they control, and that server must be able to exchange mail with every other server on earth, including ones run by competitors, governments, and hobbyists. The system is federated by design, closer to the postal service than to a phone call: you hand a letter to your local post office, it travels through sorting facilities you will never see, and it waits in the recipient's mailbox until they collect it. The recipient does not need to be online, awake, or even aware that you sent anything.
+
+That design has deep consequences. Because servers are independent, no single party can guarantee delivery, enforce identity, or stop abuse globally. Because messages wait in queues, email tolerates outages gracefully — a server that is down for an hour simply receives its mail late. And because the original protocols assumed a small, trusting network of researchers, almost every modern feature — authentication, encryption, spam filtering — had to be layered on afterward without breaking compatibility with billions of existing mailboxes. Email's quirks are not accidents; they are the fossil record of forty years of scaling a system that was never allowed to stop.
+
+It also helps to separate three things people casually call "email." The message itself is a structured text document defined by RFC 5322: headers, a blank line, and a body, extended by MIME to carry HTML, images, and attachments. The transport is SMTP, defined by RFC 5321, which moves that document between machines. The mailbox access layer — IMAP, defined by RFC 9051, or the older POP3 — is how your devices read what the server stored. A failure in any one layer looks completely different from a failure in another, which is why "email is down" can mean five unrelated things.
+
+![Illustration of a glowing envelope traveling along a luminous network path between mail servers, passing relay hops and security checkpoints before reaching an inbox](/images/how-email-smtp-imap-works.jpg)
+
+## Step one: submission — your client hands the message to your provider
+
+The journey starts in your mail app or webmail tab. When you press Send, the client does not contact the recipient's server directly. Instead it connects to your own provider's submission server, typically on port 587, authenticates with your credentials (increasingly via OAuth rather than a raw password), and uploads the message using SMTP with extensions — the "submission" profile described in RFC 6409. This distinction matters. Port 25, the classic SMTP port, is for server-to-server relay and is blocked for outbound use by most residential internet providers precisely because compromised home computers once flooded the network with spam through it. Port 587 is for authenticated users submitting their own mail, and your provider holds you accountable for what you send through it.
+
+During submission, your provider does far more than accept bytes. It checks that the From address belongs to you, applies your account's sending limits, scans the message for malware and outbound spam patterns, and — critically — signs it with DKIM, a cryptographic signature we will return to shortly. It also rewrites or adds headers that record where the message entered the system. Only after all of that does the message enter an outbound queue, where a mail transfer agent (MTA) such as Postfix, Exim, or a cloud provider's proprietary system takes responsibility for delivering it.
+
+Note what has not happened yet: nothing has reached the recipient, and your client is already done. The "sent" checkmark means your provider accepted responsibility, not that delivery occurred. If delivery later fails permanently, the failure comes back as a separate message — a bounce — minutes or days later. That asynchrony is fundamental to email and explains a great deal of its behavior, from delayed bounce notices to the fact that "unsend" features are really just a few seconds of deliberate delay before submission.
+
+## Step two: finding the destination with DNS MX records
+
+Your provider's MTA now needs to know where mail for the recipient's domain goes. It asks DNS for the domain's MX (mail exchanger) records. An MX record names one or more hostnames that accept mail for the domain, each with a priority number; lower is preferred. A domain might publish two MX hosts for redundancy, or point its MX at a giant provider — which is why mail for a small company can be hosted by Google or Microsoft while its website lives somewhere else entirely. If a domain has no MX record, SMTP falls back to the domain's A or AAAA address record, a legacy behavior that occasionally surprises people.
+
+The MTA resolves the chosen MX hostname to IP addresses, opens a TCP connection to port 25, and begins an SMTP conversation. This conversation is worth seeing once, because it reveals how trusting the original design was:
+
+```text
+S: 220 mx.example.com ESMTP ready
+C: EHLO mail.sender-provider.com
+S: 250-mx.example.com Hello
+S: 250-STARTTLS
+S: 250 SIZE 35882577
+C: STARTTLS
+S: 220 2.0.0 Ready to start TLS
+   ... encrypted channel established ...
+C: EHLO mail.sender-provider.com
+C: MAIL FROM: <alice@sender-provider.com>
+S: 250 2.1.0 OK
+C: RCPT TO: <bob@example.com>
+S: 250 2.1.5 OK
+C: DATA
+S: 354 End data with <CR><LF>.<CR><LF>
+C: From: Alice <alice@sender-provider.com>
+C: To: Bob <bob@example.com>
+C: Subject: Quarterly report
+C: ...message body...
+C: .
+S: 250 2.0.0 OK: queued as 4F3A21
+C: QUIT
+```
+
+Several details in that exchange carry the whole architecture. The envelope addresses in `MAIL FROM` and `RCPT TO` are separate from the `From:` and `To:` headers inside the message — exactly like a paper envelope versus the letter inside. Delivery and bounces use the envelope; your mail app displays the headers. That separation is legitimate and necessary (mailing lists and forwarding depend on it), but it is also why the displayed sender can be spoofed, and why authentication standards exist to bind the two together. The `EHLO` greeting announces the sending hostname, which receivers check against DNS as a basic honesty test. `STARTTLS` upgrades the plaintext connection to TLS encryption, though historically this was opportunistic: if encryption failed, many servers would deliver in cleartext rather than not at all, a compromise now being tightened by standards like MTA-STS and DANE that let domains demand encryption. Finally, the `250 OK: queued` response is the moment responsibility transfers. The receiving server has accepted the message, and from here the sender's job is done — even if the message is later filed as spam or silently discarded by a filter.
+
+<Callout title="Envelope versus letter" tone="blue">
+  SMTP delivers to the envelope recipient and sends bounces to the envelope sender, regardless of what the message headers say. When you inspect a suspicious email, the headers your app shows are the letter; the envelope and the authentication results recorded by the receiving server tell you who actually handed it over.
+</Callout>
+
+## Queues, retries, and why email is sometimes slow
+
+If the receiving server is unreachable, busy, or temporarily refusing mail with a 4xx reply code, the sending MTA does not give up. It keeps the message in its queue and retries on a schedule — typically after a few minutes, then with increasing intervals, for up to several days (four to five days is common) before finally bouncing it back to the sender. This retry behavior is why email survives outages that would break a chat system, and also why a message to a misconfigured server can arrive three days late with no explanation. Conversely, a 5xx reply is a permanent failure: the mailbox does not exist, the message is too large, or the receiver has rejected it as spam, and the sender generates a bounce immediately.
+
+Size limits deserve a mention because they still bite. The `SIZE` extension in the greeting above advertises a maximum message size, commonly 25 to 50 MB. Attachments are encoded in base64 by MIME, which inflates them by roughly a third, so a 20 MB file can exceed a 25 MB limit once encoded. When a large attachment bounces, this arithmetic is usually why.
+
+Relaying adds another subtlety. In the classic model, a message might pass through several MTAs — a departmental server, a university gateway, an ISP relay — each adding a `Received:` header that timestamps the hop. Those headers, read bottom to top, are the message's travel diary, and they are the first thing a mail administrator examines when a message is delayed or suspicious. Modern cloud mail usually takes a shorter path, but the headers remain, and learning to read them is the closest thing email has to a flight recorder.
+
+## The trust problem: SPF, DKIM, and DMARC
+
+SMTP was designed for a network where every participant was known and well-behaved. It has no built-in proof of who sent a message. Anyone can connect to a mail server and claim, in both envelope and headers, to be anyone else. For decades that openness was a feature; then spam and phishing industrialized, and the industry had to retrofit identity onto a protocol that lacked it. Three DNS-based standards do most of that work today, and understanding them explains most modern delivery behavior.
+
+SPF (Sender Policy Framework, RFC 7208) lets a domain publish, in a DNS TXT record, which servers are authorized to send mail using its name in the envelope. The receiver compares the connecting server's IP address against that list. SPF is simple and effective against crude forgery, but it breaks when mail is forwarded, because the forwarding server is not on the original domain's list.
+
+DKIM (DomainKeys Identified Mail, RFC 6376) takes a cryptographic approach. The sending domain signs selected headers and a hash of the body with a private key; the receiver fetches the matching public key from DNS and verifies that the signed content arrived unchanged and was authorized by the domain. Because the signature travels with the message, DKIM survives forwarding as long as the forwarder does not modify the signed parts. When your provider signed your message during submission, this is what it was doing.
+
+DMARC (RFC 7489) ties the two together and answers the question receivers actually care about: does the domain in the visible `From:` header align with a domain that passed SPF or DKIM? The domain owner publishes a policy — monitor, quarantine, or reject — telling receivers what to do when alignment fails, plus an address where receivers send aggregate reports. DMARC is what finally made it possible for a bank to say "if a message claiming to be from us fails these checks, delete it," and mean it. Since 2024, the largest mailbox providers have required bulk senders to publish DMARC records and keep spam complaint rates below strict thresholds, which turned these standards from best practice into table stakes.
+
+<Callout title="Why legitimate mail lands in spam" tone="amber">
+  Spam filtering is reputation arithmetic, not a single verdict. Authentication results, the sending IP's history, complaint rates, message content, link destinations, and engagement signals all feed a score. A brand-new domain, a missing DMARC record, or a sudden volume spike can push honest mail into the spam folder until the sender earns a track record.
+</Callout>
+
+Beyond authentication, receivers run layers of filtering: blocklists of known abusive IPs and domains, content and URL analysis, attachment detonation, and machine-learned models trained on billions of messages. Greylisting — temporarily rejecting mail from unknown senders, on the theory that real MTAs retry and spam bots often do not — still exists in places. The practical lesson for anyone sending mail that matters is that deliverability is an engineering discipline of its own: authenticate with SPF, DKIM, and DMARC, warm up new sending infrastructure gradually, keep lists clean, and monitor the reports DMARC sends back.
+
+## Step three: delivery into the mailbox
+
+Once the receiving server accepts a message, a delivery agent files it into the recipient's mailbox store, applying server-side rules along the way: spam folder placement, filters the user created, forwarding addresses, vacation responders, and quota checks. This store is the single source of truth. The message now exists in exactly one authoritative place, and everything the recipient sees on every device is a synchronized view of it. That sentence is the key to IMAP, and to why modern email feels so different from the POP3 era.
+
+Under POP3, the older retrieval protocol, a client typically downloaded messages and deleted them from the server. Mail lived on whichever machine fetched it first, which was tolerable when everyone had one computer and disastrous once phones arrived. IMAP inverted the model: the server keeps the mail, organizes it into folders, tracks flags such as read, flagged, and answered, and clients manipulate that shared state. Read a message on your phone and it is read on your laptop, because both are looking at the same server-side flag. Move it to a folder, delete it, star it — every device converges on the same result.
+
+## IMAP: a remote control for a server-side mailbox
+
+IMAP, now at version 4rev2 in RFC 9051, is a stateful, text-based protocol usually spoken over TLS on port 993. A session begins with authentication, then the client selects a mailbox (INBOX, Sent, Archive, or any user folder) and issues commands, each tagged so responses can be matched even when the server sends unsolicited updates. The protocol is designed for partial, efficient access: a client can fetch just headers to build a message list, then fetch a single body part — the text, but not the 10 MB attachment — when you open the message. MIME structure makes this possible, because the server understands the message as a tree of parts and can serve any subtree on request.
+
+Three mechanisms make IMAP feel instant. First, unique identifiers: every message in a folder has a UID that never changes, so clients cache aggressively and ask only "what is new since UID 4821?" Second, the IDLE extension lets a client hold a connection open and receive push notifications the moment new mail arrives, which is how desktop clients show messages within seconds. (Phones often use provider-specific push services instead, for battery reasons, but the principle is the same.) Third, server-side search lets a client ask the server to find messages matching criteria across years of mail without downloading them — essential when the mailbox holds a decade of correspondence.
+
+IMAP also explains some familiar frustrations. "Deleting" in many clients first moves a message to Trash or marks it with a deleted flag and expunges later, so storage is not freed until the trash is emptied. Folder names and special folders (Sent, Drafts, Junk) are conventions negotiated between client and server, which is why a misconfigured client can create a duplicate "Sent Items" folder. And because state is shared, a misbehaving client that marks everything read or syncs a local deletion does so everywhere, immediately. The power and the risk come from the same place: there is one mailbox, and every device holds the remote control.
+
+## SMTP, IMAP, and POP3 compared
+
+| Property | SMTP | IMAP | POP3 |
+| --- | --- | --- | --- |
+| Job | Move mail between servers and accept submissions | Synchronize a server-side mailbox across devices | Download mail to one device |
+| Direction | Push | Two-way state sync | Pull, usually delete after |
+| Typical ports | 25 relay, 587 submission, 465 implicit TLS | 993 with TLS | 995 with TLS |
+| Where mail lives | In transit queues | On the server | On the fetching device |
+| Folders and flags | Not applicable | Server-side, shared by all clients | Local only |
+| Modern status | Universal, irreplaceable | The default for mailbox access | Legacy, niche use |
+
+Webmail fits into this picture as just another client: the web interface talks to the same mailbox store, often through internal APIs rather than IMAP, which is why webmail and your phone stay in sync. Likewise, the big providers offer proprietary sync protocols for their own apps, but underneath, the model IMAP defined — server-side mail, shared state, partial fetch, push notification — is the model everyone implements.
+
+## Encryption: protected in transit, exposed at rest
+
+Modern email is usually encrypted between hops with TLS, and submission and IMAP connections are encrypted end to end between you and your provider. But email is not end-to-end encrypted in the way a modern messaging app is. Each server that handles a message can read it, because servers must scan, filter, index, and store it. STARTTLS historically allowed fallback to plaintext, and while MTA-STS, DANE, and TLS reporting have tightened that considerably, the architecture remains "encrypted on the wire, readable at the endpoints." True end-to-end email encryption exists — OpenPGP and S/MIME — but decades of usability friction have kept it a specialist tool. When a message truly must be private from every intermediary, email is the wrong medium, and knowing why is more useful than hoping otherwise.
+
+## What this means in practice
+
+If you run a domain, the checklist writes itself: publish MX records pointing at a reputable provider, configure SPF to list exactly your senders, enable DKIM signing, add a DMARC record starting in monitor mode and tighten it as reports come in, and use authenticated submission on port 587 rather than relaying through port 25. If you build software that sends mail — receipts, resets, notifications — use a dedicated sending service, separate transactional mail from marketing mail on different subdomains so a marketing mistake cannot poison password-reset delivery, and watch bounce and complaint rates as production metrics. If you are a user wondering where a message went, remember the layers: check spam, check whether the sender got a bounce, and know that "sent" only ever meant "accepted by the first server."
+
+## Frequently asked questions
+
+### Why did my email arrive hours late?
+
+Usually a queue retry. If the receiving server was down, overloaded, or temporarily refusing mail with a 4xx code, the sending server holds the message and retries with increasing delays, sometimes for days. Greylisting by the receiver, a full mailbox, or a large attachment near the size limit can cause the same symptom. The `Received:` headers show exactly where the time went.
+
+### What is the difference between SMTP and IMAP in one line?
+
+SMTP sends and relays mail between servers; IMAP lets your devices read and organize the mail stored on your provider's server. You need SMTP (or webmail) to send and IMAP to keep every device in sync.
+
+### Why does email from my own domain go to spam?
+
+Most often authentication or reputation: missing or misaligned SPF, DKIM, or DMARC records, a new domain with no sending history, shared sending IPs with poor reputation, or content and links that resemble bulk mail. Publish all three authentication records, send consistent volumes, and check the DMARC aggregate reports to see how receivers judge you.
+
+### Is email encrypted?
+
+Between modern servers and between your devices and your provider, usually yes, via TLS. But each server that processes the message can read it, so email is not end-to-end encrypted by default. For content that must stay private from intermediaries, use a tool designed for that, or add OpenPGP or S/MIME.
+
+### Why do bounces sometimes arrive days after sending?
+
+Because the sending server retries temporary failures for several days before giving up. Only when the retry window expires — or the receiver returns a permanent 5xx error — is a bounce generated and delivered back to the envelope sender.
+
+### Can I still use POP3?
+
+You can, and some archival or single-device workflows prefer it, but it downloads mail to one device and typically removes it from the server, so phones and laptops will disagree about what exists. For almost everyone, IMAP's shared server-side mailbox is the right default.
+
+## Conclusion
+
+Email endures because its architecture matches its job. Store-and-forward relay through independent servers makes it resilient, federated, and impossible for any single party to switch off. SMTP's simple, text-based handoffs — envelope separate from letter, responsibility transferred with a `250 OK` — scaled from a research network to the planet, and the identity layer of SPF, DKIM, and DMARC was grafted on when trust could no longer be assumed. IMAP completed the picture by moving the mailbox to the server and turning every device into a synchronized window onto it. The next time a message appears on your phone seconds after a colleague hits Send on another continent, you know the path it took: submission, DNS lookup, an authenticated and signed relay, a receiver's trust calculation, delivery into a mailbox store, and a push to every device you own. Fifty-year-old ideas, still carrying the world's most important messages.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with the documents and attachments that travel through your inbox every day:
+
+- [Invoice Generator](https://meridianparagon.com/invoice-generator) — create a clean, professional invoice and download it ready to email.
+- [Markdown to Word](https://meridianparagon.com/markdown-to-word) — turn Markdown notes into a formatted Word document for sharing.
+- [Word to PDF](https://meridianparagon.com/word-to-pdf) — convert Word files to PDF so attachments look identical everywhere.
+- [Text to PDF](https://meridianparagon.com/text-to-pdf) — wrap plain text into a tidy PDF in seconds.
+- [PDF to Word](https://meridianparagon.com/pdf-to-word) — convert a PDF attachment back into an editable Word document.

@@ -1,3 +1,13 @@
+import HowVirtualMachinesHypervisorsWork from './posts/how-virtual-machines-hypervisors-work.mdx';
+import HowCdnsWork from './posts/how-cdns-work.mdx';
+import HowTwoFactorAuthenticationWorks from './posts/how-two-factor-authentication-works.mdx';
+import HowSqlQueriesAreExecuted from './posts/how-sql-queries-are-executed.mdx';
+import HowQuantumComputersWork from './posts/how-quantum-computers-work.mdx';
+import HowGpsWorks from './posts/how-gps-works.mdx';
+import HowEmailSmtpImapWorks from './posts/how-email-smtp-imap-works.mdx';
+import HowCssLayoutFlexboxGridWorks from './posts/how-css-layout-flexbox-grid-works.mdx';
+import HowHashTablesWork from './posts/how-hash-tables-work.mdx';
+import HowLargeLanguageModelsWork from './posts/how-large-language-models-work.mdx';
 import HowHttp2Http3Work from './posts/how-http2-http3-work.mdx';
 import HowBlockchainsWork from './posts/how-blockchains-work.mdx';
 import HowConvolutionalNeuralNetworksSee from './posts/how-convolutional-neural-networks-see.mdx';
@@ -59,6 +69,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-virtual-machines-hypervisors-work',
+    tags: ['virtual machines', 'hypervisor', 'virtualization', 'cloud computing', 'operating systems'],
+    title: 'How Virtual Machines and Hypervisors Work: One Computer, Many Illusions',
+    description: 'How hypervisors carve one physical computer into many isolated virtual machines — CPU virtualization from binary translation to VT-x, second-level memory translation, paravirtual devices, snapshots, live migration, and where the illusion leaks.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-virtual-machines-hypervisors-work.jpg', popular: 99, Content: HowVirtualMachinesHypervisorsWork,
+  },
+  {
+    slug: 'how-cdns-work',
+    tags: ['cdn', 'web performance', 'caching', 'edge computing', 'networking'],
+    title: 'How CDNs Work: Bringing the Internet Physically Closer to You',
+    description: 'How content delivery networks replicate your site to edge servers worldwide and route each visitor to a nearby copy — DNS and anycast routing, cache hits and misses, freshness headers, edge compute, and absorbing DDoS attacks and traffic spikes.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cdns-work.jpg', popular: 98, Content: HowCdnsWork,
+  },
+  {
+    slug: 'how-two-factor-authentication-works',
+    tags: ['two-factor authentication', 'totp', 'passkeys', 'account security'],
+    title: 'How Two-Factor Authentication Works: TOTP Codes, Push Approvals, and Passkeys',
+    description: 'How two-factor authentication actually works: the TOTP algorithm behind rotating six-digit codes, push approvals and MFA fatigue, why SMS codes are the weakest option, and how passkeys and hardware keys use origin-bound public-key cryptography to defeat phishing.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-two-factor-authentication-works.jpg', popular: 97, Content: HowTwoFactorAuthenticationWorks,
+  },
+  {
+    slug: 'how-sql-queries-are-executed',
+    tags: ['sql', 'databases', 'query optimizer', 'query plans'],
+    title: 'How SQL Queries Are Executed: From Text to Query Plan to Rows',
+    description: 'How a database turns SQL text into rows: parsing and semantic analysis, query rewriting, the cost-based optimizer and its statistics, access methods, nested loop, hash and merge joins, the volcano execution model, and how to read EXPLAIN plans.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sql-queries-are-executed.jpg', popular: 96, Content: HowSqlQueriesAreExecuted,
+  },
+  {
+    slug: 'how-quantum-computers-work',
+    tags: ['quantum computing', 'qubits', 'superposition', 'entanglement'],
+    title: 'How Quantum Computers Work: Qubits, Superposition, and What They Cannot Do',
+    description: 'How quantum computers really work: qubits and superposition, entanglement, interference, Shor\'s and Grover\'s algorithms, quantum simulation, competing hardware platforms, decoherence and error correction — and the hard limits on what these machines cannot do.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-quantum-computers-work.jpg', popular: 95, Content: HowQuantumComputersWork,
+  },
+  {
+    slug: 'how-gps-works',
+    tags: ['gps', 'gnss', 'satellite navigation', 'trilateration'],
+    title: 'How GPS Works: Timing Signals From Space Pinpoint You on Earth',
+    description: 'How GPS pinpoints you with timing signals from space: the satellite constellation, pseudorandom codes, trilateration and the fourth satellite, relativity corrections, error sources, WAAS/RTK augmentation, other GNSS constellations, and jamming risks.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-gps-works.jpg', popular: 94, Content: HowGpsWorks,
+  },
+  {
+    slug: 'how-email-smtp-imap-works',
+    tags: ['email', 'smtp', 'imap', 'dns', 'deliverability'],
+    title: 'How Email Works: SMTP, IMAP, and the Journey of a Message',
+    description: 'Follow one email end to end: authenticated submission, DNS MX lookup, the SMTP relay conversation, queues and retries, SPF/DKIM/DMARC trust checks, spam filtering, mailbox delivery, and how IMAP keeps every device synchronized on one server-side mailbox.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-email-smtp-imap-works.jpg', popular: 93, Content: HowEmailSmtpImapWorks,
+  },
+  {
+    slug: 'how-css-layout-flexbox-grid-works',
+    tags: ['css', 'flexbox', 'grid', 'responsive design', 'web layout'],
+    title: 'How CSS Layout Works: Flexbox and Grid From First Principles',
+    description: 'Flexbox and Grid explained from their underlying models: the axis system, grow/shrink/basis space distribution, the automatic minimum size behind min-width: 0, Grid track sizing, the fr unit, minmax with auto-fit, subgrid, and how to choose between the two.',
+    category: 'Web Development', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-layout-flexbox-grid-works.jpg', popular: 92, Content: HowCssLayoutFlexboxGridWorks,
+  },
+  {
+    slug: 'how-hash-tables-work',
+    tags: ['hash tables', 'data structures', 'dictionaries', 'algorithms'],
+    title: 'How Hash Tables Work: The Data Structure Behind Every Dictionary',
+    description: 'How hash tables turn keys into array indexes for average constant-time lookup: hash functions, collisions, chaining versus open addressing, load factor, resizing, hash flooding, and how Python, Java, Rust, and Go implement their dictionaries.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-hash-tables-work.jpg', popular: 91, Content: HowHashTablesWork,
+  },
+  {
+    slug: 'how-large-language-models-work',
+    tags: ['large language models', 'transformers', 'attention', 'generative ai'],
+    title: 'How Large Language Models Work: Transformers, Tokens, and Prediction',
+    description: 'How large language models really work: tokenization, embeddings, transformer attention, pre-training by next-token prediction, sampling with temperature and top-p, fine-tuning and RLHF, context windows, retrieval, and why models hallucinate.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-large-language-models-work.jpg', popular: 90, Content: HowLargeLanguageModelsWork,
+  },
   {
     slug: 'how-http2-http3-work',
     tags: ['http/2', 'http/3', 'quic', 'web performance'],
