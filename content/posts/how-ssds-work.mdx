@@ -1,0 +1,143 @@
+import { Callout } from '@/components/Callout';
+
+## Storage with no moving parts
+
+A solid-state drive feels like magic the first time you use one. A laptop that used to take a minute to boot wakes in seconds. Applications open before your finger leaves the trackpad. A game level that once stuttered while textures streamed from a spinning platter loads in one smooth breath. And the drive itself is silent, small, and indifferent to being dropped — there is no platter, no read head hovering nanometers above a magnetic surface, no motor at all.
+
+That silence hides one of the most intricate pieces of engineering in a modern computer. An SSD is not simply "fast memory that remembers." It is a small computer in its own right: a controller running sophisticated firmware, a bank of NAND flash chips whose physics are fundamentally awkward — they can be written in small pieces but only erased in large ones, and every erasure damages them a little — and a layer of software, the flash translation layer, whose entire job is to hide that awkwardness behind the clean fiction of a disk made of numbered blocks. Understanding an SSD means understanding why that fiction is necessary, what it costs, and why, after enough writes, every SSD eventually wears out.
+
+This article walks through the whole stack. We will start with the physics of a single NAND flash cell and how it traps charge to store bits. We will see how cells are organized into pages and blocks, why erasing is different from writing, and how multi-level cells — SLC, MLC, TLC, and QLC — trade speed and endurance for capacity. Then we will meet the controller and its flash translation layer: wear leveling, garbage collection, over-provisioning, and the TRIM command. Finally, we will look at interfaces like SATA and NVMe, error correction, endurance ratings like TBW and DWPD, and the practical question every owner eventually asks: how long will this drive actually last, and what should you do to help it?
+
+## The floating gate: storing bits as trapped electrons
+
+NAND flash descends from the floating-gate transistor, invented in the late 1960s and turned into flash memory by Fujio Masuoka at Toshiba in the 1980s. A normal transistor has a control gate: apply voltage, and current flows between source and drain; remove it, and current stops. A floating-gate transistor adds a second gate, completely surrounded by insulating oxide, sitting between the control gate and the channel. Because it is electrically isolated — floating — charge placed on it stays there for years without power.
+
+To **program** (write) a cell, the drive applies a relatively high voltage that forces electrons to tunnel through the thin oxide layer onto the floating gate, a quantum-mechanical process called Fowler–Nordheim tunneling. Those trapped electrons partially cancel the control gate's electric field, raising the cell's **threshold voltage**: it now takes more voltage on the control gate before the transistor turns on. To **read** the cell, the drive applies a reference voltage and checks whether current flows. If the threshold has been raised above the reference, no current flows, and the cell reads as one value; if not, it reads as the other. To **erase**, a high voltage of the opposite polarity pulls the electrons back off the floating gate, lowering the threshold again.
+
+Every part of that story matters. Tunneling requires high voltages, generated on-chip by charge pumps, which is why writing flash is slower and more energy-hungry than reading it. The oxide layer is stressed every time electrons are forced through it, and over thousands of program/erase cycles it degrades: charge leaks, thresholds drift, and cells eventually become unreadable. That is the physical root of SSD wear. And because the stored quantity is an analog amount of charge, not a clean digital switch, flash is inherently a technology of margins and probabilities — a theme that returns at every level of SSD design.
+
+Modern NAND rarely uses a literal floating gate anymore. Most current designs use **charge-trap flash**, where electrons are stored in an insulating silicon nitride layer rather than a conductive polysilicon gate. Charge-trap cells are smaller, easier to stack in three dimensions, and less vulnerable to a single oxide defect draining the whole cell, because the charge sits in isolated traps rather than on one conductor. The principle is identical, though: bits are quantities of trapped charge, read as threshold voltages.
+
+<Callout title="The one-sentence version" tone="green">
+  An SSD stores bits as trapped electric charge in NAND flash cells that can be read in small pages, written once per page, and erased only in large blocks — and a controller with wear-leveling firmware hides that awkward physics behind the illusion of an ordinary disk, until the cells wear out from repeated erasing.
+</Callout>
+
+## Pages, blocks, and the erase-before-write problem
+
+NAND cells are wired together in strings — the "NAND" name comes from the series arrangement resembling a NAND logic gate — and organized into a strict hierarchy. The smallest unit you can read or write is a **page**, typically 4 KB, 8 KB, or 16 KB in modern drives. Pages are grouped into **blocks**, often 128 to 512 pages, making a block anywhere from 512 KB to several megabytes. Blocks are grouped into **planes**, planes into **dies**, and dies are stacked inside packages; a single SSD may contain dozens of dies, all of which the controller can operate in parallel.
+
+The catch is asymmetry. You can read a page quickly, in tens of microseconds. You can program an erased page, more slowly, in hundreds of microseconds. But you cannot overwrite a page in place, and you cannot erase a single page. Erasure happens a whole block at a time, takes on the order of a millisecond or more, and must happen before any page in that block can be written again. A freshly erased block reads as all ones; programming flips selected bits toward zero; only erasing resets them.
+
+This single constraint shapes everything. Imagine a database updating one 4 KB record. On a hard disk, the head seeks to that sector and rewrites it. On an SSD, the corresponding page cannot be rewritten. The controller instead writes the new version to a fresh, already-erased page somewhere else, updates its internal map to point at the new location, and marks the old page **invalid** — stale data still physically present but logically dead. Over time, blocks fill up with a mixture of valid pages and invalid ones. To reclaim a block, the controller must copy its surviving valid pages elsewhere, then erase the whole block so it can be reused. That housekeeping is **garbage collection**, and it is why SSD performance depends so heavily on how full the drive is and how much spare space the controller has to work with.
+
+![Illustration of a solid-state drive circuit board with glowing NAND flash chips and a magnified charge-trap cell holding trapped electrons](/images/how-ssds-work.jpg)
+
+## SLC, MLC, TLC, QLC: how many bits per cell
+
+A cell that stores one bit needs only two threshold-voltage levels: charged or not. That is **SLC**, single-level cell. It is fast, because programming to one of two widely separated levels is quick and forgiving; it is durable, enduring on the order of 50,000 to 100,000 program/erase cycles; and it is expensive, because one bit per cell means the least capacity per chip. SLC survives today mainly in specialized enterprise and industrial drives — and, interestingly, as a cache inside consumer drives, as we will see.
+
+Store two bits per cell and you need four voltage levels: **MLC**, multi-level cell, historically the mainstream choice, good for roughly 3,000 to 10,000 cycles. Three bits means eight levels: **TLC**, triple-level cell, now the default for consumer SSDs, enduring perhaps 1,000 to 3,000 cycles. Four bits means sixteen levels: **QLC**, quad-level cell, cheaper per gigabyte and increasingly common in large, read-heavy drives, but slower to write and good for only a few hundred to about 1,000 cycles. Research and early products push toward five bits per cell, PLC, with thirty-two levels squeezed into the same voltage window.
+
+The trade-off is fundamental. The total voltage range a cell can hold is fixed by physics, so each added bit halves the margin between adjacent levels. Smaller margins mean programming must place charge more precisely, which takes more steps and more time — hence slower writes. Reading must distinguish finer differences, which takes longer and fails more often as cells age and charge leaks. Neighboring cells interfere with each other electrically. And the oxide damage from each erase matters more when a tiny threshold drift can push a cell across a level boundary. Density is bought with speed, endurance, and error rate, and the controller's error correction has to make up the difference.
+
+| Cell type | Bits per cell | Voltage levels | Typical endurance (P/E cycles) | Typical role |
+| --- | --- | --- | --- | --- |
+| SLC | 1 | 2 | 50,000–100,000 | Enterprise, industrial, cache |
+| MLC | 2 | 4 | 3,000–10,000 | Older mainstream, some enterprise |
+| TLC | 3 | 8 | 1,000–3,000 | Mainstream consumer SSDs |
+| QLC | 4 | 16 | ~500–1,000 | High-capacity, read-heavy storage |
+| PLC | 5 | 32 | Lower still | Emerging, cost-focused |
+
+## 3D NAND: building upward instead of shrinking
+
+For years, flash capacity grew by shrinking cells in two dimensions, lithographic node after node. But smaller cells hold less charge, leak faster, and interfere more with neighbors, until planar scaling ran into a wall around the mid-2010s. The industry's answer was to stop shrinking sideways and start building **up**: 3D NAND stacks layers of cells vertically, like floors in a high-rise. Early 3D NAND had 32 layers; current production parts exceed 200 layers, with roadmaps beyond 300 and 400.
+
+The structure is elegant. Alternating layers of conductor and insulator are deposited as a stack, then deep, narrow holes are etched through the entire stack and lined with the materials that form charge-trap cells. Each hole becomes a vertical string of cells, one per layer, controlled by the word lines that form each floor. Because the cells themselves can be relatively large — the density comes from stacking, not shrinking — 3D cells hold charge better and endure more cycles than the last generations of planar NAND did. The challenges moved elsewhere: etching perfectly straight holes through hundreds of layers, keeping every layer uniform, and bonding the memory array to its peripheral circuitry, sometimes on separate wafers joined face to face.
+
+For users, 3D NAND is why terabyte SSDs became affordable. Capacity per die multiplied without requiring impossible lithography, and cost per gigabyte fell until SSDs displaced hard drives as the default boot drive in everything from laptops to game consoles to cloud servers.
+
+## The controller and the flash translation layer
+
+If NAND is the muscle, the **controller** is the brain: an embedded processor (often several ARM or RISC-V cores) with its own firmware, a DRAM cache in many designs, and interfaces to both the host computer and the flash packages. Its central software component is the **flash translation layer**, or FTL, which maintains the map from the logical block addresses the operating system sees to the physical pages where data actually lives.
+
+That map is large. A 1 TB drive with 4 KB pages has about 268 million pages; at four bytes per mapping entry, the table alone is roughly a gigabyte. Many consumer drives keep the full map in a dedicated DRAM chip, which is one reason DRAM-equipped drives handle random workloads more gracefully. DRAM-less drives use **Host Memory Buffer**, borrowing a slice of the computer's RAM over the PCIe bus, or cache only part of the map on-controller and fetch the rest from flash, which can hurt under heavy random access. The map itself must be stored safely: controllers journal mapping updates to flash so that a sudden power loss does not scramble the drive, and enterprise drives add capacitors that provide enough energy to finish in-flight writes when power fails.
+
+Around that map, the FTL performs several jobs at once. It stripes data across dies and planes so reads and writes proceed in parallel — the source of an SSD's enormous bandwidth, since a single NAND die is not especially fast, but dozens working together are. It schedules garbage collection, ideally during idle moments. It tracks each block's erase count and health. It runs error correction on every read. And it performs wear leveling, the discipline that keeps the drive alive.
+
+## Wear leveling: spreading the damage evenly
+
+Left to itself, a naive drive would die young. Operating systems rewrite some locations constantly — file-system journals, temporary files, swap, logs — while other data, like an installed application or a photo archive, may sit untouched for years. If hot logical addresses always landed on the same physical blocks, those blocks would exhaust their few thousand erase cycles quickly while most of the drive remained pristine. The drive would fail with most of its theoretical endurance unused.
+
+**Wear leveling** prevents that by ensuring erasures are spread as evenly as possible across all blocks. Dynamic wear leveling is almost free: because every write goes to a freshly erased page chosen by the controller, hot data naturally migrates around the drive, and blocks cycle through use. Static wear leveling goes further: the controller occasionally relocates cold, long-lived data off lightly worn blocks so those blocks can rejoin the rotation, rather than sitting out while the rest of the drive ages. The goal is for every block to approach its endurance limit at roughly the same time, near the end of the drive's designed life.
+
+Closely related is **over-provisioning**: the drive contains more physical flash than its advertised capacity. A drive sold as 1 TB might hold 1,024 GB of NAND, or more in enterprise models, with the surplus invisible to the user. That spare area gives garbage collection room to work — more free blocks means less copying before each erase — and provides replacements as blocks fail and are retired. It is also why filling an SSD to the brim hurts: a nearly full drive leaves the controller few free blocks, so every write triggers more copying, a phenomenon quantified as **write amplification**, the ratio of physical flash writes to host writes. Good controllers under friendly workloads keep write amplification near 1; a full drive under random writes can push it to several times that, burning endurance and bandwidth on housekeeping.
+
+<Callout title="Why a full SSD slows down" tone="orange">
+  Garbage collection needs free blocks to copy surviving pages into before erasing. When an SSD is nearly full, almost every block contains some valid data, so reclaiming space means copying more pages for every erase. Write amplification climbs, sustained write speed falls, and the flash wears faster. Leaving 10 to 20 percent of the drive free is not superstition; it is giving the controller room to work.
+</Callout>
+
+## Garbage collection, TRIM, and the SLC cache
+
+Garbage collection deserves a closer look, because it explains most SSD performance quirks. When free blocks run low, the controller picks a victim block — ideally one with few valid pages — copies those valid pages to a new location, erases the block, and returns it to the free pool. Copying is pure overhead: it consumes read and write bandwidth and adds wear, while storing nothing new. Controllers try to do this work in the background during idle time, and modern firmware is good at it, but a sustained heavy write workload eventually outruns the background process, at which point foreground writes must wait for collection. That is the cliff you see in long file copies: blistering speed for a while, then a drop to a lower, steady rate.
+
+The **TRIM** command exists because the controller otherwise cannot know which data the operating system has deleted. When you delete a file, the file system marks its blocks free in its own structures, but from the drive's perspective those pages still hold valid data, and garbage collection will faithfully copy them around forever. TRIM lets the operating system tell the drive "these logical blocks are no longer needed," so the FTL can invalidate the corresponding pages immediately and skip copying them. TRIM is a major reason modern SSDs maintain performance over years of use, and it is enabled by default in current versions of Windows, macOS, and Linux for directly attached drives. It is also why deleted data on an SSD is usually unrecoverable: once trimmed and collected, the pages are erased, not merely unlinked.
+
+Then there is the **SLC cache**. Most TLC and QLC consumer drives reserve part of their flash to operate temporarily in SLC mode, storing one bit per cell. Writes land in this fast, durable cache first, then migrate to TLC or QLC storage during idle time. Short bursts — installing an application, copying a few gigabytes — run at SLC speed. But the cache is finite, often a fraction of the drive's capacity, shrinking as the drive fills. Exhaust it with a sustained write and speed falls to native TLC or QLC rates, which for QLC can be slower than a hard drive's sequential write. This is not deception so much as workload matching: most consumer writes are bursty. But it is why benchmark numbers and real-world endurance should be read with the cache size in mind.
+
+## Interfaces: SATA, PCIe, and NVMe
+
+How the drive talks to the computer matters almost as much as the flash inside. Early SSDs used **SATA**, the hard-disk interface, which caps throughput around 550 MB/s in practice. SATA served well — even capped, an SSD's latency advantage over a spinning disk was transformative — but the protocol was designed for mechanical drives, with a single command queue of depth 32, and it became the bottleneck as flash got faster.
+
+Modern drives use **PCIe** lanes directly, with the **NVMe** protocol designed for flash from the start: up to 64,000 queues, each up to 64,000 deep, minimal overhead, and parallelism that matches the internal parallelism of the NAND. A PCIe 4.0 x4 NVMe drive can exceed 7 GB/s sequential read; PCIe 5.0 doubles that. More important for everyday feel is latency and random-access performance: an SSD serves a random 4 KB read in tens of microseconds, versus milliseconds for a hard drive seeking mechanically — a hundredfold difference that no sequential benchmark captures. Form factors followed: 2.5-inch SATA drives, M.2 sticks for laptops and desktops, U.2 and EDSFF for servers.
+
+Speed brings heat. High-end NVMe controllers under sustained load can throttle to protect themselves, which is why motherboard heatsinks and airflow matter for workstation and gaming builds. The flash itself, interestingly, prefers to be warm when written and cool when stored; data retention specifications assume certain temperature profiles, one more reminder that flash is an analog medium wearing a digital costume.
+
+## Error correction and the slow leak of charge
+
+Every read from NAND is a small act of recovery. Cells drift: charge leaks over months, neighboring cells disturb each other during reads and writes, and worn oxide traps charge in ways that shift thresholds. Raw bit error rates in modern TLC and QLC flash are high enough that the data coming off the chips is routinely wrong in places. What saves the day is **error-correcting code**, specifically low-density parity-check (LDPC) codes in modern controllers, which use extra parity bits stored alongside each page to detect and fix errors. Stronger codes cost more parity space and more computation, but they are what make QLC viable at all.
+
+Controllers also adapt. As a block ages, the optimal read reference voltages shift, so firmware performs read-retry with adjusted voltages and tracks per-block behavior — **read-level calibration**. Data that sits unread for a long time may be proactively refreshed: read, corrected, and rewritten to a fresh block before errors exceed correction capability, a process sometimes called data scrubbing or static data refresh. Retention is the quiet specification behind all this: an unpowered consumer SSD is typically rated to retain data for about a year at moderate temperatures when new, less when worn. An SSD is a superb working drive and a poor archival vault; for cold storage, hard drives, tape, or cloud copies remain the right tools, ideally with redundancy regardless of medium.
+
+## Endurance ratings: TBW, DWPD, and real-world life
+
+Manufacturers rate endurance in **terabytes written** (TBW): the total host data the drive is warranted to absorb over its warranty period. A typical 1 TB TLC consumer drive might carry a 600 TBW rating. Enterprise drives often quote **drive writes per day** (DWPD): a 1 DWPD drive can be fully rewritten once daily for its warranty life, usually five years.
+
+Put those numbers against real usage and the anxiety mostly evaporates. A heavy desktop user might write 20 to 50 GB per day; at 40 GB daily, 600 TBW lasts about 41 years of writes. Even a demanding workstation writing 200 GB a day would take over eight years to reach it. The workloads that genuinely threaten SSD endurance are specific: database servers with constant random writes, video editing scratch disks, Chia-style plotting, heavy virtual-machine churn, and systems using the SSD as swap under memory pressure. For those, enterprise drives with higher DWPD, more over-provisioning, and power-loss protection exist for good reason.
+
+When blocks do wear out, the failure mode is usually gradual rather than sudden. The controller retires bad blocks and substitutes spares; SMART attributes report wear level, spare capacity, and errors; eventually the drive may enter a read-only state to preserve data, or fail outright if the controller or firmware dies — which, in practice, is at least as common a cause of SSD death as exhausted flash. That is why backups matter more than endurance math: the most likely way to lose data is not wearing the drive out on schedule, but any of the ordinary accidents — deletion, ransomware, a dead controller, a lost laptop — that no storage medium prevents.
+
+## Practical guidance for owners
+
+A few habits follow directly from the mechanics. Keep some free space — 10 to 20 percent is a sensible target — so garbage collection has room and the SLC cache stays large. Let the operating system handle optimization: modern systems issue TRIM automatically, and you should never defragment an SSD, since fragmentation barely matters without a seek penalty and defragmenting only adds wear. For a boot drive, prefer a TLC model with DRAM or a good host-memory-buffer design; QLC shines for large, mostly-read libraries like game collections and media. Match the interface to your machine — an NVMe drive in a PCIe 3.0 slot still works, just capped — and give fast drives a heatsink if your case runs hot. Check SMART wear occasionally if you run write-heavy workloads, and treat any drive, however rated, as one copy among several: the 3-2-1 backup rule outlives every storage technology.
+
+It is also worth knowing what not to worry about. Reading does not meaningfully wear flash in normal use, so do not avoid reading your files. Hibernation, page files, browser caches, and ordinary application writes are all well within consumer endurance. And an SSD that reports 90 percent life remaining after years of service is telling the truth about a resource you will likely never exhaust before replacing the machine for other reasons.
+
+## Frequently asked questions
+
+### Why do SSDs wear out at all?
+
+Because erasing flash forces electrons through a thin oxide layer, and that layer degrades with every program/erase cycle. Over time cells leak charge, thresholds drift, and errors exceed what error correction can fix. Wear leveling spreads those cycles evenly across the drive so the whole device ages together instead of failing at its hottest blocks.
+
+### How long does a typical consumer SSD last?
+
+For ordinary desktop and laptop use, usually longer than the computer around it. A 1 TB TLC drive rated at 600 TBW, written at a heavy 40 GB per day, would take roughly four decades to exhaust its rated endurance. Write-intensive server, scratch-disk, or swap-heavy workloads are the exceptions, and they call for higher-endurance enterprise drives.
+
+### What is the difference between TLC and QLC flash?
+
+TLC stores three bits per cell across eight voltage levels; QLC stores four bits across sixteen levels. QLC offers more capacity per chip and lower cost per gigabyte, but writes more slowly, endures fewer erase cycles, and depends more heavily on error correction and SLC caching. TLC remains the safer default for boot and workstation drives; QLC suits large, read-heavy storage.
+
+### Why does my SSD slow down when it is nearly full or during long copies?
+
+A nearly full drive leaves few free blocks, so garbage collection must copy more valid pages before each erase, raising write amplification. During long copies, the fast SLC cache fills up and writes fall to native TLC or QLC speed while background collection competes for bandwidth. Freeing space and letting the drive idle to finish housekeeping restores performance.
+
+### Is it safe to store an unplugged SSD for years as an archive?
+
+Not as your only copy. Flash cells slowly leak charge without power, and retention shrinks as the drive wears and as storage temperature rises; consumer ratings are on the order of a year unpowered. For archives, keep multiple copies, refresh them periodically, and prefer media and services designed for cold storage alongside your SSD working copies.
+
+## Free tools to try
+
+- [Image Size Checker](https://meridianparagon.com/image-size-checker) — check an image's dimensions and file size before uploading it anywhere.
+- [PDF to Image](https://meridianparagon.com/pdf-to-image) — convert PDF pages into image files you can share or archive.
+- [Crop PDF](https://meridianparagon.com/crop-pdf) — trim the margins of a PDF page to exactly the area you need.
+- [Extract PDF Pages](https://meridianparagon.com/extract-pdf-pages) — pull selected pages out of a PDF into a new document.
+- [Flatten PDF](https://meridianparagon.com/flatten-pdf) — merge form fields and annotations into the page so nothing shifts.

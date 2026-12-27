@@ -1,3 +1,13 @@
+import HowBluetoothWorks from './posts/how-bluetooth-works.mdx';
+import HowWifiWorks from './posts/how-wifi-works.mdx';
+import HowSsdsWork from './posts/how-ssds-work.mdx';
+import HowInterpretersWork from './posts/how-interpreters-work.mdx';
+import HowOauthWorks from './posts/how-oauth-works.mdx';
+import HowWebassemblyWorks from './posts/how-webassembly-works.mdx';
+import HowDistributedConsensusRaftWorks from './posts/how-distributed-consensus-raft-works.mdx';
+import HowBatteriesWork from './posts/how-batteries-work.mdx';
+import How5gNetworksWork from './posts/how-5g-networks-work.mdx';
+import HowAiImageGeneratorsWork from './posts/how-ai-image-generators-work.mdx';
 import HowVirtualMachinesHypervisorsWork from './posts/how-virtual-machines-hypervisors-work.mdx';
 import HowCdnsWork from './posts/how-cdns-work.mdx';
 import HowTwoFactorAuthenticationWorks from './posts/how-two-factor-authentication-works.mdx';
@@ -69,6 +79,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-bluetooth-works',
+    tags: ['bluetooth', 'wireless', 'bluetooth le', 'networking', 'iot'],
+    title: 'How Bluetooth Works: Pairing, Piconets, and the Low-Energy Revolution',
+    description: 'How Bluetooth connects earbuds, watches, and sensors — frequency hopping in the 2.4 GHz band, piconets, pairing and bonding, Classic versus Low Energy, GATT services, and why connections still drop.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-bluetooth-works.jpg', popular: 98, Content: HowBluetoothWorks,
+  },
+  {
+    slug: 'how-wifi-works',
+    tags: ['wifi', 'wireless', 'networking', '802.11', 'internet'],
+    title: 'How Wi-Fi Works: Radio Waves, Channels, and the Fight for Airtime',
+    description: 'How Wi-Fi moves data through the air — radio channels and interference, CSMA/CA politeness, generations from 802.11b to Wi-Fi 7, MIMO and OFDMA, and why your connection slows down at night.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wifi-works.jpg', popular: 97, Content: HowWifiWorks,
+  },
+  {
+    slug: 'how-ssds-work',
+    tags: ['ssd', 'nand flash', 'storage', 'hardware', 'computer science'],
+    title: 'How Solid-State Drives Work: NAND Flash, Wear Leveling, and Why SSDs Wear Out',
+    description: 'Inside the SSD: NAND flash cells from SLC to QLC, pages and blocks, the flash translation layer, wear leveling, garbage collection, TRIM, over-provisioning, and why every drive has a finite write life.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ssds-work.jpg', popular: 96, Content: HowSsdsWork,
+  },
+  {
+    slug: 'how-interpreters-work',
+    tags: ['interpreters', 'programming languages', 'bytecode', 'jit', 'virtual machines'],
+    title: 'How Interpreters Work: Bytecode, Virtual Machines, and Just-in-Time Compilation',
+    description: 'How Python, JavaScript, and Java actually execute — parsing to bytecode, stack and register virtual machines, inline caches, profiling, and JIT compilers that turn hot loops into native code.',
+    category: 'Programming', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-interpreters-work.jpg', popular: 95, Content: HowInterpretersWork,
+  },
+  {
+    slug: 'how-oauth-works',
+    tags: ['oauth', 'authentication', 'security', 'tokens', 'openid connect'],
+    title: 'How OAuth Works: Tokens, Scopes, and Signing In Without Sharing Your Password',
+    description: 'How OAuth 2.0 delegates access without passwords — authorization code flow with PKCE, access and refresh tokens, scopes, OpenID Connect identity, and the attacks each design choice prevents.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-oauth-works.jpg', popular: 94, Content: HowOauthWorks,
+  },
+  {
+    slug: 'how-webassembly-works',
+    tags: ['webassembly', 'wasm', 'browsers', 'web development', 'performance'],
+    title: 'How WebAssembly Works: Near-Native Speed Inside the Browser Sandbox',
+    description: 'How WebAssembly runs compiled code safely in the browser — the stack machine and validation, linear memory, JavaScript interop, WASI beyond the browser, and where Wasm beats or loses to JavaScript.',
+    category: 'Web Development', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-webassembly-works.jpg', popular: 93, Content: HowWebassemblyWorks,
+  },
+  {
+    slug: 'how-distributed-consensus-raft-works',
+    tags: ['distributed systems', 'raft', 'consensus', 'databases', 'reliability'],
+    title: 'How Distributed Systems Agree: Raft, Consensus, and Surviving Server Failures',
+    description: 'How clusters of servers agree on one truth despite crashes — leader election, log replication, quorums and split-brain prevention in Raft, and where consensus powers etcd, Consul, and modern databases.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-distributed-consensus-raft-works.jpg', popular: 92, Content: HowDistributedConsensusRaftWorks,
+  },
+  {
+    slug: 'how-batteries-work',
+    tags: ['batteries', 'lithium ion', 'energy', 'hardware', 'charging'],
+    title: 'How Batteries Work: Lithium Ions, Charging Curves, and Why Capacity Fades',
+    description: 'Inside the lithium-ion cell — electrodes, electrolyte, and ion shuttling, charge curves and fast charging, cycle life and calendar aging, battery management systems, and what comes after lithium.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-batteries-work.jpg', popular: 91, Content: HowBatteriesWork,
+  },
+  {
+    slug: 'how-5g-networks-work',
+    tags: ['5g', 'mobile networks', 'wireless', 'telecom', 'networking'],
+    title: 'How 5G Networks Work: Millimeter Waves, Massive MIMO, and Network Slicing',
+    description: 'How 5G delivers speed and low latency — spectrum bands from sub-6 to millimeter wave, massive MIMO beamforming, standalone cores, network slicing, and why coverage still decides your real experience.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-5g-networks-work.jpg', popular: 90, Content: How5gNetworksWork,
+  },
+  {
+    slug: 'how-ai-image-generators-work',
+    tags: ['ai image generation', 'diffusion models', 'generative ai', 'deep learning', 'artificial intelligence'],
+    title: 'How AI Image Generators Work: Diffusion Models From Noise to Pictures',
+    description: 'How diffusion models turn random noise into images — forward and reverse diffusion, text conditioning with CLIP, latent space and VAEs, guidance scales, and why hands and text still trip models up.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ai-image-generators-work.jpg', popular: 89, Content: HowAiImageGeneratorsWork,
+  },
   {
     slug: 'how-virtual-machines-hypervisors-work',
     tags: ['virtual machines', 'hypervisor', 'virtualization', 'cloud computing', 'operating systems'],
