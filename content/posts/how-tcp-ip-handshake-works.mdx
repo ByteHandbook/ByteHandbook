@@ -1,0 +1,163 @@
+import { Callout } from '@/components/Callout';
+
+## The conversation before the conversation
+
+Every time you open a website, send a message, join a video call, or watch a stream buffer for half a second and then play, your device has already done a surprising amount of negotiating before a single useful byte of content moved. It found an address, chose a route, and — if the application uses TCP, as most of the web still does — performed a small, precise ritual with the other end: a three-way handshake. Three packets. SYN, SYN-ACK, ACK. That exchange, which usually takes a few tens of milliseconds, is the foundation on which reliable communication on the internet is built.
+
+TCP/IP is often taught as an acronym to memorize, which is a shame, because it is really two answers to two different questions. IP, the Internet Protocol, answers: how does a packet find its way across a network of networks to the right machine? TCP, the Transmission Control Protocol, answers: once packets can travel, how do two programs hold a reliable, ordered conversation over a medium that loses, duplicates, delays, and reorders things? This article builds both answers from first principles. We will look at what an IP packet actually contains, how addressing and routing work, why TCP needs sequence numbers and acknowledgements, exactly what happens during the three-way handshake and the four-way goodbye, how flow control and congestion control keep the internet from collapsing under its own enthusiasm, and where TCP's guarantees end — because understanding what TCP does *not* promise is just as important as understanding what it does.
+
+<Callout title="The one-sentence version" tone="green">
+  IP moves individual packets between machines on a best-effort basis, and TCP builds a reliable, ordered byte stream on top of that unreliable delivery by numbering bytes, acknowledging receipt, retransmitting losses, and constantly adjusting how fast it sends.
+</Callout>
+
+## Two protocols, two jobs
+
+The name "TCP/IP" bundles a whole family of protocols, but the core split is between layers. A useful mental model is the postal system. IP is like the address on an envelope and the sorting offices that move it city by city: each router looks at the destination address and forwards the packet one hop closer, without caring what is inside. TCP is like a careful correspondence between two people who number every page, confirm receipt of each batch, ask for missing pages to be resent, and agree on how much mail the other can handle at once.
+
+That separation is deliberate and it is why the internet could grow. IP makes very few promises — a packet might arrive late, out of order, duplicated, or not at all — and precisely because it promises so little, it can run over almost anything: fiber, Wi-Fi, cellular radio, satellite links, undersea cables. The intelligence lives at the endpoints, in TCP, rather than in the network core. This is the famous end-to-end principle: keep the network simple and dumb, and let the communicating hosts handle reliability. Routers in the middle never need to know whether your packet is part of a web page, an email, or a game; they just forward it.
+
+Above TCP sit application protocols such as HTTP, SMTP, and SSH. Below IP sit link technologies such as Ethernet and Wi-Fi, which move frames across one local hop. TCP segments are wrapped inside IP packets, which are wrapped inside link frames — a process called encapsulation, like putting a letter in an envelope and then putting that envelope in a courier pouch for each leg of the journey. Each layer adds its own header and minds its own business.
+
+| Layer | Protocol examples | Unit of data | Main job |
+| --- | --- | --- | --- |
+| Application | HTTP, DNS, SMTP, SSH | Message | Meaning: requests, responses, commands |
+| Transport | TCP, UDP, QUIC | Segment / datagram | End-to-end delivery between programs |
+| Internet | IPv4, IPv6, ICMP | Packet | Addressing and routing between machines |
+| Link | Ethernet, Wi-Fi | Frame | Delivery across one local hop |
+
+## IP addressing: naming machines so packets can find them
+
+An IPv4 address is a 32-bit number, written as four decimal octets such as `93.184.216.34`. IPv6 addresses are 128 bits, written in hexadecimal groups such as `2606:2800:21f:cb07:6820:80da:af6b:8b2c`, giving an effectively inexhaustible supply. In both cases the address has two parts conceptually: a network prefix that identifies which network the machine sits on, and a host part that identifies the machine within that network. The boundary is expressed with CIDR notation — `192.168.1.0/24` means the first 24 bits are the network and the remaining 8 bits (256 addresses) are hosts.
+
+Addresses alone do not identify a conversation, because one machine runs many programs at once. That is what ports are for. A port is a 16-bit number (0–65535) identifying an application endpoint. Well-known ports are standardized: 80 for HTTP, 443 for HTTPS, 22 for SSH, 53 for DNS. When your browser connects to a web server, your operating system picks a temporary ephemeral port — say 52341 — and the connection is uniquely identified by the four-tuple of source IP, source port, destination IP, and destination port. Thousands of users can talk to the same server port simultaneously because their source addresses and ports differ.
+
+Most home and office devices do not have public IP addresses at all. They sit behind a router performing Network Address Translation (NAT), sharing one public address. The router rewrites outgoing packets to use its own address and a chosen port, remembers the mapping, and rewrites replies back. NAT was a pragmatic response to IPv4 scarcity, and it works well for outbound connections, but it complicates anything that needs to receive unsolicited inbound connections — which is why peer-to-peer applications, game consoles, and video calls spend so much effort on NAT traversal tricks.
+
+## Routing: how a packet crosses the internet
+
+No router knows the full path to your destination. Each router knows its neighbors and, through routing protocols, which direction leads toward which ranges of addresses. When a packet arrives, the router looks up the destination in its routing table, picks the entry with the longest matching prefix, and forwards the packet to the next hop. The packet hops from router to router, each making an independent, local decision, until it reaches the destination network. Your home router forwards to your ISP; your ISP forwards across its backbone or hands off to another network; and so on, often crossing several independently operated networks called autonomous systems, which exchange reachability information using BGP, the Border Gateway Protocol.
+
+Two fields in the IP header keep this system safe. The Time To Live (TTL) in IPv4 — Hop Limit in IPv6 — is decremented at every router, and the packet is discarded when it hits zero, so a routing loop cannot circulate a packet forever. The header checksum (IPv4) lets each router detect corruption in the header itself. Notably, IP does not protect the payload, does not guarantee delivery, and does not even tell the sender if a packet died — except indirectly, when a router returns an ICMP error message, such as "destination unreachable" or the "time exceeded" message that the traceroute tool cleverly provokes to map a path hop by hop.
+
+<Callout title="Best effort is a feature" tone="orange">
+  IP's refusal to guarantee delivery is what lets it run over any medium and scale to billions of devices. Reliability is added only where it is wanted, by TCP at the endpoints, instead of being forced on every packet in the network.
+</Callout>
+
+## What TCP adds: a reliable, ordered byte stream
+
+TCP gives applications something deceptively simple: a stream of bytes that arrives complete, in order, and without duplicates, like reading from a file that happens to be on another continent. Underneath, the network is doing none of those things, so TCP has to manufacture the illusion. It does so with a handful of mechanisms working together.
+
+First, TCP chops the byte stream into segments, each carrying a chunk of data plus a header. The most important header fields are the source and destination ports, a sequence number identifying where this chunk sits in the stream, an acknowledgement number saying "I have received everything up to here," a set of flags (SYN, ACK, FIN, RST, PSH, URG), a window size advertising how much more data the receiver can buffer, and a checksum covering header and data.
+
+Second, sequence numbers are assigned per byte, not per segment. If the first segment carries bytes 1000–2499, its sequence number is 1000 and the next segment starts at 2500. The receiver acknowledges the next byte it expects: an ACK of 2500 means "everything before 2500 arrived; send from 2500 onward." This cumulative acknowledgement is efficient — one ACK can cover many segments — and it makes loss detection simple: if ACKs stop advancing, something is missing.
+
+Third, the sender keeps unacknowledged data and retransmits it if an acknowledgement does not arrive in time. The retransmission timer is not fixed; TCP continuously measures round-trip time and its variation, and sets the timeout a little above the expected value, adapting to a local network's sub-millisecond replies and a satellite link's half-second ones with the same algorithm. Modern TCP also uses fast retransmit: if three duplicate ACKs arrive — the receiver repeating "still waiting for byte X" because later segments keep arriving — the sender resends the missing segment immediately instead of waiting for the timer.
+
+Fourth, the receiver reassembles out-of-order segments in a buffer and delivers bytes to the application only in order. If segment 3 arrives before segment 2, it waits. This is the price of the ordered-stream guarantee, and it matters: one lost packet stalls everything behind it, a phenomenon called head-of-line blocking, which later protocols such as QUIC were designed to avoid for independent streams.
+
+## The three-way handshake, step by step
+
+Before any data flows, both sides must agree that a connection exists, learn each other's starting sequence numbers, and exchange parameters such as the maximum segment size and window scaling. That is the handshake. Suppose a client at `192.168.1.10:52341` connects to a server at `93.184.216.34:443`.
+
+**Step 1 — SYN.** The client chooses a random initial sequence number, say 1000, and sends a segment with the SYN flag set and sequence number 1000. The SYN itself consumes one sequence number, so the client's first data byte will be 1001. The client enters the SYN-SENT state and starts a timer. Randomizing the initial sequence number is a security measure: it makes it hard for an attacker off the path to guess sequence numbers and inject forged segments into the connection.
+
+**Step 2 — SYN-ACK.** The server, which was listening on port 443, receives the SYN, allocates connection state, chooses its own random initial sequence number, say 5000, and replies with both SYN and ACK flags set: sequence number 5000, acknowledgement number 1001 ("I got your SYN, expecting 1001 next"). The server enters SYN-RECEIVED. This single packet does double duty: it acknowledges the client's opening and opens the server's half of the connection.
+
+**Step 3 — ACK.** The client acknowledges the server's SYN with acknowledgement number 5001, and both sides enter the ESTABLISHED state. Data can now flow in both directions; the third packet can even carry the first application data, such as the start of a TLS handshake or an HTTP request.
+
+| Step | Sender | Flags | Sequence | Acknowledgement | Meaning |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Client | SYN | 1000 | — | "I want to talk; my stream starts at 1000" |
+| 2 | Server | SYN, ACK | 5000 | 1001 | "Agreed; my stream starts at 5000, I heard you" |
+| 3 | Client | ACK | 1001 | 5001 | "Heard you too; connection open" |
+
+Why three messages and not two? Because both sides need to confirm that the other can both send and receive, and that the sequence numbers they chose were actually received. With only two messages, the server could never know whether its SYN-ACK arrived, and an old, delayed SYN from a previous connection could trick a server into opening a phantom connection. The third ACK proves the client is alive, reachable, and responding to *this* handshake. It also synchronizes both directions independently — TCP is really two one-way byte streams sharing a connection, each with its own sequence space.
+
+The handshake costs one round trip before data can flow, which is why latency-sensitive applications care about it so much. A connection to a server 80 milliseconds away spends 80 ms handshaking before the first request byte is answered, and if TLS is layered on top, its handshake adds more round trips — the motivation behind TLS 1.3's one-round-trip design and TCP Fast Open, which lets a returning client send data in its very first SYN packet using a cryptographic cookie from a previous connection.
+
+## Closing a connection: the four-way goodbye
+
+Ending a TCP connection is more delicate than starting one, because each direction must be closed independently — one side may be done sending while still receiving. The side that wants to close sends a FIN segment, which consumes a sequence number like the SYN did. The other side ACKs it, delivers any remaining buffered data to its application, and when its application also closes, sends its own FIN, which the first side ACKs. Four messages, though the middle ACK and FIN are often combined into one.
+
+After sending the final ACK, the side that initiated the close waits in the TIME-WAIT state, typically for 60 seconds. This looks wasteful — ports appear stuck — but it protects against two hazards: if the final ACK is lost, the other side will retransmit its FIN and needs someone still around to answer; and stray delayed segments from the old connection must not be mistaken as part of a new connection reusing the same four-tuple. TIME-WAIT is one of those details that only becomes visible when a busy server runs out of ephemeral ports, at which point understanding it suddenly matters a great deal.
+
+Connections can also die abruptly. A RST (reset) segment tears a connection down immediately — sent when a packet arrives for a port with no listener, or when a host crashes and restarts with no memory of the connection. Applications experience this as "connection reset by peer," a message that at least has the virtue of honesty compared with a connection that silently hangs.
+
+## Flow control: not overwhelming the receiver
+
+A fast sender can easily bury a slow receiver — think of a data-center server sending to a phone on a weak signal. TCP's flow control prevents this with the advertised window: every ACK includes how much free buffer space the receiver has, and the sender may not have more unacknowledged bytes in flight than that window allows. As the receiving application reads data and frees buffer space, the window opens again. If the window reaches zero, the sender pauses and periodically probes with a single byte until the receiver is ready.
+
+The window field in the original header is only 16 bits, capping it at 64 KB, which would badly limit throughput on fast, long-distance links: with a 100 ms round trip, 64 KB in flight means at most about 5 megabits per second, no matter how fat the pipe. The window scaling option, negotiated during the handshake, multiplies the window by a power of two, allowing windows of up to roughly a gigabyte. The governing equation is the bandwidth-delay product: to fill a 1 Gbps link with 100 ms latency, you need about 12.5 MB of data in flight at all times. Flow control, in other words, is not just politeness; sized wrong, it is a hard speed limit.
+
+## Congestion control: not overwhelming the network
+
+Flow control protects the receiver; congestion control protects everyone else. If every sender transmitted as fast as it liked, router queues would overflow, packets would drop, senders would retransmit, and the network could collapse into carrying mostly retransmissions of data that will be dropped again — a real failure mode observed on the early internet in the 1980s. TCP's answer is one of the most elegant feedback systems in engineering: each connection probes for available capacity and backs off when it detects congestion.
+
+The classic algorithm works in phases. In slow start, a new connection begins with a small congestion window — how much unacknowledged data the sender allows itself, separate from the receiver's advertised window — and roughly doubles it every round trip as ACKs return. Despite the name, this growth is exponential; "slow" is relative to blasting at full speed immediately. When loss is detected, the sender assumes congestion, cuts its window (traditionally in half), and enters congestion avoidance, growing the window slowly, about one segment per round trip, until the next loss. The result is the famous sawtooth pattern of throughput over time, and a rough fairness: connections sharing a bottleneck tend to converge toward equal shares.
+
+Modern variants refine this considerably. CUBIC, the default in Linux for years, grows the window as a cubic function of time since the last loss, which behaves better on high-bandwidth links. BBR, developed at Google, takes a different approach entirely: it models the bottleneck bandwidth and minimum round-trip time explicitly and paces packets to match, rather than treating packet loss as the congestion signal. Explicit Congestion Notification (ECN) lets routers mark packets instead of dropping them, giving senders an earlier, gentler signal. The details differ, but the social contract is the same: a well-behaved TCP connection is a good citizen that takes spare capacity and yields under pressure. That voluntary restraint, implemented in endpoints rather than enforced by the network, is a large part of why the internet works at all.
+
+<Callout title="Two windows, two different problems" tone="green">
+  The receiver's advertised window limits how much data can be in flight so the receiver is not overwhelmed. The sender's congestion window limits it so the network is not overwhelmed. The effective limit is always the smaller of the two.
+</Callout>
+
+## TCP versus UDP: when reliability is the wrong goal
+
+TCP's guarantees are not free. Retransmission takes time, in-order delivery stalls behind losses, and the handshake adds latency. For some applications those costs are worse than losing data. A live voice call would rather skip a lost 20 milliseconds of audio than pause everything to recover it; a game cares about the newest position update, not a retransmitted stale one; a DNS lookup is a single small question that can simply be asked again. Those use UDP, the User Datagram Protocol, which is little more than ports and a checksum over IP: send a datagram, hope it arrives, handle everything else yourself.
+
+| Property | TCP | UDP |
+| --- | --- | --- |
+| Connection setup | Three-way handshake | None |
+| Delivery guarantee | Yes, with retransmission | No |
+| Ordering | Strictly in order | Arrival order, gaps possible |
+| Congestion control | Built in | Application's responsibility |
+| Header size | 20 bytes minimum | 8 bytes |
+| Typical uses | Web, email, file transfer, SSH | DNS, voice/video, games, QUIC |
+
+The interesting modern development is QUIC, the transport beneath HTTP/3, which runs over UDP but implements reliability, congestion control, and encryption in user space, with multiple independent streams so a loss in one does not block the others, and a handshake merged with TLS so a connection can start in one round trip — or zero, for returning clients. QUIC exists partly because TCP lives in operating-system kernels that upgrade slowly, while a user-space protocol can evolve at application speed. It is best understood not as a rejection of TCP's ideas but as a reimplementation of them with forty years of lessons applied.
+
+## Security considerations
+
+TCP was designed for a cooperative network, and its headers are not authenticated. An attacker who can observe a connection can inject forged segments with plausible sequence numbers; an attacker who cannot observe must guess those numbers, which is why initial sequence numbers are randomized and why the window of acceptable sequence numbers matters. SYN flooding is the classic denial-of-service attack against the handshake itself: the attacker sends thousands of SYNs and never completes the third step, exhausting the server's table of half-open connections. The standard defense, SYN cookies, lets the server encode the connection state into its initial sequence number and allocate no memory until the client's ACK proves it received the SYN-ACK — turning the handshake's own proof-of-reachability into a shield.
+
+It is also worth being clear about what TCP does not provide: confidentiality or integrity against an active attacker. The checksum catches random corruption, not forgery. That is why TLS runs on top of TCP for the web, adding encryption and authentication, and why the padlock in your browser is really a statement about TLS, not about TCP. IPsec can protect at the IP layer, and QUIC folds encryption into the transport itself, but plain TCP/IP traffic should be assumed readable and modifiable by anyone on the path.
+
+## Watching it happen
+
+TCP/IP rewards direct observation, and every operating system ships the tools. A packet capture in Wireshark or tcpdump shows the handshake as three lines — SYN, SYN-ACK, ACK — followed by data segments and their acknowledgements, with sequence numbers you can follow like a story. The `ss` or `netstat` command lists live connections and their states, so you can catch sockets in ESTABLISHED, TIME-WAIT, and SYN-SENT. Ping uses ICMP echo to test basic reachability and measure round-trip time; traceroute maps the hop-by-hop path. When a connection fails, these tools localize the failure: no SYN-ACK suggests filtering or a dead host, an immediate RST suggests nothing is listening on that port, and a handshake that succeeds followed by silence points at the application rather than the network.
+
+A concrete example ties it together. You tap a link on your phone. DNS resolves the name to an address. Your phone picks an ephemeral port and sends a SYN, which your router NATs to its public address and forwards through your ISP across several autonomous systems to the server. The SYN-ACK returns along some path — not necessarily the same one — and your phone ACKs. TLS negotiates encryption over the established stream. HTTP requests flow as TCP segments, each numbered, acknowledged, and retransmitted if lost, with the congestion window ramping up as ACKs stream back. When you close the tab, FINs are exchanged, and the connection lingers briefly in TIME-WAIT before vanishing. Every step is invisible, and every step is doing exactly one well-defined job.
+
+## Frequently asked questions
+
+### Why is it called a three-way handshake and not two-way?
+
+Because both sides must prove they can send and receive, and confirm each other's starting sequence numbers. Two messages would leave the server unsure whether its reply arrived, and would let stale packets from old connections create phantom connections. The third ACK closes that loop.
+
+### What happens if the SYN-ACK is lost?
+
+The client, still in SYN-SENT, retransmits its SYN after a timeout, with increasing backoff. The server may also retransmit its SYN-ACK. If the network recovers, the handshake completes a little late; if not, the connection attempt eventually fails with a timeout error. Nothing is half-open forever on the client side.
+
+### Does TCP guarantee my data arrives exactly once?
+
+It guarantees the receiving application sees each byte exactly once and in order, provided the connection survives. Duplicates caused by retransmission are detected by sequence numbers and discarded. If the connection breaks permanently, TCP reports an error rather than silently delivering partial data as if it were complete — though the application still has to handle the question of how much the other side processed before the break.
+
+### Why does a fast connection sometimes start slowly?
+
+Slow start. A new connection begins with a small congestion window and doubles it each round trip while probing the path. On a high-latency link this ramp-up is visible, which is why reusing connections — as HTTP keep-alive and HTTP/2 multiplexing do — improves performance so much.
+
+### Is TCP being replaced?
+
+For web traffic, QUIC over UDP is steadily taking share, and it borrows most of TCP's ideas. But TCP still carries an enormous fraction of internet traffic and will for years; its mechanisms — sequence numbers, acknowledgements, congestion control — remain the conceptual foundation even where the implementation has moved.
+
+## Conclusion
+
+TCP/IP endures because it divides a hard problem into two tractable ones. IP assumes almost nothing and therefore runs everywhere, forwarding packets hop by hop toward an address. TCP assumes the network will lose, duplicate, and reorder those packets, and repairs all of it at the endpoints with sequence numbers, acknowledgements, retransmission, and windows that respect both the receiver and the shared network. The three-way handshake is where that contract is established: two random starting points exchanged and confirmed in three packets, after which a reliable stream exists where none did before. Once you see the handshake clearly — SYN, SYN-ACK, ACK, and the careful goodbye at the end — the rest of networking becomes variations on a theme you already understand.
+
+## Free tools to try
+
+- [Ping and Port Checker](https://meridianparagon.com/ping-port-checker) — test whether a host and port respond, the first step in diagnosing a failed connection.
+- [CIDR Calculator](https://meridianparagon.com/cidr-calculator) — work out network ranges, subnet masks, and host counts for any prefix.
+- [ASN Lookup](https://meridianparagon.com/asn-lookup) — see which autonomous system announces an address and who operates it.
+- [What Is My IP](https://meridianparagon.com/what-is-my-ip) — check the public address your traffic appears to come from behind NAT.
+- [Website Status Checker](https://meridianparagon.com/website-status-checker) — confirm whether a site is reachable from outside your own network.

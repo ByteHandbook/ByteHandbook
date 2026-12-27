@@ -1,0 +1,215 @@
+import { Callout } from '@/components/Callout';
+
+## The invisible janitor inside almost every program
+
+Every program you run is constantly creating things: strings, arrays, objects, request handlers, parsed JSON documents, image buffers, database rows, and thousands of temporary values that exist for a fraction of a second. Each of those things needs memory. Each one also stops being needed at some point. The central question of memory management is deceptively simple: who notices that a piece of memory is no longer needed, and who returns it to the pool so it can be used again?
+
+In languages such as C, the programmer answers that question manually, pairing every allocation with a matching free. In languages such as Java, JavaScript, Go, Python, and C#, a runtime system answers it automatically. That system is the garbage collector, and despite its unglamorous name, it is one of the most sophisticated pieces of engineering in modern computing. A good collector allocates memory faster than many manual allocators, keeps programs safe from whole categories of crashes and security holes, and reclaims dead objects while the program is still running, ideally without anyone noticing.
+
+This article explains how memory allocation and garbage collection really work, from first principles. We will look at the stack and the heap, how allocators hand out memory in a few CPU cycles, how a collector decides what is alive, why most collectors divide the heap into generations, how concurrent collectors avoid long pauses, and what all of this means for the code you write every day. Whether you work in a managed language or simply want to understand what your runtime is doing beneath your feet, this is the mental model that makes memory behavior predictable instead of mysterious.
+
+<Callout title="The one-sentence version" tone="green">
+  A garbage collector finds every object that can still be reached from the program's roots, treats everything else as garbage, and recycles that memory — automatically, safely, and usually while your program keeps running.
+</Callout>
+
+## Stack and heap: two very different kinds of memory
+
+Before garbage collection makes sense, you need to understand where values live. Most runtimes divide memory into two regions with opposite personalities: the stack and the heap.
+
+The stack is a tidy, last-in-first-out structure attached to each thread. When a function is called, a stack frame is pushed containing its local variables, saved registers, and return address. When the function returns, the frame is popped and that memory is instantly reusable. Allocation on the stack is almost free — it is often a single instruction that adjusts the stack pointer. The catch is that stack memory has a rigid lifetime: it dies exactly when the function returns, its size must usually be known or bounded in advance, and deep recursion can overflow it.
+
+The heap is the opposite: a large, flexible pool where objects can be allocated in any order, in sizes decided at runtime, and can live for as long as anyone needs them. A string created inside a function can be returned to the caller, stored in a cache, and still be alive hours later. That flexibility is exactly what makes the heap hard to manage. Objects die in unpredictable order, leaving holes. Someone — the programmer, or a collector — has to track which parts of the heap are still in use and which can be recycled.
+
+| Property | Stack | Heap |
+| --- | --- | --- |
+| Allocation cost | A pointer adjustment, nearly free | Fast with modern allocators, but more work |
+| Lifetime | Tied to the function call | Arbitrary; outlives the creating function |
+| Size | Small, typically a few megabytes per thread | Large, often gigabytes |
+| Cleanup | Automatic on return, in strict order | Manual free, reference counting, or tracing GC |
+| Typical contents | Locals, arguments, return addresses | Objects, arrays, strings, closures |
+| Failure mode | Stack overflow from deep recursion | Leaks, fragmentation, out-of-memory errors |
+
+In practice the boundary is blurrier than textbooks suggest. A Java local variable holding an object reference lives on the stack, while the object itself lives on the heap. A Go compiler may prove that a value never escapes its function and keep it on the stack even though the source code looks heap-like. A JavaScript engine may store small integers directly inside a pointer-sized slot. But the core distinction remains: stack memory manages itself, and heap memory needs a strategy.
+
+## What allocation actually does
+
+When your code writes `new User(...)` or builds a list, the runtime must find a contiguous block of memory of the right size, initialize its header, and hand you a reference. Doing this naively — searching a list of free blocks for one that fits — would be far too slow for programs that allocate millions of objects per second. Modern allocators use several tricks to make the common case nearly as cheap as stack allocation.
+
+The first trick is the **bump pointer**. If the allocator knows a region of completely free memory, allocating is just advancing a pointer by the object's size and checking it has not passed the end of the region. That is a handful of instructions. Generational collectors lean on this heavily: new objects are bump-allocated into a fresh nursery space, and when that space fills up, a collection empties most of it at once, resetting the pointer.
+
+The second trick is **size classes and free lists**. Manual allocators such as glibc's malloc, jemalloc, and mimalloc round requests up to standard sizes and keep separate lists of free blocks for each class. Asking for 40 bytes might give you a 48-byte slot from the matching list, which keeps fragmentation manageable and makes reuse fast. Thread-local caches sit in front of these structures so that most allocations never need a lock, even in multithreaded programs. Managed runtimes do the same thing with **thread-local allocation buffers** (TLABs): each thread gets its own slice of the young generation and bump-allocates inside it without synchronizing with anyone.
+
+The third ingredient is the operating system. The heap does not begin as one giant reservation of physical RAM. The runtime asks the OS for large chunks of virtual address space — typically with `mmap` on Linux or `VirtualAlloc` on Windows — and physical pages are only committed when first touched. This is why a process can show a huge virtual memory size while using far less resident memory, and why the first touch of a fresh page costs a page fault. Good allocators also return memory to the OS when a program's footprint shrinks, although many are conservative about it, which is one reason a process that once spiked to 4 GB may keep holding that memory long after the spike ends.
+
+Finally, every object carries a small header. Depending on the runtime, it may store the object's type, its size, a hash code, locking state, and bits the collector uses for marking. Headers are why a million tiny objects cost far more than the sum of their fields, and why data-oriented designs that pack values into arrays often use dramatically less memory than object-per-record designs.
+
+## The problem garbage collection solves
+
+Manual memory management fails in three classic ways. A **leak** happens when memory is never freed: the program slowly grows until it is killed. A **dangling pointer** (or use-after-free) happens when memory is freed while something still points at it: the program reads or writes recycled bytes, producing corruption that may surface far from the bug — and that attackers love to exploit. A **double free** corrupts the allocator itself. Decades of security research show these are not rare beginner mistakes; they account for a large share of serious vulnerabilities in C and C++ codebases, even ones written by experts.
+
+Garbage collection removes all three failure modes by construction. Memory is reclaimed only when the collector can prove nothing can reach it, so use-after-free and double free become impossible, and forgotten objects are recycled automatically. The price is that the runtime must do the proving, and that reclamation happens on the collector's schedule rather than at a precise line of code. Understanding how that proof works is the heart of the subject.
+
+<Callout title="GC is a safety feature, not just convenience" tone="orange">
+  The strongest argument for garbage collection is not that it saves typing. It is that it makes an entire class of memory-safety bugs — use-after-free, double free, dangling pointers — structurally impossible in safe code.
+</Callout>
+
+## Reachability: alive means reachable
+
+A tracing garbage collector defines "alive" in a precise, mechanical way: an object is alive if it is **reachable** from a set of starting points called **roots**, by following references. Everything else is garbage, no matter how recently it was used or how important it feels.
+
+Roots include local variables and arguments on every thread's stack, static and global variables, registers currently holding references, and various runtime structures such as interned strings, loaded classes, and pending finalizers. From those roots, the collector walks the object graph: if object A is reachable and A holds a reference to B, then B is reachable too. The walk continues until every reachable object has been visited. Whatever was never visited cannot be accessed by the program ever again — there is literally no path from running code to it — so its memory is safe to reuse.
+
+Consider a small example. A variable `cart` points to a Cart object, which points to a list of Item objects. Meanwhile, an earlier draft cart was replaced and nothing points to it anymore, although its items still point to each other. A human might say the draft cart is "still there." The collector disagrees: with no path from any root, the whole island of objects is garbage, internal references notwithstanding. This is the crucial advantage of tracing over simpler schemes — it handles self-referential garbage correctly.
+
+| Root source | Example |
+| --- | --- |
+| Thread stacks | Local variables, method arguments, temporaries |
+| Registers | References the CPU is actively using |
+| Static fields | Class-level caches, singletons, registries |
+| Runtime structures | Loaded types, interned strings, JNI/global handles |
+| Finalization queues | Objects awaiting cleanup callbacks |
+
+Two consequences follow from the reachability definition. First, a collector can only reclaim what it can prove unreachable; if you keep a reference in a static cache forever, the object is alive forever, and no collector can save you. That is how memory leaks happen in garbage-collected languages — not through forgotten frees, but through forgotten references. Second, the moment an object becomes unreachable is not the moment it is reclaimed. Reclamation happens when the collector next runs, which is why finalizers and destructors in managed languages are unreliable for releasing scarce resources like file handles, and why languages provide explicit patterns such as `using`, `with`, or try-with-resources instead.
+
+## Mark and sweep: the original tracing algorithm
+
+The oldest tracing algorithm, described by John McCarthy in 1960 for Lisp, is **mark and sweep**, and its logic still underlies most collectors today. It runs in two phases. In the **mark phase**, the collector starts from the roots and traverses the object graph, setting a mark bit on every object it reaches. In the **sweep phase**, it scans the heap and returns every unmarked object's memory to the free lists, clearing mark bits as it goes so the heap is ready for the next cycle.
+
+Mark and sweep is simple and correct, but the naive version has real costs. The program typically pauses while it runs (a "stop-the-world" pause), and the pause grows with the size of the live heap. Sweeping leaves free memory scattered in holes of varying sizes, so later allocations may fail to find a contiguous block even when total free memory is plentiful — a problem called **fragmentation**. And scanning the entire heap to find garbage is wasteful when most objects are long-lived and will survive every cycle.
+
+Each of those weaknesses inspired a refinement, and modern collectors are best understood as combinations of the refinements: copying and compaction to defeat fragmentation, generational collection to avoid rescanning old objects, and incremental or concurrent marking to shrink pauses. We will take them one at a time.
+
+## Reference counting: the other family
+
+Tracing is not the only approach. **Reference counting** attaches a counter to each object recording how many references point to it. Creating a reference increments the count; destroying one decrements it; when the count reaches zero, the object is freed immediately, which may cascade to objects it referenced. CPython, PHP, and Objective-C/Swift (as ARC, automatic reference counting) use variants of this scheme.
+
+Reference counting has attractive properties: reclamation is prompt and predictable, pauses are spread out in tiny increments, and an object's death triggers cleanup code at a deterministic moment. Its famous weakness is **cycles**: if A points to B and B points back to A, their counts never reach zero even after the program drops all external references, and the island leaks. CPython therefore supplements counting with a cycle detector that periodically traces container objects. Swift sidesteps the problem by asking programmers to mark some references `weak` or `unowned` to break cycles manually — which reintroduces a slice of the manual reasoning GC was meant to remove. Counting also adds overhead to every reference assignment, and making the counters thread-safe requires atomic operations that can be expensive under contention.
+
+| Aspect | Tracing GC | Reference counting |
+| --- | --- | --- |
+| Handles cycles | Yes, naturally | No; needs a backup cycle collector or weak refs |
+| Reclamation timing | Batched, when collector runs | Immediate when count hits zero |
+| Pause profile | Can pause; modern collectors minimize it | Small, spread-out costs; cascades can spike |
+| Per-operation cost | Write barriers on reference stores | Increment/decrement on every reference change |
+| Used by | Java, Go, JavaScript, C#, Ruby | CPython, PHP, Swift/Objective-C (ARC) |
+
+Neither family is strictly better; they trade promptness against completeness and throughput against latency. Many production systems quietly use both.
+
+## The generational hypothesis: most objects die young
+
+The single most important empirical fact about programs is that **most objects die very young**. A request handler parses a payload, builds a few dozen intermediate objects, produces a response, and nearly all of those objects become garbage within milliseconds. Meanwhile, a small core of objects — configuration, caches, connection pools, class metadata — lives for the entire process lifetime. Measurements across decades of workloads consistently show this bimodal pattern, and **generational collection** is built entirely around exploiting it.
+
+A generational collector splits the heap into a **young generation** (often called the nursery) and an **old generation** (tenured space). New objects are allocated in the young generation, which is kept relatively small and collected frequently. Because most young objects are already dead, a young collection — a minor GC — can reclaim the space by copying out only the few survivors, which is fast precisely because survivors are rare. Objects that survive several young collections are **promoted** (tenured) into the old generation, which is collected far less often with a more thorough algorithm. The expensive full-heap scan happens rarely, and the cheap nursery collection handles the churn.
+
+This design creates one bookkeeping problem: an old object might point to a young object, and when collecting only the young generation, the collector must not reclaim a young object that an old object references. Scanning all of old space on every minor collection would defeat the purpose. The solution is a **write barrier**: whenever program code stores a reference into an old object, a tiny piece of runtime code records that fact, typically by marking a card in a card table — a byte array where each byte covers a few hundred bytes of heap. During a young collection, the collector scans only the marked cards to find old-to-young pointers. The barrier costs a few instructions per reference store, and in exchange, minor collections stay proportional to the young generation's size rather than the whole heap.
+
+A typical minor collection is a **copying** collection. The young generation is divided into spaces; live objects are copied from the active space into a survivor space (or promoted), and then the entire active space is declared empty in one stroke. Copying has beautiful properties: allocation afterward is a bump pointer again, fragmentation disappears because survivors are packed together, and the cost is proportional to the number of live objects, not the size of the space. When almost everything is dead, copying is nearly free. This is the deep reason allocation in managed languages can be faster than `malloc`/`free` pairs: allocation is a pointer bump, and deallocation of the typical short-lived object costs literally nothing, because the whole nursery is reset at once.
+
+## Compaction and fragmentation
+
+Copying solves fragmentation in the young generation, but the old generation, collected in place by mark-and-sweep, can still fragment over time. Fragmentation is insidious: the heap may report plenty of free bytes in total, yet fail to satisfy a large allocation because no single hole is big enough, forcing an expensive collection or an out-of-memory error. Long-running servers are especially vulnerable because months of churn carve the heap into Swiss cheese.
+
+**Mark-compact** collectors fix this by sliding live objects together after marking, eliminating holes and restoring a clean frontier for bump allocation. Compaction is not free — moving objects means updating every reference to them — but it buys predictable allocation and better cache locality, since related objects often end up adjacent. Region-based collectors such as Java's G1 take a middle path: the heap is divided into many equal regions, and collection evacuates live objects out of selected regions into fresh ones, compacting incrementally while bounding pause times. The general lesson is that a collector is always trading CPU time, pause time, and memory overhead against one another; there is no design that wins on all three axes at once.
+
+## Concurrent and incremental collection: shrinking the pause
+
+The historical complaint about garbage collection was the pause: the world stops, the collector works, and a user-facing request that happened to be in flight waits. For a batch job, a 200-millisecond pause is invisible. For a trading system, a game, or a web service with a strict tail-latency budget, it can be the difference between meeting and missing a service-level objective.
+
+Modern collectors attack pauses by doing most of their work **concurrently**, while application threads keep running. Marking is the bulk of the work, and marking concurrently is subtle: while the collector is deciding what is alive, the program is busy creating new references, potentially hiding a live object from the collector. The classic solution is **tri-color marking**. Objects are conceptually white (not yet visited, presumed garbage), grey (reached, but their references not yet scanned), or black (fully scanned). The collector maintains an invariant that no black object points directly to a white object; write barriers enforce it by shading objects grey whenever the program creates a reference that might break the rule. Two barrier styles dominate: incremental update, which re-greys the source object, and snapshot-at-the-beginning (SATB), used by G1 and Shenandoah, which records the old value of overwritten references so nothing alive at the snapshot is lost.
+
+With concurrent marking, stop-the-world pauses shrink to brief handshakes: a short initial mark of the roots, then concurrent tracing, then a short remark to catch up with changes, then concurrent cleanup. Java's ZGC and Shenandoah go further with concurrent relocation, using colored pointers and load barriers so objects can be moved while the program reads them, achieving pauses measured in milliseconds or less even on multi-terabyte heaps. Go's collector is a concurrent mark-and-sweep tuned for low latency with modest heaps, using a hybrid barrier and pacing itself against the application's allocation rate. V8's Orinoco collector parallelizes and interleaves marking with JavaScript execution so browser frames stay smooth. The .NET runtime offers workstation and server modes, background collection, and sustained-low-latency settings. The details differ, but the direction of travel is uniform: pauses have collapsed from a headline problem into a tuning parameter.
+
+<Callout title="Throughput, latency, footprint: pick two and a half" tone="orange">
+  Every collector balances three goals: throughput (total CPU spent collecting), latency (worst pause), and footprint (extra memory headroom it needs). Concurrent collectors buy low latency with extra CPU and headroom; compacting collectors buy footprint with copying work. Tuning is choosing which currency your workload can spend.
+</Callout>
+
+## When objects never reach the heap at all
+
+The fastest garbage collection is the one that never happens. Compilers and just-in-time compilers perform **escape analysis** to prove that an object cannot outlive its creating function or be seen by other threads. When the proof succeeds, the object can be allocated on the stack, or even dissolved entirely through **scalar replacement**, where its fields become ordinary local variables in registers. A temporary point or iterator object in a hot loop may cost zero allocation after optimization, which is why microbenchmarks of managed languages sometimes surprise people expecting GC overhead.
+
+Related optimizations reduce pressure from the other side. **Object pooling** reuses expensive buffers instead of allocating new ones, though it can backfire by keeping objects alive longer and promoting them into the old generation. **Value types** — structs in C# and Go, records in newer Java — let data live inline inside arrays and other objects instead of behind a reference, cutting both header overhead and pointer-chasing. And simply allocating less — reusing buffers, avoiding needless string concatenation in loops, streaming instead of materializing whole documents — remains the most reliable performance lever, because every allocated byte is a byte the collector must eventually account for.
+
+## Weak references, finalizers, and deterministic cleanup
+
+Sometimes you want to remember an object without keeping it alive. **Weak references** provide exactly that: they let you look an object up if it still exists, but they do not prevent collection, and they are cleared when the object dies. Caches that should shrink under memory pressure, listener registries that should not leak subscribers, and canonicalization tables are classic uses. Java adds soft references, which the collector keeps until memory is genuinely tight, and phantom references for post-mortem cleanup tracking. JavaScript has `WeakRef` and `FinalizationRegistry`; Go has recently added weak pointers as well. The pattern is universal because the need is universal: metadata about objects should not necessarily extend their lives.
+
+Finalizers — cleanup methods the collector runs before reclaiming an object — are the opposite: a feature experienced engineers avoid. Their timing is unpredictable, they can resurrect objects by storing a reference somewhere reachable, they delay reclamation by at least one extra cycle, and exceptions inside them are treacherous. The healthy pattern for scarce resources is deterministic disposal: close the file, socket, or database connection explicitly with the language's scoped-cleanup construct, and let the collector handle only memory. Memory is the one resource that is plentiful, fungible, and safe to reclaim late; file descriptors and locks are none of those things.
+
+## Leaks in a garbage-collected world
+
+Newcomers are often surprised that managed programs leak at all. They do — but the mechanism is different. The collector faithfully keeps everything reachable, so a leak is any place where references accumulate beyond their useful life. The usual suspects are unbounded caches that only ever grow, static collections used as accidental registries, event listeners that are subscribed but never unsubscribed, closures that capture large contexts, thread-locals in pooled threads that retain per-request data, and classloader leaks in redeployed Java applications where an old deployment's entire class graph stays pinned by one stray reference.
+
+Diagnosing these leaks follows a consistent recipe. Watch the old generation's occupancy after each major collection: if the floor keeps rising across hours, something is accumulating. Take a heap dump and compare dominator trees — the objects that exclusively retain the most memory — between two points in time. The retainer chain from a suspicious object back to a GC root usually names the culprit directly: a cache, a listener list, a static map. Tools such as Eclipse MAT, VisualVM, Chrome DevTools' memory panel, Go's pprof, and .NET's dotMemory all implement this workflow. The skill is not memorizing tool menus; it is knowing that "leak" means "reachable but useless," and hunting the reference that should have been dropped.
+
+## Tuning and reading the signals
+
+You do not need to tune a modern collector for most applications; defaults are good and getting better. But a few signals are worth understanding, because they separate healthy systems from ones heading for trouble.
+
+| Signal | Healthy pattern | Warning sign |
+| --- | --- | --- |
+| Allocation rate | Steady, proportional to load | Spikes from accidental per-request churn |
+| Young GC frequency | Regular, short pauses | Constant minor GCs starving throughput |
+| Promotion rate | Small fraction of allocations | Large objects or survivors flooding old gen |
+| Old-gen floor after major GC | Flat over time | Rising floor: a leak or growing cache |
+| Pause time at p99 | Well under latency budget | Pauses aligning with latency outliers |
+| Heap headroom | Live set comfortably below max heap | Live set near max: collector thrashing |
+
+The most common tuning mistake is sizing the heap too small for the live set. A collector needs headroom: space to allocate into while it works. If the live data fills 90 percent of the heap, collections run almost continuously and throughput collapses — the dreaded GC death spiral, which looks like a CPU problem but is really a memory-sizing problem. The opposite mistake, an enormous heap with a throughput collector, trades rare but very long pauses. Heap sizing, collector choice, and pause-time goals are the three knobs that matter; the dozens of finer flags are best left alone unless measurements say otherwise. And always measure with GC logs enabled in production: they are cheap, and they turn "the service felt slow at 3 a.m." into data.
+
+## How the major runtimes compare
+
+| Runtime | Approach | Notable traits |
+| --- | --- | --- |
+| Java (HotSpot) | Generational; G1 default, ZGC/Shenandoah for low pause | Huge tuning surface; pauses now sub-millisecond at scale |
+| Go | Concurrent mark-and-sweep, non-generational, non-compacting | Simplicity and low latency; pacing tied to allocation rate |
+| JavaScript (V8) | Generational, parallel + concurrent marking (Orinoco) | Optimized for interactive latency and small-to-medium heaps |
+| Python (CPython) | Reference counting + cycle detector | Prompt cleanup; counting overhead; GIL interactions |
+| .NET | Generational, background + server modes | Regions in newer versions; strong low-latency options |
+| Swift | Automatic reference counting | Deterministic; cycles broken manually with weak/unowned |
+| Rust | Ownership and borrowing, no GC | Compile-time lifetimes; zero runtime collector cost |
+
+Rust deserves a footnote because it reframes the question. Instead of collecting garbage or counting references, Rust's compiler proves at compile time when each value's lifetime ends and inserts the cleanup there, giving manual-management performance with memory safety. The cost is a stricter programming model that some data structures — cyclic graphs, for instance — fit awkwardly, which is why reference-counted pointers still exist in Rust programs. The existence of three viable families — tracing, counting, and ownership — is a reminder that memory management is a design trade-off, not a solved hierarchy.
+
+## Practical habits that make any collector happy
+
+You rarely need to think about the collector while writing ordinary code, but a handful of habits keep you on its good side. Prefer short-lived objects over long-lived ones when the design allows it, because nursery death is essentially free while promotion is where costs accumulate. Avoid retaining references you no longer need — clear large collections, unsubscribe listeners, and bound every cache with a size or time limit. Be careful with very large arrays and buffers: many collectors treat them specially, allocating them directly in old space or dedicated regions, so churning megabyte buffers can trigger major collections that small objects never would. Pool such buffers deliberately or stream through fixed-size chunks instead.
+
+Measure before optimizing. Allocation profilers show exactly which call sites create the most garbage, and the answer is frequently surprising — a logging statement building strings nobody reads, a defensive copy in a hot path, an iterator chain materializing intermediate lists. Removing one hot allocation site often beats any amount of collector tuning. Finally, remember that the collector manages memory, not your other resources: close what you open, deterministically, and let the janitor handle only the heap.
+
+## Frequently asked questions
+
+### Does garbage collection make programs slow?
+
+Not inherently. Allocation in a generational collector is a pointer bump, often faster than manual allocation, and dead young objects cost almost nothing to reclaim. The real costs are the CPU spent tracing the live set, the headroom the heap needs, and pauses — all of which modern concurrent collectors have reduced dramatically. Programs are usually slow because they allocate too much or retain too much, not because a collector exists.
+
+### Why does my process use more memory than the heap size I set?
+
+The heap is only part of a process. Thread stacks, compiled code, class or type metadata, direct/off-heap buffers, memory-mapped files, and the allocator's own arenas all add up. Container memory limits apply to the total, which is why a Java service with a 2 GB heap can be killed in a 2.5 GB container. Budget for the whole process, not just the heap.
+
+### Can I force a garbage collection?
+
+Most runtimes expose a hint — `System.gc()` in Java, `gc.collect()` in Python, `runtime.GC()` in Go — but calling it in production code is almost always a mistake. The collector knows more about heap state than the caller does, and forced full collections cause exactly the long pauses concurrent collectors work to avoid. The legitimate uses are narrow: tests, benchmarks, and moments like taking a heap dump.
+
+### What is the difference between a minor and a major GC?
+
+A minor (young) collection reclaims only the young generation, copying out the few survivors; it is frequent and fast. A major (full or old) collection processes the old generation as well, and is correspondingly rarer and more expensive. A rising old-generation floor after major collections is the classic signature of a memory leak.
+
+### If GC prevents leaks, why did my application run out of memory?
+
+Because the collector only reclaims unreachable objects. If your program keeps references to everything it has ever seen — an ever-growing cache, a list that is appended to but never trimmed — then everything is reachable, nothing is garbage, and the heap fills legitimately. Out-of-memory errors in managed languages are usually logic bugs about retention, not collector failures.
+
+## Conclusion
+
+Memory allocation and garbage collection form a single, elegant bargain. Allocation becomes a pointer bump into a nursery, safe from the dangling pointers and double frees that plague manual management. In exchange, a collector periodically proves which objects are still reachable from the program's roots and recycles the rest — exploiting the fact that most objects die young, copying survivors to defeat fragmentation, and marking concurrently so pauses shrink toward invisibility.
+
+Once you see the system this way, its behavior stops being magic. You understand why short-lived objects are cheap and giant buffers are not, why caches leak and finalizers disappoint, why heap headroom matters more than exotic flags, and why the same ideas recur from Lisp in 1960 to the collectors shipping today. The janitor was never the enemy of performance. Properly understood, it is one of the reasons modern software can be both fast and safe at the same time.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with experimenting with code and the data your programs allocate:
+
+- [JSON to TypeScript](https://meridianparagon.com/json-to-typescript) — turn sample payloads into typed interfaces so object shapes stay predictable.
+- [XML Formatter](https://meridianparagon.com/xml-formatter) — pretty-print XML documents so nested structures are easy to inspect.
+- [JSON Schema Generator](https://meridianparagon.com/json-schema-generator) — derive a schema from sample data to keep record shapes consistent under load.
+- [Lorem Code Generator](https://meridianparagon.com/lorem-code-generator) — produce placeholder code snippets for prototypes and allocation experiments.
+- [ULID and NanoID Generator](https://meridianparagon.com/ulid-nanoid-generator) — create compact unique IDs for objects and records without heavyweight identifier schemes.

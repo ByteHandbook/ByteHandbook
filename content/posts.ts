@@ -1,3 +1,13 @@
+import HowTcpIpHandshakeWorks from './posts/how-tcp-ip-handshake-works.mdx';
+import HowCompilersWork from './posts/how-compilers-work.mdx';
+import HowMachineLearningModelsLearn from './posts/how-machine-learning-models-learn.mdx';
+import HowBrowsersRenderWebPages from './posts/how-browsers-render-web-pages.mdx';
+import HowCachingWorks from './posts/how-caching-works.mdx';
+import HowPublicKeyCryptographyWorks from './posts/how-public-key-cryptography-works.mdx';
+import HowVideoCompressionWorks from './posts/how-video-compression-works.mdx';
+import HowSearchEnginesIndexTheWeb from './posts/how-search-engines-index-the-web.mdx';
+import HowGarbageCollectionWorks from './posts/how-garbage-collection-works.mdx';
+import HowRestApisWork from './posts/how-rest-apis-work.mdx';
 import HowDnsWorks from './posts/how-dns-works.mdx';
 import HashingVsEncryption from './posts/hashing-vs-encryption.mdx';
 import HowCpusExecuteInstructions from './posts/how-cpus-execute-instructions.mdx';
@@ -39,6 +49,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-tcp-ip-handshake-works',
+    tags: ['tcp/ip', 'networking', 'internet protocols', 'three-way handshake'],
+    title: 'How TCP/IP and the Three-Way Handshake Work',
+    description: 'How IP routes packets on a best-effort basis and how TCP builds a reliable, ordered byte stream on top of it — from the SYN, SYN-ACK, ACK handshake through flow control, congestion control, and connection teardown.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-tcp-ip-handshake-works.jpg', popular: 99, Content: HowTcpIpHandshakeWorks,
+  },
+  {
+    slug: 'how-compilers-work',
+    tags: ['compilers', 'programming languages', 'llvm', 'code optimization'],
+    title: 'How Compilers Turn Code Into Machine Instructions',
+    description: 'A full walk through the compiler pipeline — lexical analysis, parsing, semantic analysis, intermediate representation, optimization, code generation, and linking — plus JIT compilation and why error messages matter.',
+    category: 'Programming', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-compilers-work.jpg', popular: 98, Content: HowCompilersWork,
+  },
+  {
+    slug: 'how-machine-learning-models-learn',
+    tags: ['machine learning', 'gradient descent', 'neural networks', 'deep learning'],
+    title: 'How Machine Learning Models Actually Learn: Gradient Descent Explained',
+    description: 'A ground-up explanation of how models learn by minimizing a loss function with gradient descent, covering learning rates, mini-batches, backpropagation, momentum and Adam, and why overfitting is the central risk.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-machine-learning-models-learn.jpg', popular: 97, Content: HowMachineLearningModelsLearn,
+  },
+  {
+    slug: 'how-browsers-render-web-pages',
+    tags: ['web browsers', 'rendering', 'css', 'web performance'],
+    title: 'How Browsers Render a Web Page: From HTML to Pixels',
+    description: 'A step-by-step tour of the browser rendering pipeline — DOM and CSSOM construction, the preload scanner, render tree, layout, paint, and compositing — and how JavaScript, fonts, and images affect it.',
+    category: 'Web Development', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-browsers-render-web-pages.jpg', popular: 96, Content: HowBrowsersRenderWebPages,
+  },
+  {
+    slug: 'how-caching-works',
+    tags: ['caching', 'web performance', 'cdn', 'computer architecture'],
+    title: 'How Caching Works at Every Layer: CPU, Browser, CDN, and Database',
+    description: 'Caching keeps copies of data closer to whoever needs them, at every layer from CPU registers to global CDNs. This guide explains hits, misses, eviction, and invalidation across processor, operating system, browser, CDN, application, and database caches.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-caching-works.jpg', popular: 95, Content: HowCachingWorks,
+  },
+  {
+    slug: 'how-public-key-cryptography-works',
+    tags: ['cryptography', 'digital signatures', 'cybersecurity', 'encryption'],
+    title: 'How Public-Key Cryptography and Digital Signatures Work',
+    description: 'Public-key cryptography lets strangers communicate privately and prove identity without sharing a secret first, using a public/private key pair bound by hard mathematics. This guide covers encryption, digital signatures, certificates and trust, everyday uses from TLS to passkeys, and the post-quantum transition.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-public-key-cryptography-works.jpg', popular: 94, Content: HowPublicKeyCryptographyWorks,
+  },
+  {
+    slug: 'how-video-compression-works',
+    tags: ['video compression', 'h.264', 'h.265', 'codecs'],
+    title: 'How Video Compression Works: Inside H.264 and H.265',
+    description: 'How H.264 and H.265 shrink enormous raw video into streamable files through chroma subsampling, intra and inter prediction, motion compensation, transform, quantization, and entropy coding — plus GOPs, keyframes, and bitrate control.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-video-compression-works.jpg', popular: 93, Content: HowVideoCompressionWorks,
+  },
+  {
+    slug: 'how-search-engines-index-the-web',
+    tags: ['search engines', 'web crawling', 'indexing', 'seo'],
+    title: 'How Search Engines Index the Web: Crawling, Indexing, and Ranking',
+    description: 'How search engines crawl the link graph, analyze and file pages into an inverted index, and rank matches by relevance, quality, context, usability, and freshness — and what publishers can do at each of the three gates.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-search-engines-index-the-web.jpg', popular: 92, Content: HowSearchEnginesIndexTheWeb,
+  },
+  {
+    slug: 'how-garbage-collection-works',
+    tags: ['garbage collection', 'memory management', 'runtime systems', 'performance'],
+    title: 'How Memory Allocation and Garbage Collection Work',
+    description: 'How allocators hand out heap memory in a few CPU cycles, how tracing collectors prove which objects are still reachable, and why generational, concurrent designs keep pauses near-invisible — plus leaks and tuning signals.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-garbage-collection-works.jpg', popular: 91, Content: HowGarbageCollectionWorks,
+  },
+  {
+    slug: 'how-rest-apis-work',
+    tags: ['rest api', 'http', 'web development', 'api design'],
+    title: 'How APIs and REST Really Work: A Practical Deep Dive',
+    description: 'A practical deep dive into REST — resources, the uniform interface, statelessness, caching, and hypermedia — plus status codes, error design, authentication, pagination, versioning, idempotency, and rate limiting.',
+    category: 'Web Development', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rest-apis-work.jpg', popular: 90, Content: HowRestApisWork,
+  },
   {
     slug: 'how-dns-works',
     tags: ['dns', 'networking', 'internet', 'web infrastructure'],
