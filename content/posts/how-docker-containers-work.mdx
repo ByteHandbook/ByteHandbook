@@ -1,0 +1,211 @@
+import { Callout } from '@/components/Callout';
+
+## "It works on my machine" — and now it works everywhere
+
+Every programmer knows the sentence that has ended a thousand debugging sessions: "But it works on my machine." The code is identical, yet the behavior is not, because code never runs alone. It runs on a particular operating system version, with particular libraries, a particular language runtime, environment variables someone set months ago, and files that exist on one laptop and nowhere else. Shipping software used to mean shipping instructions for recreating that environment and hoping.
+
+Docker changed the unit of shipping. Instead of sending code plus a prayer, you send a container image: a packaged filesystem containing your application and everything it needs, which runs the same way on a laptop, a CI server, and a production fleet. Containers start in milliseconds to seconds, pack densely onto hardware, and have become the default way much of the world's software is built, tested, and deployed.
+
+Yet for something so ubiquitous, containers are widely misunderstood. A container is not a tiny virtual machine. There is no guest operating system inside, no hypervisor emulating hardware. A container is, at its core, an ordinary Linux process — or a small group of them — that has been given a carefully restricted view of the system and a budget for resources. Docker is the tooling that makes creating such processes, and packaging the filesystems they run in, feel effortless. This article pulls back the curtain: images and layers, the union filesystem that stacks them, the namespaces that isolate, the cgroups that ration, and the runtime plumbing that ties it together.
+
+<Callout title="The one-sentence version" tone="green">
+A Docker container is a regular Linux process running in an isolated view of the system — its own filesystem, process tree, network, and resource limits — assembled from a layered, read-only image plus one thin writable layer.
+</Callout>
+
+## Containers versus virtual machines
+
+The comparison everyone reaches for first is the virtual machine, and it is illuminating precisely because the two solve similar problems at opposite layers of the stack.
+
+A virtual machine virtualizes hardware. A hypervisor presents each guest with fake CPUs, memory, disks, and network cards, and each guest runs a complete operating system with its own kernel. Isolation is strong — the boundary is hardware-shaped — but every VM carries the weight of an entire OS: gigabytes of disk, hundreds of megabytes of memory before your application even starts, and boot times measured in tens of seconds.
+
+A container virtualizes the operating system instead. All containers on a host share the host's single Linux kernel. What each container gets is not fake hardware but a filtered reality: it sees its own filesystem, its own process list, its own network interfaces, and it is held to CPU and memory budgets. Because there is no guest OS to boot, a container starts about as fast as a process — because that is what it is. Because the kernel is shared, a container image needs only your application and its user-space dependencies, which is why images can be tens of megabytes where VM images are gigabytes.
+
+| Property | Virtual machine | Container |
+| --- | --- | --- |
+| What is virtualized | Hardware | Operating system view |
+| Kernel | One per guest | Shared host kernel |
+| Typical size | Gigabytes | Megabytes to hundreds of megabytes |
+| Startup time | Tens of seconds | Milliseconds to seconds |
+| Isolation boundary | Hypervisor | Kernel namespaces and cgroups |
+| Density per host | Tens | Hundreds to thousands |
+
+The trade-offs follow directly. Containers cannot run a different kernel — a Linux container needs a Linux kernel, which is why Docker on macOS and Windows quietly runs a small Linux VM underneath. And because the kernel is shared, container isolation, while good, is not the same security boundary as a hypervisor; a kernel vulnerability is everyone's problem. For most application deployment, the speed, density, and portability win decisively, which is why the industry reorganized around containers within a few years of Docker's 2013 debut.
+
+## Images: the packaged filesystem
+
+An image is the template from which containers are created. It contains a filesystem — binaries, libraries, configuration, your application code — plus metadata: what command to run by default, which ports the application listens on, environment variables, the working directory, and so on. Images are immutable. You never modify an image; you build a new one. That immutability is a feature with deep consequences: the exact artifact you tested is the exact artifact you deploy, identified by a content hash, and rolling back is pointing at yesterday's hash.
+
+You define an image with a Dockerfile, a short script of instructions:
+
+```dockerfile
+FROM node:20-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
+EXPOSE 3000
+CMD ["node", "server.js"]
+```
+
+Each instruction — FROM, COPY, RUN — produces a layer. And layers are where the design gets clever.
+
+### Layers and the union filesystem
+
+An image is not one big filesystem snapshot; it is a stack of layers, each layer being the set of filesystem changes made by one instruction. The base layer might be a minimal Alpine Linux. The next adds a Node.js runtime. The next adds your dependencies. The topmost adds your code. When a container runs, these layers are presented as a single merged filesystem through a union filesystem, most commonly OverlayFS in modern Docker installations.
+
+OverlayFS works like a stack of transparent sheets. Each layer is a directory; looking up a file searches from the top layer down and returns the first match. Layers are read-only and shared: if ten images are built on the same Node base, that base exists on disk once. When a container needs to modify a file from a lower layer, the file is first copied up into the container's own writable layer — copy-on-write — and the modification happens there, leaving the shared original untouched. Deleting a file from a lower layer records a special whiteout marker in the writable layer that hides it from view.
+
+This layering explains several things that otherwise seem like magic:
+
+- **Build caching.** If an instruction and everything before it are unchanged, Docker reuses the cached layer instead of rebuilding. This is why the Dockerfile above copies package files and installs dependencies before copying the rest of the source: editing your code then invalidates only the final, cheap layer, while the expensive dependency installation stays cached.
+- **Fast pulls.** Downloading an image means downloading only the layers you do not already have. Updating an application often means fetching one small top layer.
+- **Cheap containers.** Starting a container does not copy a filesystem; it adds one empty writable layer on top of the shared stack. A hundred containers from one image share the image's layers and differ only in their thin writable tops.
+
+<Callout title="Layer order is performance" tone="green">
+Put instructions that change rarely — base image, system packages, dependencies — early in the Dockerfile, and instructions that change often — copying your source code — as late as possible. Cache hits turn multi-minute builds into seconds.
+</Callout>
+
+Layering has a shadow side worth knowing. A file added in one layer and deleted in a later layer still exists in the earlier layer and still contributes to image size; deletion only hides it. Secrets copied into an image in any layer remain recoverable from that layer even if a later instruction removes them. This is why multi-stage builds — compile in a fat builder image, copy only the finished artifact into a slim final image — became standard practice, and why credentials must never enter a build layer at all.
+
+### Registries, tags, and digests
+
+Images live in registries — Docker Hub, GitHub Container Registry, cloud registries, or private ones — and are referenced by name and tag, such as node:20-alpine. A tag is a movable label; the publisher can point it at a new image tomorrow. The true identity of an image is its digest, a SHA-256 hash of its content. Serious deployment pipelines pin digests or use immutable tags, because "the same tag as yesterday" is not a guarantee of the same software.
+
+![Illustration of translucent application containers stacked in layers on a shared host platform](/images/how-docker-containers-work.jpg)
+
+## Namespaces: giving each process its own reality
+
+Now for the isolation itself. Linux namespaces are a kernel feature that partitions global system resources so that a process sees only its partition. Docker combines several namespace types to construct the container's private reality:
+
+| Namespace | What it isolates | What the container sees |
+| --- | --- | --- |
+| PID | Process IDs | Its own process tree; its main process is PID 1 |
+| NET | Network stack | Its own interfaces, IP address, routing table, ports |
+| MNT | Mount points | Its own filesystem tree from the image layers |
+| UTS | Hostname | Its own hostname and domain name |
+| IPC | Inter-process communication | Its own shared memory and message queues |
+| USER | User and group IDs | Root inside can map to an unprivileged user outside |
+| CGROUP | Cgroup view | A restricted view of its resource-control hierarchy |
+
+The PID namespace deserves a moment of appreciation. Inside the container, the application believes it is PID 1 — the init process, ancestor of everything. On the host, it is some ordinary PID like 28413, visible to administrators but not to other containers. Each container's process list is a private fiction, maintained by the kernel. The same trick applies to networking: the container gets its own network stack with its own loopback interface and typically a virtual Ethernet pair connecting it to a bridge on the host, which is how port publishing — mapping a host port to a container port — is implemented with network address translation rules.
+
+The mount namespace is what lets each container have its own root filesystem assembled from image layers, plus bind mounts for volumes and injected files like DNS configuration. The user namespace, when enabled, is a powerful security tool: a process can be root inside the container while being mapped to an unprivileged user on the host, so even a container escape lands with limited rights.
+
+Crucially, none of this involves emulation or a second kernel. When containerized code makes a system call, it goes directly to the host kernel, which checks which namespace the calling process belongs to and answers accordingly. That is why containers have essentially native performance: there is no translation layer, only bookkeeping.
+
+## Cgroups: isolation is not enough without budgets
+
+Namespaces control what a process can see. They say nothing about how much it can consume. Without further limits, one container could devour all the host's CPU or memory and starve its neighbors — the classic noisy-neighbor problem. Control groups, or cgroups, are the kernel mechanism that rations resources.
+
+With cgroups, Docker can enforce limits such as:
+
+- **Memory:** a hard ceiling; exceeding it triggers the kernel's out-of-memory killer inside the container's cgroup, terminating processes there rather than endangering the host.
+- **CPU:** shares that divide contended CPU proportionally, or hard quotas that cap a container to a fraction of a core.
+- **Block I/O:** throttling of disk read and write rates.
+- **Process count:** a cap on how many processes the container may create, blunting fork bombs.
+
+Cgroups also provide accounting — measuring exactly how much CPU and memory each container used — which is what monitoring tools and orchestrators rely on to make scheduling decisions. Modern Linux uses cgroups v2, a unified hierarchy that cleaned up the fragmented v1 design, and Docker and Kubernetes both build on it.
+
+<Callout title="Seeing versus consuming" tone="green">
+Namespaces answer "what can this process see and touch?" Cgroups answer "how much may it use?" A container needs both: isolation without limits is fragile, and limits without isolation are just accounting.
+</Callout>
+
+## The runtime plumbing: Docker is not one program
+
+People say "Docker" as if it were a single thing, but the architecture is layered, and the layers matter when something breaks.
+
+At the top is the Docker CLI you type commands into, talking to the Docker daemon, dockerd, which manages images, networks, volumes, and containers, and exposes an API. Below the daemon sits containerd, a daemon responsible for the container lifecycle — pulling images, managing storage, supervising running containers. Below containerd sits runc, a small, focused tool whose one job is to create a container according to the Open Container Initiative specification: set up the namespaces, apply the cgroups, mount the filesystem, and exec the container's process.
+
+This decomposition was deliberate. The OCI specification standardized the image format and the runtime interface, so images built with Docker run under other tools, and Kubernetes — which dropped direct Docker support years ago — runs the same containers through containerd. When you understand that a container is ultimately "a process with namespaces and cgroups, started from a layered filesystem," the whole ecosystem's interchangeability stops being surprising.
+
+## The life of a container, step by step
+
+Putting it together, here is what happens when you run a container:
+
+```bash
+docker run -d -p 8080:3000 --name web myapp:1.4.2
+```
+
+1. The CLI asks the daemon to create and start a container from the image myapp:1.4.2, pulling it from a registry first if it is not present locally.
+2. The daemon prepares the filesystem: the image's layers are stacked via OverlayFS and a fresh writable layer is added on top.
+3. Networking is set up: a network namespace is created, a virtual Ethernet pair connects it to the host bridge, an IP address is assigned, and NAT rules publish host port 8080 to container port 3000.
+4. Cgroups are created and any CPU or memory limits applied.
+5. runc creates the process with all its namespaces, drops unneeded Linux capabilities, applies a seccomp profile restricting which system calls are allowed, and execs the image's entry command.
+6. Your application starts as PID 1 inside its private reality, believing it owns the machine.
+
+That last detail — PID 1 — has practical consequences. The init process has special duties in Linux: it must reap zombie child processes and it receives signals differently from ordinary processes. An application that was never designed to be init may ignore SIGTERM, making docker stop hang until the grace period expires and the container is killed. The common fixes are running a tiny init like tini as PID 1, or making sure your application installs proper signal handlers and forwards them to its children. Graceful shutdown is not politeness; it is how deployments avoid dropping in-flight requests.
+
+## Volumes and the question of where data lives
+
+A container's writable layer is ephemeral by design. Remove the container and its writable layer goes with it. That is exactly right for stateless applications — the container is cattle, replaceable at will — and exactly wrong for data you care about.
+
+Volumes solve this by mounting storage from outside the container's layered filesystem into it. Named volumes are managed by Docker and persist independently of any container's life; bind mounts map a specific host directory into the container, which is convenient in development for live code reloading. Either way, writes to a volume bypass the copy-on-write layer entirely, which also makes them faster for write-heavy workloads. The architectural rule of thumb: images are immutable and disposable, containers are ephemeral, and state lives in volumes or external services. Systems that respect that separation can be redeployed, rescaled, and recovered with confidence; systems that blur it accumulate mystery state inside containers that nobody dares to delete.
+
+## Security: the honest picture
+
+Containers are often described as either perfectly safe or dangerously porous; the truth is layered, like everything else here. The default Docker configuration already does meaningful hardening: most Linux capabilities are dropped, so container root cannot do many things host root can; a seccomp profile blocks a long list of dangerous system calls; AppArmor or SELinux profiles add mandatory access control on supporting systems.
+
+But root inside a container is still root over the shared kernel's system call interface, and the history of container escapes — kernel bugs, misconfigured privileged containers, exposed Docker sockets — counsels humility. Practical hardening is well understood:
+
+- Run as a non-root user inside the container, and enable user-namespace remapping where possible.
+- Never run privileged containers unless you fully understand that it removes most isolation.
+- Keep base images minimal and updated; every extra package is extra attack surface and extra vulnerabilities to patch.
+- Scan images for known vulnerabilities in CI, and pin base images by digest.
+- Treat access to the Docker daemon socket as root access to the host, because it effectively is.
+- Set resource limits, so a compromised or buggy container cannot take the host down with it.
+
+For genuinely hostile multi-tenancy, the industry layers additional isolation under containers — gVisor's user-space kernel, or Firecracker microVMs that give each workload its own lightweight kernel. The container image and workflow stay the same; the boundary underneath gets stronger. That composability is a sign of a healthy abstraction.
+
+<Callout title="Minimal images, minimal risk" tone="green">
+A distroless or Alpine-based image with one application and no shell gives an attacker almost nothing to work with and gives you almost nothing to patch. Small images are faster to pull, faster to scan, and safer to run.
+</Callout>
+
+## Networking in a little more depth
+
+Each container's network namespace starts with only a loopback interface. Docker's default bridge network connects containers to a software bridge on the host, assigns private IP addresses, and uses NAT so containers can reach the outside world and published ports can reach in. User-defined bridge networks add automatic DNS: containers can reach each other by name, which is how a web container finds its database at the hostname db without anyone hard-coding addresses. Host networking removes the namespace isolation for networking entirely — the container shares the host's stack — trading isolation for performance in specialized cases. Overlay networks span multiple hosts, which is how orchestrators let containers on different machines talk as if they shared a LAN.
+
+The mental model stays consistent: the namespace gives each container a private network stack, and Docker wires those stacks together with virtual interfaces, bridges, NAT, and DNS to produce whatever topology you asked for.
+
+## From one container to an orchestrated fleet
+
+Docker alone runs containers on one machine, and for development and small deployments, Docker Compose — declaring a multi-container application in one YAML file — is often all you need. At fleet scale, an orchestrator such as Kubernetes takes over: you declare desired state ("run three replicas of this image, with these resources, reachable at this service name"), and the orchestrator continuously reconciles reality with that declaration, restarting failed containers, rescheduling around dead machines, and rolling out new versions gradually.
+
+It is worth seeing Kubernetes not as a replacement for the concepts in this article but as their automation. The pod is a group of containers sharing namespaces. Resource requests and limits are cgroup settings. Image pull policies, probes, and rolling updates all presume immutable layered images. Everything scales from the same primitives.
+
+## Why this design won
+
+Containers existed before Docker — Linux namespaces and cgroups date to the late 2000s, and companies ran container-like systems internally for years. What Docker added was the developer experience around them: a Dockerfile anyone could read, an image format anyone could share, a registry anyone could pull from, and commands that made the whole thing feel like a single, simple tool. The technology made containers possible; the packaging made them inevitable. That is a recurring lesson in infrastructure: the winning abstraction is rarely the most powerful one — it is the one that makes the powerful thing feel easy.
+
+## FAQ
+
+### Is a container just a lightweight virtual machine?
+
+No. A virtual machine runs a complete guest operating system on virtualized hardware. A container is a process on the host kernel with an isolated view of the system and resource limits. The difference explains both the speed and density of containers and why they must share the host's kernel.
+
+### What happens to my data when a container is removed?
+
+Anything written to the container's own writable layer is deleted with it. Data in volumes or bind mounts persists. This is by design: containers are meant to be disposable, and durable state belongs in volumes or external services.
+
+### Why is my Docker image so large?
+
+Usually because of the base image, build tools left in the final image, dependency caches, or files added in one layer and deleted in a later one (which does not reclaim the space). Multi-stage builds, minimal base images, and careful layer hygiene typically shrink images dramatically.
+
+### Can containers run on Windows or macOS?
+
+Linux containers need a Linux kernel, so Docker on macOS and Windows runs a small, managed Linux virtual machine underneath and runs your containers inside it. The experience is seamless, but the VM is there, which explains some filesystem performance quirks on those platforms.
+
+### What is the difference between an image and a container?
+
+An image is the immutable, layered template — filesystem plus metadata. A container is a running instance of an image, with a writable layer on top and namespaces and cgroups applied. One image can spawn many containers, just as one class can spawn many objects.
+
+## Conclusion
+
+Docker containers work by combining old, solid kernel ideas into a new, approachable package. Images capture an application and its environment as immutable, shareable layers stacked by a union filesystem. Namespaces give each container a private view of processes, networking, mounts, and identity. Cgroups ration CPU, memory, and I/O so neighbors cannot starve each other. A small chain of runtimes — daemon, containerd, runc — assembles these pieces into a process that believes it owns a machine while sharing one kernel with everything else. Once you see a container as exactly that, the rest of the ecosystem — registries, Compose, Kubernetes, image scanning, microVM isolation — becomes a set of variations on a theme you already understand. And "it works on my machine" finally has a satisfying answer: then we will ship your machine's relevant parts, in a box, everywhere.
+
+## Free tools to try
+
+- [Placeholder Image Generator](https://meridianparagon.com/placeholder-image-generator) — Generate placeholder images at exact dimensions for layouts and prototypes.
+- [Lorem Ipsum Generator](https://meridianparagon.com/lorem-ipsum-generator) — Create placeholder text for mockups, templates, and design drafts.
+- [SVG Optimizer](https://meridianparagon.com/svg-optimizer) — Shrink SVG files by removing redundant markup while keeping them crisp.
+- [Favicon Generator](https://meridianparagon.com/favicon-generator) — Build a complete favicon set for your site from a single image.
+- [Glassmorphism Generator](https://meridianparagon.com/glassmorphism-generator) — Design frosted-glass UI effects and copy the CSS in one click.

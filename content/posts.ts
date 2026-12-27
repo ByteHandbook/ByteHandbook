@@ -1,3 +1,13 @@
+import HowHttp2Http3Work from './posts/how-http2-http3-work.mdx';
+import HowBlockchainsWork from './posts/how-blockchains-work.mdx';
+import HowConvolutionalNeuralNetworksSee from './posts/how-convolutional-neural-networks-see.mdx';
+import HowLoadBalancersWork from './posts/how-load-balancers-work.mdx';
+import HowFileSystemsStoreData from './posts/how-file-systems-store-data.mdx';
+import HowPasswordManagersWork from './posts/how-password-managers-work.mdx';
+import HowWebsocketsWork from './posts/how-websockets-work.mdx';
+import HowDockerContainersWork from './posts/how-docker-containers-work.mdx';
+import HowUnicodeUtf8Works from './posts/how-unicode-utf8-works.mdx';
+import HowRecommendationSystemsWork from './posts/how-recommendation-systems-work.mdx';
 import HowTcpIpHandshakeWorks from './posts/how-tcp-ip-handshake-works.mdx';
 import HowCompilersWork from './posts/how-compilers-work.mdx';
 import HowMachineLearningModelsLearn from './posts/how-machine-learning-models-learn.mdx';
@@ -49,6 +59,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-http2-http3-work',
+    tags: ['http/2', 'http/3', 'quic', 'web performance'],
+    title: 'How HTTP/2 and HTTP/3 Work: Multiplexing, QUIC, and the End of Head-of-Line Blocking',
+    description: 'How HTTP/2 multiplexes many streams over one connection with HPACK and server push lessons learned, and how HTTP/3 moves to QUIC over UDP to eliminate head-of-line blocking, speed up handshakes, and survive network changes.',
+    category: 'Web Development', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-http2-http3-work.jpg', popular: 89, Content: HowHttp2Http3Work,
+  },
+  {
+    slug: 'how-blockchains-work',
+    tags: ['blockchain', 'consensus', 'cryptocurrency', 'distributed systems'],
+    title: 'How Blockchains Work: Hashes, Blocks, and Consensus Without a Central Authority',
+    description: 'A ground-up explanation of blockchains: cryptographic hash links, Merkle trees, digital signatures, proof of work versus proof of stake, forks, finality, and what blockchains are genuinely good and bad at.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-blockchains-work.jpg', popular: 88, Content: HowBlockchainsWork,
+  },
+  {
+    slug: 'how-convolutional-neural-networks-see',
+    tags: ['convolutional neural networks', 'computer vision', 'deep learning', 'image recognition'],
+    title: 'How Convolutional Neural Networks See Images: Filters, Feature Maps, and Pooling',
+    description: 'How CNNs turn raw pixels into recognition: convolution kernels, feature maps, activation functions, pooling, receptive fields, transfer learning, and why data augmentation and architecture choices matter.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-convolutional-neural-networks-see.jpg', popular: 87, Content: HowConvolutionalNeuralNetworksSee,
+  },
+  {
+    slug: 'how-load-balancers-work',
+    tags: ['load balancing', 'scaling', 'high availability', 'system design'],
+    title: 'How Load Balancers Work: Algorithms, Health Checks, and Scaling Without Downtime',
+    description: 'Layer 4 versus Layer 7 load balancing, round robin and least-connections algorithms, health checks, sticky sessions, TLS termination, and how load balancers enable zero-downtime deploys and horizontal scaling.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-load-balancers-work.jpg', popular: 86, Content: HowLoadBalancersWork,
+  },
+  {
+    slug: 'how-file-systems-store-data',
+    tags: ['file systems', 'storage', 'inodes', 'operating systems'],
+    title: "How File Systems Store Data: Inodes, Blocks, Journaling, and Why Deleting Isn't Erasing",
+    description: 'Inside ext4, NTFS, and APFS: blocks and inodes, directory entries, allocation strategies, journaling and copy-on-write crash recovery, fragmentation, SSD trim, and what really happens when you delete a file.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 31, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-file-systems-store-data.jpg', popular: 85, Content: HowFileSystemsStoreData,
+  },
+  {
+    slug: 'how-password-managers-work',
+    tags: ['password managers', 'encryption', 'cybersecurity', 'authentication'],
+    title: 'How Password Managers Work: Vaults, Master Passwords, and Zero-Knowledge Encryption',
+    description: 'How password managers derive keys from your master password, encrypt vaults with zero-knowledge architecture, sync safely across devices, autofill without leaking, and what happens if the provider is breached.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-password-managers-work.jpg', popular: 84, Content: HowPasswordManagersWork,
+  },
+  {
+    slug: 'how-websockets-work',
+    tags: ['websockets', 'real-time', 'web development', 'networking'],
+    title: 'How WebSockets Work: Real-Time Communication Beyond Request and Response',
+    description: 'The WebSocket upgrade handshake, framing, ping/pong heartbeats, and scaling real-time features like chat and live dashboards — plus when to choose WebSockets over server-sent events or polling.',
+    category: 'Web Development', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-websockets-work.jpg', popular: 83, Content: HowWebsocketsWork,
+  },
+  {
+    slug: 'how-docker-containers-work',
+    tags: ['docker', 'containers', 'devops', 'linux'],
+    title: 'How Docker Containers Work: Images, Layers, Namespaces, and Cgroups',
+    description: 'Containers are not tiny virtual machines: how image layers and overlay filesystems work, how Linux namespaces and cgroups isolate processes, networking and volumes, and how to write efficient Dockerfiles.',
+    category: 'Programming', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-docker-containers-work.jpg', popular: 82, Content: HowDockerContainersWork,
+  },
+  {
+    slug: 'how-unicode-utf8-works',
+    tags: ['unicode', 'utf-8', 'text encoding', 'emoji'],
+    title: 'How Unicode and UTF-8 Work: Encoding Every Character on Earth',
+    description: 'Code points, planes, and grapheme clusters; how UTF-8 encodes characters in one to four bytes while staying ASCII-compatible and self-synchronizing; normalization, bidirectional text, mojibake, and emoji.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-unicode-utf8-works.jpg', popular: 81, Content: HowUnicodeUtf8Works,
+  },
+  {
+    slug: 'how-recommendation-systems-work',
+    tags: ['recommendation systems', 'machine learning', 'embeddings', 'personalization'],
+    title: 'How Recommendation Systems Work: Collaborative Filtering, Embeddings, and the Feedback Loop',
+    description: 'How Netflix, YouTube, and Amazon decide what to show you: collaborative filtering, matrix factorization and embeddings, retrieval-ranking funnels, cold start, A/B testing, and the feedback loops that shape taste.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-recommendation-systems-work.jpg', popular: 80, Content: HowRecommendationSystemsWork,
+  },
   {
     slug: 'how-tcp-ip-handshake-works',
     tags: ['tcp/ip', 'networking', 'internet protocols', 'three-way handshake'],
