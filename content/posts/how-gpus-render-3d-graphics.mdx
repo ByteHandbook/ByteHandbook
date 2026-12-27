@@ -1,0 +1,137 @@
+import { Callout } from '@/components/Callout';
+
+## Eight million pixels, sixty times a second
+
+A modern game running at 4K resolution and 60 frames per second must decide the color of roughly eight million pixels, sixty times every second — about half a billion pixel decisions per second, each involving lighting, shadows, reflections, texture detail, and material properties. No processor that handles one thing at a time could keep up. The graphics processing unit, or GPU, exists to solve exactly this problem, and it solves it with a strategy that is almost the opposite of a CPU's: instead of a few powerful cores executing complex instruction streams, a GPU fields thousands of simpler cores that all perform the same operation on different pieces of data at the same time.
+
+That strategy maps beautifully onto graphics, because rendering is embarrassingly parallel. The color of one pixel rarely depends on the color of its neighbor. The position of one vertex in a 3D model does not depend on the position of the next. So the GPU takes a scene described as geometry, materials, lights, and a virtual camera, and pushes it through a pipeline of stages — some fixed in hardware, some programmable through small programs called shaders — that transforms three-dimensional shapes into a two-dimensional grid of colored pixels. This process is called rasterization, and despite the rise of ray tracing, it remains the foundation of nearly all real-time graphics.
+
+This article follows a single frame through that pipeline. We will see why everything is made of triangles, how vertices are transformed from a model's local coordinates to positions on your screen, how triangles are broken into fragments and shaded, how textures, depth testing, and lighting create the illusion of solid, illuminated objects, and where ray tracing fits alongside the rasterizer rather than replacing it. By the end, the path from a game's scene description to the image on your monitor should feel less like magic and more like what it is: an extraordinarily optimized assembly line.
+
+<Callout title="The one-sentence version" tone="green">
+  A GPU renders 3D graphics by transforming triangles into screen space, rasterizing them into pixel-sized fragments, and running thousands of parallel shader programs to decide each fragment's final color.
+</Callout>
+
+## Why everything is triangles
+
+Every 3D scene you have ever seen in a game — characters, buildings, landscapes, vehicles — is built from triangles. A character model might contain fifty thousand of them; a detailed environment, several million. Artists work with quads and sculpting tools, but by the time geometry reaches the GPU, it has been converted into triangles, and there are deep reasons the industry settled on this humble shape.
+
+A triangle is the simplest polygon that encloses an area, and it has properties no other shape can match. Three points always lie in a single plane, so a triangle is always flat — a quadrilateral, by contrast, can bend along its diagonal, leaving its surface ambiguous. A triangle is always convex, so there is never a question about which side of an edge is inside. And any point inside a triangle can be expressed as a weighted blend of its three corners using barycentric coordinates, which gives the hardware a clean, fast way to interpolate values — colors, texture coordinates, normals — smoothly across the surface. Rasterization hardware is essentially a machine for answering, billions of times per second, the question: which pixels does this triangle cover, and what are the interpolated values at each of those pixels?
+
+Geometry is stored as vertices and indices. A vertex is a bundle of attributes: a position in 3D space, a normal vector indicating which way the surface faces, texture coordinates (called UVs) that map the surface onto an image, and often colors, tangents, and skinning weights for animation. Because adjacent triangles share corners, models store each unique vertex once and then list triangles as triples of indices into the vertex array. This indexed format saves enormous amounts of memory and bandwidth, and the GPU's post-transform vertex cache exploits it further by reusing the processed results when the same vertex appears in several consecutive triangles.
+
+Level of detail is the other essential idea. A character far away does not need fifty thousand triangles when five hundred would cover the same handful of pixels. Games ship multiple versions of each model and swap them based on distance, or use newer meshlet-based systems that stream and cull geometry at a fine granularity. The goal is always the same: spend triangles only where they change pixels.
+
+## The rendering pipeline at a glance
+
+Rendering one frame means running the scene through a sequence of stages. Some stages are programmable — developers supply shader code — while others are fixed-function hardware that does one job extremely fast. The classic pipeline looks like this:
+
+| Stage | What happens | Programmable? |
+| --- | --- | --- |
+| Vertex shading | Each vertex is transformed from model space to clip space; animation and skinning applied | Yes — vertex shader |
+| Primitive assembly | Vertices are grouped into triangles; back faces can be culled | Fixed |
+| Clipping and viewport transform | Triangles are clipped to the view volume and mapped to screen coordinates | Fixed |
+| Rasterization | Triangles are converted into fragments, one per covered pixel sample | Fixed |
+| Fragment shading | Each fragment's color is computed from textures, lights, and materials | Yes — fragment (pixel) shader |
+| Depth and stencil testing | Fragments compete for each pixel; the nearest visible surface wins | Fixed, configurable |
+| Blending and output | Surviving colors are blended (for transparency) and written to the framebuffer | Fixed, configurable |
+
+Modern APIs add optional stages — tessellation, which subdivides geometry on the GPU; geometry shaders, now largely superseded; and mesh shaders, which give developers more flexible control over how geometry is generated and culled — but the spine of the pipeline has been stable for two decades. The CPU's job in all of this is comparatively modest: it runs game logic, determines what is visible, and submits draw calls, each of which says, in effect, "render this mesh with this material and these settings." The GPU then does the heavy lifting asynchronously, which is why a frame's CPU time and GPU time are measured separately and either can become the bottleneck.
+
+## Vertex processing: from model space to the screen
+
+A vertex begins life in model space, also called object space: coordinates relative to the model's own origin. A sword model might be centered at its handle; a building at its foundation. To place that model in the world, the vertex shader multiplies the position by a model matrix that encodes the object's position, rotation, and scale in the scene. Then a view matrix transforms world coordinates into camera space, where the virtual camera sits at the origin looking down an axis. Finally, a projection matrix applies perspective: objects farther away are scaled down, and the visible volume of the world — a truncated pyramid called the frustum — is mapped into a standardized cube called clip space.
+
+These transforms are just matrix multiplications, which is why GPUs are full of hardware optimized for floating-point math. The vertex shader is also where animation happens. In skeletal animation, each vertex is weighted to several bones, and the shader blends the bone transformations to bend a character's arm or a creature's spine. Morph targets, wind bending foliage, water surface displacement, and countless other effects are vertex shader tricks: move the corners, and the surface follows.
+
+After vertex shading, fixed-function hardware assembles triangles, discards those facing away from the camera (back-face culling, based on the winding order of the vertices), and clips triangles that straddle the edge of the view. Clipping is more subtle than it sounds: a triangle half inside the frustum must be cut and re-triangulated so the visible portion renders correctly with properly interpolated attributes. The surviving triangles are then mapped from clip space to actual pixel coordinates on the render target through the viewport transform, and perspective division converts their homogeneous coordinates into final screen positions while preserving the depth information needed later.
+
+Culling deserves emphasis because the cheapest triangle is the one never drawn. Before the GPU sees anything, the CPU or GPU tests objects against the camera frustum and discards those outside it. Occlusion culling goes further, skipping objects hidden behind walls or terrain. Modern engines also cull at the level of meshlets — small clusters of triangles — directly on the GPU. In a large open-world scene, the vast majority of the world's geometry is culled every frame; what reaches the rasterizer is only what could plausibly touch a pixel.
+
+![Illustration of a graphics card streaming glowing wireframe triangles that assemble into a fully shaded low-poly mountain landscape at sunset](/images/how-gpus-render-3d-graphics.jpg)
+
+## Rasterization: triangles become fragments
+
+Rasterization is the moment geometry becomes pixels. For each triangle in screen space, the rasterizer determines which pixel centers (or, with multisample anti-aliasing, which sub-pixel sample points) fall inside the triangle's edges. Each covered sample generates a fragment: a candidate pixel carrying interpolated attributes — the texture coordinates, normal, world position, and other values blended from the triangle's three vertices using barycentric weights, corrected for perspective so that textures do not warp as surfaces recede.
+
+The word fragment is deliberate. A fragment is not yet a pixel; it is a proposal for what a pixel might become. Several triangles may cover the same pixel — a character standing in front of a wall in front of a mountain — and each produces a fragment for that pixel. Later stages decide which proposal wins. This distinction is the key to understanding both depth testing and a major source of wasted work called overdraw, where the GPU shades many fragments that are ultimately hidden behind others.
+
+Rasterizers are marvels of fixed-function engineering. They process triangles in tiles, test edge equations in parallel, and feed fragments to the shader cores in coherent groups so that neighboring fragments — which likely need the same textures and instructions — are processed together. Tiny triangles, smaller than a pixel, are a notorious efficiency problem: they still occupy a full group of shader lanes, so much of the work is wasted on helper invocations that exist only to compute texture gradients. This is one reason extremely dense geometry can perform worse than its triangle count suggests, and why technologies that cull or simplify sub-pixel geometry matter at 4K.
+
+## Fragment shading: deciding the color
+
+The fragment shader — called the pixel shader in DirectX terminology — is where surfaces get their appearance. For each fragment, the shader typically samples textures, evaluates lighting, and outputs a color. A modern material is defined by several texture maps working together: a base color or albedo map for the surface's inherent color, a normal map that fakes fine geometric detail by perturbing the surface direction per pixel, roughness and metalness maps that control how the surface reflects light, and sometimes ambient occlusion, emissive, and height maps. Together these feed a physically based rendering model, usually some form of the Cook-Torrance microfacet BRDF, which computes how light reflects off a surface made of countless microscopic facets.
+
+Lighting itself comes in two broad strategies. In forward rendering, each fragment's shader loops over the lights affecting it and accumulates their contributions directly. In deferred rendering, the geometry pass first writes surface properties — position, normal, albedo, roughness — into a set of buffers collectively called the G-buffer, and a separate lighting pass then shades only the visible surface at each pixel, using the stored properties. Deferred rendering handles scenes with hundreds of lights gracefully because lighting cost depends on pixels, not on how many hidden fragments were drawn, but it complicates transparency and anti-aliasing and consumes significant memory bandwidth. Many modern engines use hybrid approaches: deferred for opaque geometry, forward for transparent and special materials, and clustered or tiled light culling to keep light lists short either way.
+
+Shadows are usually computed with shadow maps. The scene is rendered from each light's point of view into a depth texture; during shading, a fragment compares its distance from the light against the stored depth to determine whether something blocks the light. Cascaded shadow maps split the view into distance bands so nearby shadows get more resolution. The technique is fast and universal, but it has well-known artifacts — acne, peter-panning, shimmering edges — that engines fight with bias tuning, filtering, and temporal stabilization.
+
+<Callout title="Fragments are proposals, pixels are decisions" tone="orange">
+  A single screen pixel may receive fragments from many overlapping triangles, and the GPU may shade most of them before discovering they are hidden. Minimizing this overdraw — through sorting, depth pre-passes, and culling — is one of the oldest and most effective performance techniques in graphics.
+</Callout>
+
+## Depth, transparency, and the final image
+
+After shading, each fragment faces the depth test. The depth buffer (or Z-buffer) stores, for every pixel, the distance of the closest fragment drawn so far. A new fragment that is farther away is discarded; one that is closer replaces the stored color and depth. This simple mechanism, invented in the 1970s, is what makes correct occlusion possible without sorting every triangle in the scene. Many engines render a depth pre-pass first — drawing all opaque geometry with a trivial shader just to fill the depth buffer — so that the expensive shading pass can reject hidden fragments before shading them, trading extra vertex work for saved fragment work.
+
+Transparency breaks the depth buffer's assumptions. A glass window must blend with what is behind it, which requires drawing transparent objects after opaque ones, sorted back to front, with depth testing enabled but depth writing disabled. Sorting is per object, not per triangle, so intersecting transparent surfaces can blend in the wrong order — a limitation every graphics programmer learns to work around. Order-independent transparency techniques exist but remain expensive enough that sorted alpha blending is still the workhorse.
+
+Anti-aliasing addresses the stair-step edges that rasterization produces. Multisample anti-aliasing (MSAA) tests coverage at several sample points per pixel while shading once, which works beautifully with forward rendering but fights against deferred pipelines. Post-process methods such as FXAA and SMAA smooth edges in the finished image, while temporal anti-aliasing (TAA) accumulates samples across frames, jittering the camera slightly each frame and reprojecting history — powerful, but prone to ghosting and blurriness when motion estimation fails. Upscaling technologies such as DLSS, FSR, and XeSS render at a lower internal resolution and reconstruct a higher-resolution image using temporal data and, in some cases, machine learning, effectively trading a small amount of fidelity for a large amount of performance.
+
+Finally, the rendered image is not yet what you see. High dynamic range lighting values are tone mapped into the displayable range, color graded for artistic intent, and passed through post-processing: bloom for bright highlights, depth of field, motion blur, vignetting, and film grain. The finished frame is written to a framebuffer and presented to the display, ideally synchronized with the monitor's refresh to avoid tearing, or with variable refresh rate technology that lets the display adapt to the GPU instead.
+
+## How GPUs are built for this work
+
+The pipeline explains the hardware. A GPU is organized as many shader cores grouped into compute units, each core capable of floating-point arithmetic, and all of them executing the same instruction across groups of data in lockstep — an execution model called SIMT, single instruction, multiple threads. When a fragment shader branches, and different fragments in a group take different paths, the hardware executes both paths with some lanes masked off, which is why divergent branching in shaders is costly and why graphics programmers favor branchless math.
+
+Memory is the other half of the design. Textures and buffers live in dedicated video memory with enormous bandwidth — hundreds of gigabytes per second to several terabytes per second on high-end cards — because shading consumes data at a ferocious rate. Caches on the chip keep frequently used texture data close to the cores, and texture units provide dedicated hardware for filtering: bilinear and trilinear interpolation, anisotropic filtering for surfaces at grazing angles, and decompression of block-compressed texture formats. Mipmaps — precomputed, progressively smaller versions of each texture — let the hardware sample an appropriately sized version for distant surfaces, improving both quality and cache efficiency.
+
+This architecture also explains why GPUs excel beyond graphics. The same thousands of cores that shade pixels can train neural networks, simulate physics, mine hashes, and process video, because all of these workloads share the property that made rasterization parallel in the first place: vast numbers of independent, similar computations. Compute shaders and APIs such as CUDA, OpenCL, and Vulkan compute expose that power directly, and modern games use it for particle systems, culling, post-processing, and increasingly for the rendering pipeline itself.
+
+## Ray tracing: the other way to render
+
+Rasterization answers the question "where does this triangle land on the screen?" Ray tracing asks the inverse: "what does this pixel's line of sight hit, and how does light bounce from there?" By simulating individual rays of light — reflecting off mirrors, refracting through glass, scattering softly for shadows and ambient occlusion — ray tracing produces physically accurate effects that rasterization can only fake with maps and probes. Path tracing, which follows many bounces, is the standard for film rendering and the long-term direction of real-time graphics.
+
+The catch is cost. Tracing rays requires searching an acceleration structure, typically a bounding volume hierarchy, to find what each ray hits, and doing that for millions of rays per frame is enormously demanding. Modern GPUs include dedicated ray-tracing cores to accelerate that search, and real-time games use hybrid rendering: rasterization draws the primary image, while ray tracing handles selected effects such as reflections, shadows, or global illumination, often at reduced resolution with denoising and upscaling to fill the gaps. Fully path-traced games exist as showcases, but for most titles the rasterizer remains the foundation and rays are the enhancement. Understanding rasterization is therefore not a historical exercise; it is understanding how almost every frame you see is actually produced.
+
+<Callout title="Why rasterization refuses to die" tone="green">
+  Rasterization survives because it is astonishingly efficient at the one thing every frame needs: finding the visible surface at each pixel. Ray tracing adds realism for light transport, but the triangle pipeline still does the heavy lifting in nearly every real-time renderer.
+</Callout>
+
+## Putting a frame together
+
+Consider one frame of a game, end to end. The CPU updates the world, animates characters, and determines which objects are inside the camera frustum. It records draw calls into command buffers and submits them to the GPU. The GPU transforms millions of vertices, culls what it can, rasterizes triangles into fragments, shades them with textures and lights, resolves depth, blends transparencies, applies post-processing and upscaling, and presents the result — all within a budget of about 16 milliseconds for 60 frames per second, or 8 milliseconds for 120. Meanwhile the CPU is already preparing the next frame, and the display is showing the previous one. This pipelining across CPU, GPU, and display is why frame pacing — the evenness of frame times, not just their average — determines whether a game feels smooth.
+
+Every optimization in graphics programming serves this budget. Fewer draw calls, because each one costs CPU time. Better culling, because undrawn geometry is free. Simpler shaders where detail is invisible, texture atlases and compression to save bandwidth, resolution scaling to match the hardware. The art of real-time rendering is the art of deciding where the next millisecond buys the most visible quality — and the pipeline described in this article is the map on which those decisions are made.
+
+## Frequently asked questions
+
+### Why do games use triangles instead of squares or other shapes?
+
+Triangles are always flat, always convex, and easy to interpolate across, which makes them ideal for hardware rasterization. Any surface can be approximated with enough triangles, and modeling tools convert quads and sculpted geometry into triangles before the GPU ever sees them. The simplicity of the triangle is what allows dedicated hardware to process billions of them per second.
+
+### What is the difference between a vertex shader and a fragment shader?
+
+A vertex shader runs once per vertex and decides where geometry lands on screen, handling transforms, animation, and displacement. A fragment shader runs once per fragment — roughly, per covered pixel — and decides the color, sampling textures and evaluating lighting. Vertex work scales with model complexity; fragment work scales with screen resolution and overdraw, which is why raising resolution stresses the GPU so heavily.
+
+### Why does raising the resolution hurt performance more than raising model detail?
+
+Because fragment shading is usually the most expensive stage, and its cost grows with pixel count. Moving from 1080p to 4K quadruples the pixels and therefore roughly quadruples fragment work, while vertex work barely changes. This is also why upscaling technologies that render fewer pixels and reconstruct the rest deliver such large performance gains.
+
+### What does the depth buffer do, and why is transparency hard?
+
+The depth buffer stores the nearest surface distance for each pixel so farther fragments can be discarded, giving correct occlusion without sorting triangles. Transparency must blend with whatever is behind it, so transparent objects are drawn after opaque ones in back-to-front order with depth writing disabled — and because sorting happens per object rather than per triangle, overlapping transparent surfaces can still blend incorrectly.
+
+### Will ray tracing replace rasterization entirely?
+
+Eventually, perhaps, but not soon. Path tracing is the future direction for lighting quality, yet it remains far more expensive per pixel than rasterization. Current games use hybrid rendering, with rasterization producing the primary image and ray tracing enhancing reflections, shadows, and global illumination. As hardware improves, the balance will keep shifting toward rays.
+
+## Free tools to try
+
+These free tools from MeridianParagon let you experiment with the images and pixels that GPUs work so hard to produce:
+
+- [Collage Maker](https://meridianparagon.com/collage-maker) — combine multiple images into a single layout, a small taste of how renderers composite many elements into one frame.
+- [Colorize Photo](https://meridianparagon.com/colorize-photo) — add color to black-and-white photos and see how much of an image's mood lives in its per-pixel color decisions.
+- [Image Compare](https://meridianparagon.com/image-compare) — place two images side by side with a slider, perfect for judging rendering quality, upscaling, or edits pixel by pixel.
+- [Image Cropper](https://meridianparagon.com/image-cropper) — crop an image to any region or aspect ratio, the same framing decision a virtual camera makes with its frustum.
+- [Rotate and Flip Image](https://meridianparagon.com/rotate-flip-image) — rotate or mirror an image instantly, a simple transform of the same kind GPUs apply to geometry every frame.

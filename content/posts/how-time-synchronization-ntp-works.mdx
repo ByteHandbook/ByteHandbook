@@ -1,0 +1,190 @@
+import { Callout } from '@/components/Callout';
+
+## The quiet problem underneath every timestamp
+
+Every computer you own is lying to you about the time, at least a little. Your laptop, your phone, the server that delivered this page, the database that recorded your last login, and the satellite guiding your map application all carry their own private idea of what "now" means. Left alone, those ideas drift apart. A cheap crystal oscillator can gain or lose seconds per month. A virtual machine paused and resumed can wake up believing minutes have passed or not passed at all. A machine that reboots with a dead battery can cheerfully announce that it is January 1, 1970, or some other factory default, and start signing certificates, expiring sessions, and writing logs as if that were true.
+
+And yet, most of the time, the digital world agrees about time to within a fraction of a second. Your messages arrive in order. Banking systems reconcile. Two-factor authentication codes work. Distributed databases decide which write came first. Aircraft, power grids, stock exchanges, and mobile networks coordinate actions across continents with astonishing precision. That agreement is not an accident of good hardware. It is the product of a layered system that begins with atoms vibrating at impossibly stable frequencies, passes through national laboratories and satellite constellations, and ends with a humble protocol from the 1980s called the Network Time Protocol, or NTP, whispering corrections to billions of devices.
+
+This article explains that whole stack from first principles. We will start with why computers disagree about now in the first place, look at what an atomic clock actually measures, and see how the world constructs a single shared timescale out of hundreds of disagreeing clocks. Then we will take NTP apart packet by packet: how a client can estimate both the offset of its clock and the delay of the network using only four timestamps, why simply setting the clock is dangerous, and how modern implementations discipline a clock by gently speeding it up or slowing it down. Finally, we will look at where NTP struggles, what Precision Time Protocol and newer secure variants add, and what happens when time synchronization fails in production.
+
+<Callout title="The one-sentence version" tone="green">
+  Time synchronization is the art of keeping imperfect local clocks close to a shared reference, using atomic clocks as the ultimate source of truth and protocols like NTP to distribute that truth while estimating and correcting for network delay.
+</Callout>
+
+## Why computers disagree about now
+
+A computer does not experience time directly. It counts. Inside almost every device is an oscillator, usually a quartz crystal cut and mounted so that it vibrates at a known frequency when a voltage is applied. A typical real-time clock crystal oscillates at 32,768 cycles per second, a number chosen because it is two raised to the fifteenth power, so a simple binary counter can divide it down to one tick per second. Faster processors use higher-frequency crystals and phase-locked loops to multiply that frequency up to gigahertz, but the principle is identical: count vibrations, divide by the assumed frequency, call the result time.
+
+The trouble is in the word "assumed." No crystal vibrates at exactly its nominal frequency. Manufacturing tolerances mean one crystal might run fast by twenty parts per million and its neighbor slow by thirty. Temperature changes the frequency further, because quartz expands, contracts, and changes stiffness as it warms and cools. Voltage variations, aging of the crystal lattice, mechanical shock, and even the orientation of the device in Earth's gravity field can nudge the rate. Twenty parts per million sounds negligible until you do the arithmetic: a day contains 86,400 seconds, and twenty millionths of that is about 1.7 seconds per day. Over a month, an uncorrected clock can be off by the better part of a minute. Over a year, by many minutes.
+
+Different clocks also start from different places. When a device boots, it reads a battery-backed real-time clock chip, or it may have no persistent clock at all and start from a stored value, a build date, or the Unix epoch. Virtual machines inherit time from their host, then get suspended, snapshotted, migrated, and resumed in ways that make a mockery of steady counting. Containers share the host kernel clock, which is usually good, until the host itself is the problem. Even the act of measuring time introduces error: reading a clock takes time, scheduling delays postpone the moment your code actually runs, and a busy system may not get around to updating its notion of now until long after the moment has passed.
+
+So disagreement is the default state. Synchronization is an active, continuous process of fighting entropy, temperature, and imperfect manufacturing. That framing matters, because it explains why time protocols never simply ask "what time is it?" once and finish. They measure, estimate, correct, and repeat forever, because the moment they stop, drift begins again.
+
+## What we are synchronizing to: seconds, atoms, and UTC
+
+Before distributing time, humanity had to agree on what time is. For most of history, the second was defined by astronomy: a fraction of the mean solar day, derived from Earth's rotation. That worked until clocks became good enough to notice that Earth is a sloppy timekeeper. Our planet's rotation varies with tides, winds, ocean currents, earthquakes, and the slow transfer of angular momentum to the Moon. A day is not exactly 86,400 seconds, and it is gradually getting longer by roughly a couple of milliseconds per century, with plenty of short-term wobble on top.
+
+In 1967, the international system of units redefined the second in terms of atoms rather than astronomy. One second is exactly 9,192,631,770 periods of the radiation corresponding to the transition between two hyperfine levels of the ground state of the cesium-133 atom. That mouthful hides a beautiful idea: atoms of the same isotope are identical everywhere in the universe, and the energy difference between two of their quantum states is fixed by physics, not by manufacturing. Count the oscillations associated with that transition and you have a second that any sufficiently advanced laboratory can reproduce.
+
+An atomic clock is a machine for counting those oscillations. In a cesium clock, atoms are prepared in one state, exposed to microwave radiation near 9.19 gigahertz, and detected to see how many flipped to the other state. A feedback loop adjusts the microwave frequency to maximize the flips, locking the oscillator to the atomic transition. The output is a frequency so stable that a good cesium standard might drift by a second in tens of millions of years. Hydrogen masers, rubidium standards, and newer optical clocks based on lasers and trapped ions or neutral atoms push stability further still; optical clocks can measure time so precisely that they detect the gravitational time dilation from lifting the clock by a few centimeters, exactly as general relativity predicts.
+
+No single atomic clock defines world time, however. Instead, national metrology laboratories around the globe operate ensembles of clocks and continuously compare them, largely via satellite links. The Bureau International des Poids et Mesures in France combines data from several hundred atomic clocks to compute International Atomic Time, a weighted average timescale that is more stable than any individual contributor. Coordinated Universal Time, or UTC, is then derived from atomic time by inserting occasional leap seconds, keeping UTC within 0.9 seconds of time based on Earth's rotation. That compromise lets UTC serve both physics and civil life: it ticks at the atomic rate, but it stays aligned with the Sun over the long run.
+
+<Callout title="Leap seconds are a compromise, not a law of nature" tone="orange">
+  Atomic time never pauses. UTC occasionally inserts an extra second, labeled 23:59:60, to stay close to Earth-rotation time. Software that assumes every minute has sixty seconds and every day has 86,400 seconds has repeatedly broken during leap seconds, which is why many large systems now smear the extra second over hours instead of stepping the clock.
+</Callout>
+
+The leap second itself has become controversial. It is unpredictable more than about six months in advance, it disrupts systems that assume monotonic time, and its benefit to civil life is tiny. In 2022, the international community voted to widen the allowed difference between UTC and Earth time by 2035, effectively ending leap seconds for at least a century. Whatever the final arrangement, the lesson for computer science is permanent: civil time is a political and astronomical construct layered on top of physical time, and software that confuses the two will eventually be surprised.
+
+## The distribution problem: truth is far away
+
+Knowing the correct time in a laboratory in Paris or Boulder does your laptop no good unless that knowledge can be delivered, with known accuracy, to your laptop. Distribution is the hard part, and every method trades accuracy against cost, complexity, and coverage.
+
+At the top of the accuracy pyramid sit dedicated links: fiber-optic time transfer, two-way satellite time and frequency transfer, and portable atomic clocks physically carried between laboratories. These can compare clocks to nanoseconds or better, but they are far too expensive for general use. Below them sits satellite navigation. GPS, Galileo, GLONASS, and BeiDou satellites carry atomic clocks and broadcast their time as part of their signals. A receiver that can see several satellites can solve for its position and its clock error simultaneously, recovering time accurate to tens of nanoseconds with a good antenna and a clear view of the sky. That is why cell towers, power substations, and financial data centers so often have GPS antennas on the roof: they are buying time as much as position.
+
+Radio time signals, such as WWVB in the United States or DCF77 in Germany, broadcast a slow time code that cheap receivers can decode to within a fraction of a second. They set many wall clocks and watches. And then there is the internet, which reaches everywhere but offers no guarantees: packets queue, routes change, Wi-Fi retransmits, and delays vary from millisecond to millisecond. NTP is the protocol that extracts surprisingly accurate time from that hostile environment, typically synchronizing machines to within a few milliseconds over the public internet and to well under a millisecond on a quiet local network.
+
+| Method | Typical accuracy | Cost and complexity | Typical users |
+| --- | --- | --- | --- |
+| Optical clock comparison by fiber | Picoseconds to nanoseconds | Very high | National laboratories |
+| GPS or GNSS receiver with good antenna | Tens of nanoseconds | Moderate | Telecom, power grid, finance |
+| Precision Time Protocol on engineered LAN | Sub-microsecond to microseconds | Moderate to high | Industrial control, trading, broadcast |
+| NTP on a local network | Fractions of a millisecond | Low | Servers, data centers |
+| NTP over the public internet | A few milliseconds to tens of milliseconds | Very low | Laptops, phones, home devices |
+| Radio time signal | Tenths of a second | Very low | Wall clocks, watches |
+| Manual setting | Seconds to minutes | None | Nobody who cares about correctness |
+
+Notice that accuracy is never a property of a clock alone. It is a property of a clock, a reference, a distribution path, and the honesty with which uncertainty is estimated. A server with a superb oscillator synchronized over a congested, asymmetric network path may know the time less accurately than a cheap device sitting next to a GPS receiver. Good time systems therefore track not just an estimate of time but an estimate of their own error, and they propagate that uncertainty so downstream consumers know how much to trust the result.
+
+## How NTP works: four timestamps and a clever equation
+
+NTP, designed largely by David Mills beginning in the 1980s and standardized most recently in RFC 5905, is built on a beautifully simple exchange. A client sends a packet to a server. The packet and the reply together carry four timestamps:
+
+1. The time the client sent the request, by the client's clock.
+2. The time the server received the request, by the server's clock.
+3. The time the server sent the reply, by the server's clock.
+4. The time the client received the reply, by the client's clock.
+
+From these four numbers, the client computes two quantities. The round-trip delay is the total time the exchange took from the client's perspective, minus the time the server spent processing: delay equals the client elapsed time minus the server elapsed time. The clock offset, the amount by which the client's clock differs from the server's, is estimated as the average of two apparent offsets, one from the outbound leg and one from the return leg.
+
+Here is the intuition. Suppose your clock is exactly correct and the network is perfectly symmetric, taking fifty milliseconds each way. The server receives your packet fifty milliseconds after you sent it, and you receive the reply fifty milliseconds after the server sent it. The two apparent offsets cancel, and the estimated offset is zero, as it should be. Now suppose your clock is one second fast. Every timestamp you write is one second larger than the server would write for the same instant. The outbound leg appears to take negative 950 milliseconds, the return leg appears to take 1,050 milliseconds, and averaging the implied offsets recovers the one-second error. The trick works because the unknown one-way delays, if equal, cancel in the average, while the clock offset adds constructively.
+
+The italicized condition is the catch. Real networks are not symmetric. Your request might travel a fast path while the reply queues behind a large download, or routing might send the two directions through different cities. Any asymmetry is indistinguishable, from the client's viewpoint, from clock offset: if the return path takes twenty milliseconds longer than the outbound path, the estimated offset will be wrong by ten milliseconds, and no amount of cleverness within a single exchange can reveal it. NTP's answer is statistics over time. It polls repeatedly, preferring samples with low round-trip delay, because a fast exchange had less opportunity to queue asymmetrically. It filters, clusters, and combines samples from multiple servers, discarding outliers and preferring the consensus of the majority. Over minutes and hours, it builds a model not just of offset but of frequency error, learning how fast the local crystal runs relative to true time so it can predict and compensate between polls.
+
+A compact version of the core calculation looks like this:
+
+```text
+t1 = client send time      (client clock)
+t2 = server receive time   (server clock)
+t3 = server send time      (server clock)
+t4 = client receive time   (client clock)
+
+round_trip_delay = (t4 - t1) - (t3 - t2)
+clock_offset     = ((t2 - t1) + (t3 - t4)) / 2
+```
+
+If the offset is positive, the server is ahead of the client and the client clock needs to move forward. If negative, the client is ahead. Everything else in NTP, and there is a great deal else, exists to make those two numbers trustworthy in the presence of noise, asymmetry, faulty servers, and outright lies.
+
+![Illustration of an atomic clock core with orbiting atoms, concentric clock rings, and servers and satellites exchanging light pulses to synchronize time](/images/how-time-synchronization-ntp-works.jpg)
+
+## Strata, reference clocks, and the shape of the NTP network
+
+NTP organizes servers into strata, layers that express distance from a reference clock. A stratum 0 device is the reference itself: an atomic clock, a GPS receiver, or another authoritative source, usually connected directly to a computer rather than speaking NTP over the network. A stratum 1 server is synchronized directly to a stratum 0 device. A stratum 2 server synchronizes to stratum 1 servers, and so on down to stratum 15, the maximum useful level. Stratum 16 means unsynchronized.
+
+Stratum is a measure of hops, not directly of quality. A well-run stratum 2 server on a fast network can easily be more accurate than a neglected stratum 1 server whose reference clock has failed. Still, the hierarchy prevents loops and gives clients a rough ordering of trust. In practice, most devices never talk to stratum 1 servers. Public pool projects, most famously pool.ntp.org, provide DNS names that resolve to thousands of volunteer servers, spreading load so that no single operator is crushed by millions of clients. Operating system vendors run their own fleets as well, so a fresh laptop typically synchronizes to its vendor's time service without the user ever thinking about it.
+
+Modern NTP clients query several servers at once, often four or more, and run selection algorithms to identify a clique of servers that agree with each other, rejecting falsetickers, servers that are wrong, misconfigured, or malicious. This is a Byzantine fault tolerance problem in miniature: with enough independent sources, a minority of bad ones can be outvoted. It is also why configuring a single time server, especially a single point of failure inside your own network, is an anti-pattern. If that one server's clock goes wrong, every client will faithfully follow it off a cliff, and they will all agree with each other while being wrong together.
+
+## Disciplining a clock: why you must not just set the time
+
+Suppose NTP determines your clock is 200 milliseconds fast. The naive fix is to set it back by 200 milliseconds instantly. That is often a disaster. Applications assume time moves forward. A database that writes a transaction at time T, then sees the clock jump backward, may write the next transaction with an earlier timestamp, breaking ordering, replication, and audit trails. Timers computed as deadlines can fire late or never. Security tokens can appear to be issued in the future or already expired. Logs from different machines become impossible to interleave, which is precisely when you need them most, during an incident.
+
+Instead, NTP disciplines the clock. The operating system kernel exposes a mechanism to adjust the rate at which the clock ticks, typically by up to 500 parts per million in either direction. If the clock is fast, NTP slows its rate slightly so true time catches up; if slow, it speeds the rate up. The correction is spread over minutes, time never runs backward, and applications see a clock that is slightly elastic but always monotonic in its progression. Only when the offset is huge, conventionally more than about a second at startup, does the client step the clock directly, accepting the discontinuity because being wildly wrong is worse.
+
+This distinction between stepping and slewing explains a common operational observation: after boot, a machine's time may snap into place, but during normal operation it converges smoothly and invisibly. It also explains why a badly drifting virtual machine can defeat NTP. If the virtual clock drifts faster than the maximum slew rate can correct, NTP will repeatedly step, declare itself unsynchronized, or give up. The fix is to repair the underlying timekeeping, often by using the hypervisor's paravirtual clock and host synchronization, rather than asking NTP to perform miracles.
+
+There is a second clock concept every programmer should know: monotonic time. Wall-clock time, the UTC-based time NTP maintains, can step, slew, and leap. Monotonic time simply counts upward from an arbitrary origin at a steady rate and is guaranteed never to go backward. Measuring durations, timeouts, and performance should always use a monotonic clock. Recording when something happened in the real world should use wall-clock time. Confusing the two is a classic source of bugs that only appear during leap seconds, NTP steps, or daylight saving transitions, which is to say, at the worst possible moments.
+
+<Callout title="Wall clock versus monotonic clock" tone="blue">
+  Use wall-clock time to answer "when did this happen?" and monotonic time to answer "how long did this take?" NTP maintains the first; the kernel guarantees the second never runs backward. Code that measures intervals with the wall clock is borrowing trouble.
+</Callout>
+
+## When milliseconds matter: PTP and hardware timestamping
+
+NTP's accuracy is limited by software timestamping. When a packet arrives, the network card raises an interrupt, the kernel processes it, and eventually the NTP daemon reads the clock. Each of those steps adds variable delay, jitter that pollutes the measurement. On a busy system, that jitter can be hundreds of microseconds or more, setting a floor under achievable accuracy.
+
+Precision Time Protocol, standardized as IEEE 1588 and widely deployed as PTP, attacks that floor directly. PTP-capable network hardware timestamps packets at the moment they cross the wire, in the network interface itself, eliminating operating system scheduling from the measurement. Switches along the path can act as transparent clocks, measuring how long each packet spent inside them and adding that residence time to a correction field, or as boundary clocks that terminate and regenerate timing per segment. The result, on an engineered network, is synchronization to sub-microsecond levels, good enough for industrial motion control, electrical grid phasor measurement, broadcast studios replacing dedicated sync signals, and financial exchanges that must prove the ordering of trades to regulators.
+
+PTP and NTP are complements, not rivals. NTP is a routed, internet-scale protocol that works over arbitrary paths with no special hardware. PTP assumes a controlled local network with supporting switches and careful design, and it rewards that control with orders of magnitude better accuracy. Many serious installations run both: PTP distributes precise time inside a facility, NTP carries time to everything else and provides an independent cross-check. A growing middle ground is NTP with hardware timestamping and kernel support, sometimes called NTPsec or chrony with hardware timestamps, which closes much of the gap without requiring PTP infrastructure everywhere.
+
+The choice of implementation matters more than most people realize. The classic NTP daemon, ntpd, is the reference implementation and remains widespread. Chrony, now the default on many Linux distributions, converges faster, handles intermittent connectivity and suspended laptops gracefully, and generally achieves better accuracy on modern hardware. systemd-timesyncd is a lightweight client suitable for simple cases but not a full NTP implementation. On the server side, operators increasingly choose implementations with strong security records and, where needed, support for Network Time Security, the authenticated extension discussed below.
+
+## Security: time is an attack surface
+
+It surprises people that time needs security, but a great deal of security depends on time. TLS certificates are valid only between two timestamps. Authentication tokens expire. Kerberos, the authentication protocol behind many enterprise networks, rejects tickets whose timestamps differ from the server's clock by more than a few minutes, precisely to limit replay attacks. DNS security signatures have validity windows. If an attacker can move your clock, they can resurrect expired credentials, kill valid ones, confuse forensic timelines, and in some protocols downgrade or bypass protections entirely.
+
+Classic NTP has essentially no authentication. A client trusts replies that appear to come from its configured servers, which makes it vulnerable to spoofing by an attacker who can inject packets, especially on local networks or where UDP source addresses can be forged. The protocol also has a history of being abused for amplification denial-of-service attacks, because certain diagnostic queries produce replies much larger than the requests. Modern server configurations disable those features, and the wider internet has largely filtered the worst abuse, but the episode is a reminder that ubiquitous infrastructure becomes a weapon if it is not maintained.
+
+Network Time Security, or NTS, standardized in RFC 8915, fixes the authentication problem properly. It uses TLS to establish keys, then authenticates NTP packets with those keys, so a client can verify that replies genuinely come from the intended server and have not been altered. Adoption is growing among public time providers, including major cloud and operating system vendors. Where NTS is unavailable, symmetric key authentication and careful network design still help, but the strategic direction is clear: authenticated time, from multiple independent sources, with sanity limits on how far and how fast the local clock may be moved by any single measurement.
+
+Defense in depth applies. A well-run system does not let one packet step its clock by an hour. It requires consensus among sources, bounds the correction rate, monitors offset and jitter as first-class metrics, and alerts when synchronization is lost rather than silently drifting. Time, in other words, should be monitored like disk space or memory, because its failure modes are quiet right up until they are catastrophic.
+
+## What breaks when time breaks
+
+The failure catalogue is instructive because it is so varied. In 2012, a leap second caused elevated CPU usage and outages across a range of Linux systems and the services running on them, as kernel timer code and application assumptions interacted badly with the inserted second. Large operators responded with leap smearing, spreading the extra second over a day so no single moment is special, at the cost of being up to half a second away from true UTC during the smear. Two systems, one smearing and one stepping, will disagree by up to a second for hours, which matters if they are supposed to agree precisely.
+
+GPS week rollover events, in 1999 and again in 2019, broke receivers that counted weeks in ten bits and wrapped back to zero, jumping their clocks back by roughly nineteen years. Certificate validation failed, logs went to the past, and equipment that had worked for a decade suddenly believed it was 1999. The lesson generalizes: every time format has a range, every counter wraps, and the wrap date is always closer than the original designers expected. The Year 2038 problem, when signed 32-bit Unix time overflows, is the same story on a larger stage, and the industry's migration to 64-bit time is the same fix applied in advance.
+
+Distributed systems feel time errors in subtler ways. Google's Spanner database famously uses atomic clocks and GPS receivers in every data center, plus an API that exposes an explicit uncertainty interval for time, called TrueTime. When Spanner needs to guarantee that a transaction happened after another, it waits out the uncertainty interval, turning clock error into a small, bounded delay instead of a correctness risk. Most systems cannot afford that hardware, so they use logical clocks, vector clocks, and hybrid logical clocks that combine physical time with counters to order events without trusting physical clocks completely. The deep principle is worth stating plainly: perfect synchronization is impossible, so correct systems either bound their uncertainty and wait, or design their logic to tolerate disagreement.
+
+Everyday failures are more mundane but no less disruptive. A server whose clock drifts five minutes will fail Kerberos authentication and present as a mysterious login outage. A phone with the wrong time cannot validate certificates and reports that every website is insecure. A cluster whose nodes disagree will elect leaders erratically, expire leases early or late, and produce logs that cannot be merged. In each case, the symptoms point everywhere except at time, which is why experienced operators check clock offset early in any incident that smells like authentication, certificates, ordering, or replication.
+
+## Practical guidance for keeping good time
+
+For a personal device, the defaults are usually right: leave automatic time enabled, let the operating system synchronize to its vendor service, and do not set the clock manually unless you are deliberately testing. If a device shows the wrong time despite automatic settings, suspect network filtering of UDP port 123, a captive portal, a VPN that blocks or redirects traffic, or a dead real-time clock battery on older hardware.
+
+For servers and infrastructure, a few principles go a long way. Synchronize every machine, including network devices, hypervisors, and the management controllers nobody remembers. Use at least three, preferably four, independent time sources so falsetickers can be outvoted. Prefer chrony or a maintained NTP implementation, enable NTS where your sources support it, and monitor offset, jitter, stratum, and synchronization state with alerts on sustained drift. Treat virtual machine timekeeping as a design decision: use the hypervisor's clock facilities, avoid suspending time-sensitive workloads, and never run NTP inside a container as if it owned the host clock. Finally, test your assumptions. Simulate a leap second, a stepped clock, and a lost time source in staging, and watch what your application does. It is far better to learn that your token validation is brittle from a game day than from an incident.
+
+Developers have their own checklist. Store timestamps in UTC, in a format with an unambiguous range, and convert to local time only for display. Use monotonic clocks for intervals and timeouts. Never assume timestamps from different machines are comparable to better than your synchronization accuracy, and never use wall-clock timestamps as unique identifiers or strict ordering keys without a tiebreaker. When ordering truly matters, use sequence numbers, logical clocks, or a database that guarantees it, and let physical time be what it is good at: a human-meaningful approximation of when things happened.
+
+## The future of shared time
+
+Several trends are reshaping timekeeping. Optical clocks are approaching the point where the definition of the second itself may be revised, replacing cesium microwaves with optical transitions that are a hundred times more stable. Satellite systems are adding authentication to their signals so receivers can detect spoofing, a growing concern as GPS jamming and spoofing incidents increase. Terrestrial alternatives, including enhanced long-range navigation and signals from low-Earth-orbit satellites, aim to provide resilient backups when GNSS is unavailable. On the internet, NTS adoption, better implementations, and cloud providers offering highly accurate time services inside their networks are steadily raising the baseline.
+
+At the same time, the software world is learning humility. Hybrid logical clocks, uncertainty-aware APIs in the style of TrueTime, and protocols designed to tolerate bounded clock error all reflect the same insight: synchronization is an estimate with error bars, not a fact. The systems that age well are the ones that carry those error bars explicitly and make decisions that remain correct across the whole interval of possible true times.
+
+That is, in the end, why computers disagree about now, and why it is fine that they do, as long as they disagree by a known, small, monitored amount. Atoms give us a superb definition of the second. Laboratories average hundreds of clocks into a shared timescale. Satellites and fiber and NTP packets carry that timescale to the edge, correcting for delay as best they can. Local software disciplines imperfect crystals with gentle rate adjustments, and well-designed applications tolerate the residual uncertainty. The result is a planetary machine for agreeing about time, rebuilt continuously, a few milliseconds at a time, underneath everything else we build.
+
+## Frequently asked questions
+
+### How accurate is NTP on a typical home or office network?
+
+Over the public internet, a well-configured NTP client usually stays within a few milliseconds of true time, and often within one or two milliseconds when the network is quiet. On a local network with a nearby server, accuracy improves to a fraction of a millisecond. Accuracy degrades with asymmetric routing, congested Wi-Fi, and power-saving states that delay packet processing, which is why good clients prefer low-delay samples and learn the local clock's frequency error over time.
+
+### Why does my computer clock drift if it synchronizes automatically?
+
+Synchronization is periodic, and between corrections your crystal oscillator drifts at its own rate, which changes with temperature and age. A good client compensates by adjusting the clock rate, so the visible error stays tiny. If you see drift of seconds, something is wrong: the time service may be blocked, the configured server may be unreachable, a virtual machine may be fighting its host, or the real-time clock battery may be failing so the machine starts far from correct at every boot.
+
+### What is the difference between NTP and PTP?
+
+NTP is designed for routed networks, including the public internet, and needs no special hardware; it typically achieves millisecond accuracy. PTP is designed for controlled local networks with hardware timestamping in network interfaces and support in switches; it achieves sub-microsecond accuracy. Choose NTP for general infrastructure and PTP when an application, such as industrial control or financial timestamping, genuinely requires microsecond agreement and you control the network.
+
+### Can an attacker really exploit incorrect time?
+
+Yes. Moving a victim's clock can make expired certificates and tokens appear valid, make valid ones appear expired, defeat time-based replay protections, and corrupt logs used for forensics. Unauthenticated NTP can be spoofed by an attacker able to inject packets. Mitigations include Network Time Security, multiple independent sources with consensus checking, limits on how far a clock may be stepped, and monitoring that alerts when synchronization is lost or offset grows unexpectedly.
+
+### What is a leap second, and should my software handle it?
+
+A leap second is an extra second occasionally inserted into UTC to keep it aligned with Earth's slowing rotation. Software should handle it by not assuming every minute has sixty seconds or every day has 86,400 seconds, by using monotonic clocks for intervals, and by relying on the operating system's time handling rather than reimplementing it. Many large providers smear leap seconds over hours. International decisions mean leap seconds are likely to stop being inserted after the mid-2030s, but robust handling remains worthwhile.
+
+## Free tools to try
+
+Time calculations are easier to trust when you can check them interactively. These free tools from MeridianParagon let you explore dates, durations, and schedules hands-on:
+
+- [Date Difference Calculator](https://meridianparagon.com/date-difference-calculator) — find the exact number of days, weeks, and months between any two dates.
+- [Age in Days Calculator](https://meridianparagon.com/age-in-days-calculator) — convert a birth date into a precise age measured in days and other units.
+- [Time Calculator](https://meridianparagon.com/time-calculator) — add and subtract hours, minutes, and seconds without manual arithmetic.
+- [Work Hours Calculator](https://meridianparagon.com/work-hours-calculator) — total up shifts and working time across days and weeks.
+- [Overtime Pay Calculator](https://meridianparagon.com/overtime-pay-calculator) — estimate overtime earnings from hours worked and pay rates.

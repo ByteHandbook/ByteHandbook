@@ -1,0 +1,116 @@
+import { Callout } from '@/components/Callout';
+
+## The tunnel metaphor, and where it breaks
+
+Almost every explanation of a VPN starts with the same picture: a tunnel. Your data enters one end, travels through a protected passage across the public internet, and emerges at the other end, shielded from prying eyes along the way. The metaphor is good enough to sell subscriptions, and VPN marketing has leaned on it hard — military-grade encryption, total anonymity, complete invisibility. The reality is more interesting and more limited. A VPN is a specific, well-understood piece of network engineering: it wraps your packets inside other packets, encrypts the inner ones, and reroutes them through a server you choose. That does some things extremely well. It does not make you anonymous, it does not encrypt the whole internet for you, and depending on how it is configured, it may leak the very information you were trying to protect.
+
+This article explains how VPN tunnels actually work at the packet level, how the modern WireGuard protocol differs from the older OpenVPN and IPsec designs it is replacing, how encrypted DNS fits into the picture, and — just as important — what a VPN cannot hide, no matter what the advertisement says. If you use a VPN for remote work, public Wi-Fi, or privacy, understanding these mechanics will tell you exactly what protection you are getting and where the gaps are.
+
+<Callout title="The one-sentence version" tone="green">
+A VPN encrypts your traffic and routes it through a server operated by the VPN provider, so your local network and internet provider see only an encrypted connection to that server, while websites see the server's IP address instead of yours — but the VPN provider itself can see where your traffic goes, and the VPN does nothing about tracking that happens inside your browser or apps.
+</Callout>
+
+## What actually happens to your packets
+
+Start with the ordinary case, no VPN. When your laptop loads a website, it builds IP packets addressed from your device to the website's server. Your internet service provider routes those packets across its network and hands them to the wider internet. Even when the connection uses HTTPS — which encrypts the content — the metadata is exposed: your ISP can see which IP addresses you connect to, when, and how much data flows in each direction. On a public Wi-Fi network, the local operator and potentially other users can see the same metadata, plus any traffic that is not encrypted at all.
+
+A VPN inserts a detour. Your device runs VPN client software that creates a virtual network interface — a fake network card that exists only in software. The operating system's routing table is rewritten so that, instead of sending packets directly to their destinations, it sends them into this virtual interface. The VPN client takes each original packet, encrypts it, and wraps it inside a brand-new outer packet addressed to the VPN server. This wrapping is called encapsulation, and it is the literal mechanism behind the tunnel metaphor: your real packets travel as cargo inside packets addressed to the VPN server.
+
+When the outer packet reaches the VPN server, the server strips the wrapper, decrypts the inner packet, and forwards it to its real destination — the website you wanted. Replies come back to the VPN server, which encrypts and encapsulates them and sends them back through the tunnel to your device, where the client unwraps them and hands them to your applications. To the website, the connection appears to come from the VPN server's IP address. To your ISP or the coffee-shop Wi-Fi operator, all that is visible is an encrypted stream between you and one server. The destinations, the content, and even the number of separate connections you have open are hidden inside the tunnel.
+
+Three consequences follow from this design, and they explain most of what people get right and wrong about VPNs. First, the trust does not disappear; it moves. Your ISP can no longer see your destinations, but the VPN provider can, because the server must decrypt your packets to forward them. Second, the encryption covers only the leg between you and the VPN server. From the server to the website, your traffic is protected only by whatever the website itself uses — HTTPS if you are lucky, nothing if you are not. Third, everything depends on configuration: if some traffic bypasses the tunnel, through a DNS leak or an IPv6 route the client forgot, that traffic is exposed exactly as if the VPN were off.
+
+![A glowing encrypted tunnel carrying padlocked data packets across a dark world map toward a distant server, passing over an untrusted network below](/images/how-vpn-tunnels-work.jpg)
+
+## The handshake: agreeing on keys
+
+Before any data flows, your device and the VPN server must agree on encryption keys, authenticate each other, and establish that they are really talking to the right party and not an impostor in the middle. This negotiation — the handshake — is where VPN protocols differ most, and where the modern design, WireGuard, made its reputation.
+
+In **OpenVPN**, the long-dominant open-source protocol, the handshake is essentially a TLS connection, the same technology that secures HTTPS websites, carried over UDP or TCP. The server presents a certificate, the client verifies it, they negotiate cipher suites from a long menu of options, and they derive session keys. This flexibility is powerful but comes at a cost: OpenVPN is a large codebase, historically over 100,000 lines, running mostly in user space, with many configuration options that can be set insecurely. Its performance is respectable but rarely stellar, because every packet crosses between kernel and user space.
+
+**IPsec**, the older standard suite, builds the tunnel at the IP layer itself, typically with the IKEv2 protocol handling key exchange. IPsec is built into every major operating system, which made it the default for corporate remote access and for the built-in VPN clients on phones. It is fast, because it runs in the kernel, but it is notoriously complex to configure, and its negotiation machinery has accumulated decades of options, some of them weak by modern standards.
+
+**WireGuard**, released in 2016 and merged into the Linux kernel in 2020, took the opposite approach: radical simplicity. There is exactly one set of cryptographic primitives — Curve25519 for key exchange, ChaCha20 for encryption, Poly1305 for authentication — and no negotiation at all. If the cryptography ever needs to change, the protocol version changes. Each peer has a static public-private key pair, and peers identify each other by their public keys, the way SSH does. The entire implementation is around 4,000 lines of code, small enough for a single expert to audit in full, which is precisely what its author intended. The handshake is a compact, formally verified exchange based on the Noise protocol framework, it completes in a single round trip, and because WireGuard lives in the kernel on Linux and is highly optimized elsewhere, it is typically much faster than OpenVPN, with lower latency and quicker reconnection when you move between networks. Nearly every major commercial VPN provider now offers WireGuard or a derivative of it as the default protocol.
+
+| Protocol | Design era | Codebase size | Typical strengths | Typical weaknesses |
+| --- | --- | --- | --- | --- |
+| OpenVPN | 2001 | Over 100,000 lines | Battle-tested, flexible, works everywhere | Slower, user-space, many options to misconfigure |
+| IPsec / IKEv2 | 1990s–2005 | Large, OS-integrated | Built into operating systems, kernel-speed | Complex configuration, legacy options |
+| WireGuard | 2016 | Around 4,000 lines | Fast, simple, auditable, quick reconnects | Newer; static IPs by design need provider workarounds |
+| Proprietary variants | 2019 onward | Varies | WireGuard speed with provider extras | Less independent scrutiny |
+
+One WireGuard design detail deserves mention because it illustrates the privacy engineering involved. WireGuard, as specified, associates each peer with fixed IP addresses inside the tunnel, which is fine for a company network but awkward for a commercial privacy service where thousands of customers share servers. Providers have built systems on top — assigning addresses dynamically, or using double NAT so the server itself does not retain a mapping between your real IP and your tunnel IP — to restore the anonymity properties customers expect. When a provider advertises a custom protocol with a marketing name, it is usually WireGuard plus exactly this kind of plumbing.
+
+## Encrypted DNS: plugging the oldest leak
+
+A VPN tunnel that carries your web traffic but lets your DNS queries escape is a tunnel with a hole in it. DNS is the system that translates domain names into IP addresses, and classic DNS is completely unencrypted: every lookup is a plaintext question that your ISP, the Wi-Fi operator, or anyone on the path can read and log. A list of your DNS queries is, for most practical purposes, a list of the websites you visit. Early VPN setups frequently leaked DNS because the operating system kept using the local network's DNS server even while other traffic went through the tunnel, and the resulting logs undermined the entire point of the exercise.
+
+Two modern standards fix this. **DNS over HTTPS (DoH)** wraps DNS queries inside ordinary HTTPS connections to a resolver such as Cloudflare's 1.1.1.1 or Google's 8.8.8.8, making them indistinguishable from web traffic and encrypted end to end. **DNS over TLS (DoT)** does the same job over a dedicated encrypted connection on port 853. Both prevent local observers from reading or tampering with your lookups. The trade-off is that the resolver operator can now see your queries — again, trust moves rather than disappears — and centralizing DNS in a few large resolvers raises its own questions about concentration.
+
+Inside a well-configured VPN, DNS queries travel through the tunnel to the provider's own resolver, so the local network sees nothing and the queries emerge from the same server as your other traffic. That consistency matters: if your web traffic exits in another country but your DNS queries resolve locally, websites and content networks can spot the mismatch and infer your real location. A good VPN client therefore forces DNS through the tunnel, blocks queries outside it, and offers leak tests so you can verify. Encrypted DNS also helps when you are not using a VPN at all — enabling DoH in your browser is one of the cheapest privacy upgrades available — but it only protects the lookups, not the connections that follow them. The IP addresses you connect to, and often the server name in the TLS handshake, remain visible to your ISP. Encrypted DNS is a complement to a VPN, not a substitute.
+
+<Callout title="The kill switch is not optional" tone="orange">
+If a VPN connection drops and your device quietly falls back to the regular connection, your real IP address and unencrypted metadata are exposed instantly, often without any visible sign. A kill switch prevents this by blocking all traffic outside the tunnel whenever the VPN is down. Any VPN you rely on for privacy should have one, it should be enabled, and you should test it by forcing a disconnect and confirming that traffic stops rather than leaks.
+</Callout>
+
+## What a VPN genuinely protects
+
+Used correctly, a VPN does several things very well, and it is worth being precise about them.
+
+On **untrusted local networks** — hotel, airport, and café Wi-Fi — a VPN encrypts everything between your device and the VPN server, so local eavesdroppers and the network operator cannot read your traffic, inject content, or profile your destinations. In an era where most websites use HTTPS anyway, the marginal protection for content is smaller than it once was, but the metadata protection remains real, and not every app encrypts properly.
+
+Against your **internet service provider**, a VPN hides your destinations and the shape of your activity. ISPs in many countries log connection metadata and, in the United States, are permitted to sell browsing data. A VPN reduces what they can see to a single encrypted stream. Whether that is worth doing depends on how much you trust your ISP versus how much you trust the VPN provider — the honest framing is that you are choosing which company gets to see your metadata.
+
+For **location shifting**, a VPN makes your traffic appear to originate from the server's country, which is how people access region-locked streaming catalogs, check prices in other markets, or reach services that are blocked on a local network. Streaming platforms fight back by blocking known VPN server ranges, so this is an ongoing cat-and-mouse game, but the basic mechanism is exactly the tunnel described above.
+
+For **remote work**, the corporate VPN remains the standard way to reach internal systems: the tunnel extends the company network to your laptop, with authentication, access control, and auditing that consumer VPNs do not attempt. The technology is the same; the trust model is entirely different, because the endpoint is your employer rather than a privacy vendor.
+
+## What a VPN cannot hide
+
+Now the equally important list of limits, because VPN marketing routinely implies protections the technology does not provide.
+
+A VPN **does not make you anonymous**. If you log into your email, your bank, or a social network, that service knows exactly who you are regardless of which IP address you arrive from. Browser fingerprinting — the combination of your screen size, fonts, GPU, timezone, language, and dozens of other signals — can identify your browser across IP changes. Cookies track you through the tunnel without noticing it. Anonymity is a much harder problem, addressed by tools like Tor that route traffic through multiple independent relays specifically so no single party sees both who you are and where you are going. A VPN has one hop, operated by one company, which sees both.
+
+A VPN **does not protect you from the provider itself**. The server decrypts your traffic to forward it, so the provider is technically capable of logging your real IP, your destinations, and your timing. Reputable providers publish no-logs policies, submit to independent audits, run servers on RAM only so data vanishes on reboot, and structure their companies in jurisdictions with favorable laws. Some have proven their claims under court orders and server seizures. But all of this is trust, not mathematics. The encryption protects you from everyone except the company you are paying.
+
+A VPN **does not encrypt traffic beyond its server**, does not stop malware, phishing, or scams, does not hide your activity from your employer if you are on their network or device, and does not prevent a determined observer from correlating traffic patterns — if an adversary can watch both your connection to the VPN and the VPN's connection to a destination, timing and volume analysis can link them. It also does not help if your device itself is compromised; malware reads your screen before the tunnel ever sees the data.
+
+Finally, a VPN **does not guarantee speed**. Encryption costs computation, encapsulation adds overhead to every packet, and the detour through a distant server adds latency. WireGuard has narrowed the gap considerably — on a good connection the overhead may be only a few percent — but a server on another continent will always add tens of milliseconds, and a congested free VPN can be painfully slow. Free VPNs deserve special suspicion: running servers costs money, and if you are not paying, the business model is often your data.
+
+## Choosing and using one sensibly
+
+The practical guidance follows from the mechanics. Prefer providers that support WireGuard, publish independent audits of their no-logs claims, include a kill switch and DNS leak protection, and are transparent about ownership and jurisdiction. Enable the kill switch, route DNS through the tunnel, and test for leaks after setup and after major updates. Use HTTPS everywhere regardless — the VPN protects the first leg, HTTPS protects the whole journey to the website, and the two together are stronger than either alone. Keep expectations calibrated: a VPN is an excellent tool for securing untrusted networks, limiting ISP visibility, and shifting your apparent location. It is not an invisibility cloak, and anyone selling it as one is telling you something about their honesty.
+
+The tunnel metaphor, in the end, is accurate if you complete it: a tunnel with a known entrance, a known exit, and an operator who can, in principle, watch what passes through. Build your habits around that picture — choose the operator carefully, verify the tunnel has no leaks, and encrypt what you send through it anyway — and a VPN becomes what it should be: one solid, well-understood layer in a broader approach to privacy and security.
+
+## Frequently asked questions
+
+### Does a VPN make me anonymous online?
+
+No. A VPN hides your IP address from websites and hides your destinations from your local network and ISP, but it does not hide your identity from services you log into, does not stop cookies or browser fingerprinting, and does not hide your activity from the VPN provider itself. For strong anonymity, tools like Tor, which route traffic through multiple independent relays, are designed for that purpose — and even they require careful behavior to work.
+
+### What is the difference between WireGuard and OpenVPN?
+
+WireGuard is a newer, much simpler protocol: around 4,000 lines of code versus over 100,000 for OpenVPN, one fixed set of modern cryptographic primitives with no negotiation, and kernel-level implementation on Linux. In practice that means faster speeds, lower latency, quicker reconnections, and a codebase small enough to audit fully. OpenVPN remains widely supported and flexible, but most providers now default to WireGuard.
+
+### What is encrypted DNS, and do I still need it with a VPN?
+
+Encrypted DNS — DNS over HTTPS or DNS over TLS — protects your domain lookups from being read or tampered with by your local network or ISP. With a well-configured VPN, DNS queries already travel inside the tunnel to the provider's resolver, so separate encrypted DNS adds little. Without a VPN, enabling DNS over HTTPS in your browser is a worthwhile, free privacy upgrade, though it protects only the lookups, not the connections themselves.
+
+### Can my ISP see what I do when I use a VPN?
+
+Your ISP can see that you are connected to a VPN server, when, and how much data you transfer, but not which websites you visit or what the traffic contains, provided the VPN is configured correctly with no DNS or IPv6 leaks and a kill switch for dropouts. The visibility shifts to the VPN provider, which is why choosing a provider with audited no-logs policies matters.
+
+### Will a VPN slow down my connection?
+
+Somewhat, usually. Encryption, packet encapsulation, and the detour through the VPN server all add overhead and latency. With WireGuard and a nearby, uncongested server, the slowdown is often only a few percent and barely noticeable. Distant servers, overloaded free services, and older protocols like OpenVPN over TCP can be much slower. If speed matters, choose a nearby server and a modern protocol.
+
+## Free tools to try
+
+While you are thinking about privacy and what your traffic reveals, these free tools from Meridian Paragon are handy for working with links and images:
+
+- [Link Tools](https://meridianparagon.com/category/link-tools) — a collection of free utilities for checking, cleaning, and managing URLs.
+- [Add Watermark to Image](https://meridianparagon.com/add-watermark-to-image) — stamp your name or logo onto photos before sharing them.
+- [Transparent Background Maker](https://meridianparagon.com/transparent-background-maker) — remove an image background and download a transparent PNG.
+- [Background Changer](https://meridianparagon.com/background-changer) — swap the background of a photo for a new scene or color.
+- [Round Image](https://meridianparagon.com/round-image) — crop any picture into a perfect circle for profile photos and avatars.

@@ -1,3 +1,13 @@
+import HowCpusPredictBranches from './posts/how-cpus-predict-branches.mdx';
+import HowVpnTunnelsWork from './posts/how-vpn-tunnels-work.mdx';
+import HowSortingAlgorithmsWork from './posts/how-sorting-algorithms-work.mdx';
+import HowVideoStreamingWorks from './posts/how-video-streaming-works.mdx';
+import HowEndToEndEncryptionWorks from './posts/how-end-to-end-encryption-works.mdx';
+import HowGpusRender3dGraphics from './posts/how-gpus-render-3d-graphics.mdx';
+import HowTimeSynchronizationNtpWorks from './posts/how-time-synchronization-ntp-works.mdx';
+import HowPasswordsAreCracked from './posts/how-passwords-are-cracked.mdx';
+import HowBarcodesAndQrCodesWork from './posts/how-barcodes-and-qr-codes-work.mdx';
+import HowSpeechRecognitionWorks from './posts/how-speech-recognition-works.mdx';
 import HowBluetoothWorks from './posts/how-bluetooth-works.mdx';
 import HowWifiWorks from './posts/how-wifi-works.mdx';
 import HowSsdsWork from './posts/how-ssds-work.mdx';
@@ -79,6 +89,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-cpus-predict-branches',
+    tags: ['branch prediction', 'cpu', 'pipelines', 'speculative execution', 'hardware'],
+    title: 'How CPUs Predict Branches: Speculation, Pipelines, and the Cost of Guessing Wrong',
+    description: 'Inside branch prediction: why pipelines must guess, two-bit counters, gshare and TAGE predictors, return stacks, speculative execution, Spectre, and how code layout changes performance.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cpus-predict-branches.jpg', popular: 99, Content: HowCpusPredictBranches,
+  },
+  {
+    slug: 'how-vpn-tunnels-work',
+    tags: ['vpn', 'wireguard', 'dns over https', 'privacy', 'networking'],
+    title: 'How VPNs and Encrypted DNS Work: Tunnels, WireGuard, and What They Cannot Hide',
+    description: 'How VPN tunnels and encrypted DNS actually work — WireGuard, OpenVPN and IPsec compared, DNS over HTTPS and TLS, kill switches, leaks, and the limits of what a VPN hides.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-vpn-tunnels-work.jpg', popular: 98, Content: HowVpnTunnelsWork,
+  },
+  {
+    slug: 'how-sorting-algorithms-work',
+    tags: ['sorting', 'algorithms', 'quicksort', 'mergesort', 'data structures'],
+    title: 'How Sorting Algorithms Work: Quicksort, Mergesort, and Why Order Is Never Free',
+    description: 'Sorting from first principles: the n log n lower bound, quicksort and pivot choice, mergesort, heapsort, Timsort, counting and radix sort, and how to choose in practice.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sorting-algorithms-work.jpg', popular: 97, Content: HowSortingAlgorithmsWork,
+  },
+  {
+    slug: 'how-video-streaming-works',
+    tags: ['video streaming', 'hls', 'dash', 'adaptive bitrate', 'cdn'],
+    title: 'How Video Streaming Works: HLS, DASH, Adaptive Bitrate, and the Buffer',
+    description: 'How streaming video reaches your screen: bitrate ladders, segments and manifests, HLS versus DASH, CDN delivery, adaptive bitrate algorithms, buffers, DRM, and low-latency live.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-video-streaming-works.jpg', popular: 96, Content: HowVideoStreamingWorks,
+  },
+  {
+    slug: 'how-end-to-end-encryption-works',
+    tags: ['end-to-end encryption', 'signal protocol', 'cryptography', 'privacy', 'messaging'],
+    title: 'How End-to-End Encryption Works: The Signal Protocol, Ratchets, and Metadata',
+    description: 'How end-to-end encryption protects messages: identity keys, X3DH, the double ratchet, forward secrecy, group messaging, metadata limits, and how it differs from TLS.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-end-to-end-encryption-works.jpg', popular: 95, Content: HowEndToEndEncryptionWorks,
+  },
+  {
+    slug: 'how-gpus-render-3d-graphics',
+    tags: ['gpu', 'graphics', 'shaders', 'rasterization', '3d'],
+    title: 'How GPUs Render 3D Graphics: Triangles, Shaders, and the Rasterization Pipeline',
+    description: 'From vertices to pixels: the graphics pipeline, vertex and fragment shaders, rasterization, depth testing, textures, lighting, anti-aliasing, and why GPUs are built for parallelism.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-gpus-render-3d-graphics.jpg', popular: 94, Content: HowGpusRender3dGraphics,
+  },
+  {
+    slug: 'how-time-synchronization-ntp-works',
+    tags: ['ntp', 'time synchronization', 'atomic clocks', 'distributed systems', 'networking'],
+    title: 'How Time Synchronization Works: NTP, Atomic Clocks, and Why Computers Disagree About Now',
+    description: 'Why computer clocks drift and how NTP fixes them: atomic time, stratums, round-trip estimation, clock discipline, leap seconds, PTP, and what breaks when time goes wrong.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-time-synchronization-ntp-works.jpg', popular: 93, Content: HowTimeSynchronizationNtpWorks,
+  },
+  {
+    slug: 'how-passwords-are-cracked',
+    tags: ['passwords', 'hashing', 'brute force', 'authentication', 'security'],
+    title: 'How Passwords Are Cracked: Dictionaries, GPUs, and the Defenses That Actually Work',
+    description: 'How attackers crack passwords with dictionaries, rules, and GPUs — hashing speed, salting, bcrypt and Argon2, credential stuffing, passkeys, and defenses that hold up.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-passwords-are-cracked.jpg', popular: 92, Content: HowPasswordsAreCracked,
+  },
+  {
+    slug: 'how-barcodes-and-qr-codes-work',
+    tags: ['barcodes', 'qr codes', 'encoding', 'error correction', 'scanning'],
+    title: 'How Barcodes and QR Codes Work: Encoding Data in Stripes and Squares',
+    description: 'How barcodes and QR codes encode data: UPC and Code 128, QR modules and finder patterns, Reed-Solomon error correction, capacity limits, and how scanners read them.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-barcodes-and-qr-codes-work.jpg', popular: 91, Content: HowBarcodesAndQrCodesWork,
+  },
+  {
+    slug: 'how-speech-recognition-works',
+    tags: ['speech recognition', 'transformers', 'whisper', 'audio', 'machine learning'],
+    title: 'How Speech Recognition Works: From Sound Waves to Words With Transformers',
+    description: 'How speech becomes text: spectrograms and acoustic features, CTC and attention, Whisper-style transformers, language models, word error rate, and on-device recognition.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-speech-recognition-works.jpg', popular: 90, Content: HowSpeechRecognitionWorks,
+  },
   {
     slug: 'how-bluetooth-works',
     tags: ['bluetooth', 'wireless', 'bluetooth le', 'networking', 'iot'],
