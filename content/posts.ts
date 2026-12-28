@@ -1,3 +1,13 @@
+import HowSsdControllerFirmwareWorks from './posts/how-ssd-controller-firmware-works.mdx';
+import HowUltraWidebandPositioningWorks from './posts/how-ultra-wideband-positioning-works.mdx';
+import HowRingAttentionLongContextWorks from './posts/how-ring-attention-long-context-works.mdx';
+import HowExoskeletonsWork from './posts/how-exoskeletons-work.mdx';
+import HowCssCascadeLayersWork from './posts/how-css-cascade-layers-work.mdx';
+import HowDeviceCodePhishingWorks from './posts/how-device-code-phishing-works.mdx';
+import HowXorFiltersWork from './posts/how-xor-filters-work.mdx';
+import HowAutomatedGuidedVehiclesWork from './posts/how-automated-guided-vehicles-work.mdx';
+import HowRustAsyncRuntimesTokioWork from './posts/how-rust-async-runtimes-tokio-work.mdx';
+import HowActivationSteeringWorks from './posts/how-activation-steering-works.mdx';
 import HowSsdGarbageCollectionAndTrimWork from './posts/how-ssd-garbage-collection-and-trim-work.mdx';
 import HowWifiSensingWorks from './posts/how-wifi-sensing-works.mdx';
 import HowTestTimeComputeScalingWorks from './posts/how-test-time-compute-scaling-works.mdx';
@@ -249,6 +259,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-ssd-controller-firmware-works',
+    tags: ['ssd', 'firmware', 'nand flash', 'storage'],
+    title: 'How SSD Controller Firmware Works: The Computer Inside Your Drive',
+    description: 'Flash translation, ECC, SLC caching, garbage collection and power-loss safety: the firmware that turns raw NAND into a fast, reliable SSD.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ssd-controller-firmware-works.jpg', popular: 92, Content: HowSsdControllerFirmwareWorks,
+  },
+  {
+    slug: 'how-ultra-wideband-positioning-works',
+    tags: ['uwb', 'positioning', 'wireless', 'ranging'],
+    title: 'How Ultra-Wideband (UWB) Positioning Works: Centimeter Location From Radio Pulses',
+    description: 'Two-way ranging, time difference of arrival and angle of arrival: how UWB chips locate phones, keys and tags to within centimeters.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ultra-wideband-positioning-works.jpg', popular: 91, Content: HowUltraWidebandPositioningWorks,
+  },
+  {
+    slug: 'how-ring-attention-long-context-works',
+    tags: ['ring attention', 'long context', 'transformers', 'llm'],
+    title: 'How Long-Context Attention (Ring Attention) Works: Million-Token Models Across GPUs',
+    description: 'Online softmax, ring scheduling and causal load balancing: how ring attention splits huge contexts across many GPUs without approximation.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ring-attention-long-context-works.jpg', popular: 94, Content: HowRingAttentionLongContextWorks,
+  },
+  {
+    slug: 'how-exoskeletons-work',
+    tags: ['exoskeleton', 'robotics', 'wearables', 'actuators'],
+    title: 'How Exoskeletons Work: Motors, Sensors and Timing That Help Bodies Lift',
+    description: 'Passive springs, powered actuators, intent sensing and control timing: how wearable exoskeletons reduce strain in warehouses and rehabilitation.',
+    category: 'Technology', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-exoskeletons-work.jpg', popular: 90, Content: HowExoskeletonsWork,
+  },
+  {
+    slug: 'how-css-cascade-layers-work',
+    tags: ['css', 'cascade layers', 'web development', 'design systems'],
+    title: 'How CSS Cascade Layers Work: Ordering Styles Without Specificity Wars',
+    description: '@layer ordering, unlayered styles, important reversal and design-system architecture: how cascade layers make large CSS predictable.',
+    category: 'Web Development', date: '2026-12-28', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-cascade-layers-work.jpg', popular: 93, Content: HowCssCascadeLayersWork,
+  },
+  {
+    slug: 'how-device-code-phishing-works',
+    tags: ['phishing', 'oauth', 'device code', 'security'],
+    title: 'How Device Code Phishing Works: Stealing Sessions Through Legitimate Sign-In',
+    description: 'OAuth device codes, adversary relays and token theft: how attackers abuse legitimate sign-in flows and how to defend accounts.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-device-code-phishing-works.jpg', popular: 92, Content: HowDeviceCodePhishingWorks,
+  },
+  {
+    slug: 'how-xor-filters-work',
+    tags: ['xor filter', 'data structures', 'bloom filter', 'algorithms'],
+    title: 'How Xor Filters Work: Smaller, Faster Approximate Membership',
+    description: 'Fingerprint XOR equations, peeling construction and cache-friendly queries: how xor filters beat Bloom filters on space and speed.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-xor-filters-work.jpg', popular: 89, Content: HowXorFiltersWork,
+  },
+  {
+    slug: 'how-automated-guided-vehicles-work',
+    tags: ['agv', 'automation', 'logistics', 'robotics'],
+    title: 'How Automated Guided Vehicles Work: Driverless Movers in Warehouses and Ports',
+    description: 'Guidance, localization, fleet traffic control and safety systems: how AGVs move goods through warehouses, factories and container ports.',
+    category: 'Technology', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-guided-vehicles-work.jpg', popular: 90, Content: HowAutomatedGuidedVehiclesWork,
+  },
+  {
+    slug: 'how-rust-async-runtimes-tokio-work',
+    tags: ['rust', 'tokio', 'async', 'concurrency'],
+    title: 'How Rust Async Runtimes (Tokio) Work: Futures, Wakers and Work Stealing',
+    description: 'Polling, wakers, task scheduling, timers and IO drivers: how Tokio runs millions of Rust futures on a handful of threads.',
+    category: 'Programming', date: '2026-12-28', readTime: 31, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rust-async-runtimes-tokio-work.jpg', popular: 95, Content: HowRustAsyncRuntimesTokioWork,
+  },
+  {
+    slug: 'how-activation-steering-works',
+    tags: ['activation steering', 'llm', 'interpretability', 'ai safety'],
+    title: 'How Activation Steering Works: Nudging Language Models From the Inside',
+    description: 'Steering vectors, contrastive prompts and residual-stream interventions: how researchers steer model behavior without retraining.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-activation-steering-works.jpg', popular: 91, Content: HowActivationSteeringWorks,
+  },
   {
     slug: 'how-ssd-garbage-collection-and-trim-work',
     tags: ['ssd', 'trim', 'garbage collection', 'nand flash'],
