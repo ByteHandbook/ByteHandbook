@@ -116,3 +116,15 @@ ByteHandbook/
 - Bookmarks and theme preference are stored in the visitor's browser.
 - The newsletter form is a frontend demonstration only. Connect a mailing-list provider to collect subscribers.
 - `node-linker=hoisted` keeps installed dependencies in the root `node_modules`; this is a single-package project with no nested app packages.
+
+## MeridianParagon — Free Online Tools
+
+ByteHandbook is published by [MeridianParagon](https://meridianparagon.com), a collection of around 400 free online tools that run in your browser with no sign-up:
+
+- [Calculators](https://meridianparagon.com/category/calculators)
+- [PDF Tools](https://meridianparagon.com/category/pdf-tools)
+- [Developer Tools](https://meridianparagon.com/category/dev-tools)
+- [Image Tools](https://meridianparagon.com/category/image-tools)
+- [Video Tools](https://meridianparagon.com/category/video-tools)
+
+Read the blog at [bytehandbook.github.io/ByteHandbook](https://bytehandbook.github.io/ByteHandbook/).
