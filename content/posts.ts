@@ -1,3 +1,13 @@
+import HowSsdWearLevelingWorks from './posts/how-ssd-wear-leveling-works.mdx';
+import HowBluetoothLeAudioWorks from './posts/how-bluetooth-le-audio-works.mdx';
+import HowDiffusionLanguageModelsWork from './posts/how-diffusion-language-models-work.mdx';
+import HowCochlearImplantsWork from './posts/how-cochlear-implants-work.mdx';
+import HowCssScrollDrivenAnimationsWork from './posts/how-css-scroll-driven-animations-work.mdx';
+import HowMfaFatigueAttacksWork from './posts/how-mfa-fatigue-attacks-work.mdx';
+import HowRoaringBitmapsWork from './posts/how-roaring-bitmaps-work.mdx';
+import HowAirTrafficControlWorks from './posts/how-air-traffic-control-works.mdx';
+import HowZigComptimeWorks from './posts/how-zig-comptime-works.mdx';
+import HowConstitutionalAiWorks from './posts/how-constitutional-ai-works.mdx';
 import HowGpusScheduleWarps from './posts/how-gpus-schedule-warps.mdx';
 import HowNfcAndContactlessPaymentsWork from './posts/how-nfc-and-contactless-payments-work.mdx';
 import HowSpeculativeDecodingWorks from './posts/how-speculative-decoding-works.mdx';
@@ -229,6 +239,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-ssd-wear-leveling-works',
+    tags: ['ssd', 'nand flash', 'wear leveling', 'storage'],
+    title: 'How SSD Wear Leveling Works: Spreading Writes So Flash Survives',
+    description: 'Wear leveling, garbage collection, TRIM and over-provisioning: how SSD controllers spread writes across NAND flash so no block wears out early.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ssd-wear-leveling-works.jpg', popular: 92, Content: HowSsdWearLevelingWorks,
+  },
+  {
+    slug: 'how-bluetooth-le-audio-works',
+    tags: ['bluetooth le audio', 'lc3', 'auracast', 'wireless audio'],
+    title: 'How Bluetooth LE Audio Works: LC3, Auracast, and Multi-Stream Sound',
+    description: 'LC3 codec, isochronous channels, Auracast broadcasts and hearing-aid support: how Bluetooth LE Audio rethinks wireless sound for low power.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-bluetooth-le-audio-works.jpg', popular: 90, Content: HowBluetoothLeAudioWorks,
+  },
+  {
+    slug: 'how-diffusion-language-models-work',
+    tags: ['diffusion language models', 'llm', 'text generation', 'transformers'],
+    title: 'How Diffusion Language Models Work: Generating Text by Denoising',
+    description: 'Masked diffusion, parallel token generation and iterative refinement: how diffusion language models write text differently from autoregressive models.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-diffusion-language-models-work.jpg', popular: 93, Content: HowDiffusionLanguageModelsWork,
+  },
+  {
+    slug: 'how-cochlear-implants-work',
+    tags: ['cochlear implant', 'hearing', 'medical technology', 'signal processing'],
+    title: 'How Cochlear Implants Work: Turning Sound into Electrical Signals',
+    description: 'Microphones, speech processors, electrode arrays and auditory nerve stimulation: how cochlear implants restore a sense of hearing.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cochlear-implants-work.jpg', popular: 89, Content: HowCochlearImplantsWork,
+  },
+  {
+    slug: 'how-css-scroll-driven-animations-work',
+    tags: ['css', 'scroll-driven animations', 'web development', 'animation'],
+    title: 'How CSS Scroll-Driven Animations Work: Motion Tied to Scroll Position',
+    description: 'Scroll timelines, view timelines, animation ranges and fallbacks: how CSS scroll-driven animations run on the compositor without JavaScript.',
+    category: 'Web Development', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scroll-driven-animations-work.jpg', popular: 91, Content: HowCssScrollDrivenAnimationsWork,
+  },
+  {
+    slug: 'how-mfa-fatigue-attacks-work',
+    tags: ['mfa fatigue', 'push bombing', 'authentication', 'cybersecurity'],
+    title: 'How MFA Fatigue Attacks Work: Push Bombing and How to Stop It',
+    description: 'Push bombing, number matching, phishing-resistant MFA and rate limits: how MFA fatigue attacks wear users down and which defenses stop them.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mfa-fatigue-attacks-work.jpg', popular: 92, Content: HowMfaFatigueAttacksWork,
+  },
+  {
+    slug: 'how-roaring-bitmaps-work',
+    tags: ['roaring bitmaps', 'data structures', 'compression', 'analytics'],
+    title: 'How Roaring Bitmaps Work: Compressed Bitmaps for Fast Analytics',
+    description: 'Containers, array and bitset encodings, and set operations: how Roaring bitmaps compress integer sets while keeping analytics queries fast.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-roaring-bitmaps-work.jpg', popular: 88, Content: HowRoaringBitmapsWork,
+  },
+  {
+    slug: 'how-air-traffic-control-works',
+    tags: ['air traffic control', 'aviation', 'radar', 'transportation'],
+    title: 'How Air Traffic Control Works: Radar, Separation, and the Flow of Flights',
+    description: 'Radar, transponders, separation minima, sectors and flow management: how air traffic control keeps thousands of flights safely apart.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-air-traffic-control-works.jpg', popular: 90, Content: HowAirTrafficControlWorks,
+  },
+  {
+    slug: 'how-zig-comptime-works',
+    tags: ['zig', 'comptime', 'programming languages', 'compilers'],
+    title: 'How Zig Comptime Works: Compile-Time Execution and Generic Code',
+    description: 'Comptime parameters, type reflection, generic data structures and build-time code generation: how Zig runs ordinary code at compile time.',
+    category: 'Programming', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-zig-comptime-works.jpg', popular: 89, Content: HowZigComptimeWorks,
+  },
+  {
+    slug: 'how-constitutional-ai-works',
+    tags: ['constitutional ai', 'ai alignment', 'rlhf', 'language models'],
+    title: 'How Constitutional AI Works: Principles, Self-Critique, and Safer Models',
+    description: 'Written principles, self-critique and revision, and AI feedback: how constitutional AI trains models to be helpful, honest, and harmless.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-constitutional-ai-works.jpg', popular: 93, Content: HowConstitutionalAiWorks,
+  },
   {
     slug: 'how-gpus-schedule-warps',
     tags: ['gpu architecture', 'parallel computing', 'cuda', 'computer architecture'],

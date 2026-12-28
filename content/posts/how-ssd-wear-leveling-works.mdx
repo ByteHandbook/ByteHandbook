@@ -1,0 +1,179 @@
+import { Callout } from '@/components/Callout';
+
+## The quiet trick that keeps your SSD alive
+
+Every time you save a file, update an application, or let your operating system write a log, your solid-state drive performs a small act of self-preservation that you never see. It does not simply write the new data where the old data used to be. It chooses a fresh location, updates an internal map, and quietly remembers that the old location is now stale. Over months and years, it rotates writes across millions of memory cells so that no single neighborhood of the drive wears out while the rest sits nearly new. That rotation is wear leveling, and it is one of the main reasons a modern SSD can survive years of daily use even though the flash memory inside it has a finite, and surprisingly modest, tolerance for being rewritten.
+
+The idea sounds simple, almost obvious: spread the wear evenly, the way you rotate tires on a car so they age together. The engineering underneath is anything but simple. Flash memory cannot overwrite data in place the way a hard disk can. It writes in small units, erases in large units, and degrades a little with every erase. The drive must therefore juggle translation tables, garbage collection, spare capacity, error correction, and predictions about which data is hot and which is cold, all while pretending to your computer that it is a plain array of blocks that can be read and written at will. Wear leveling is the policy layer inside that juggling act, deciding where new writes should land and when old, rarely touched data should be moved so its cells can take their share of the work.
+
+This article explains how SSD wear leveling works from the physics of a flash cell up to the algorithms in a modern controller. We will look at why NAND flash wears out, how pages and blocks constrain every design decision, how the flash translation layer hides those constraints, and how dynamic and static wear leveling differ. We will examine garbage collection, TRIM, and over-provisioning, measure write amplification, decode endurance ratings such as TBW and DWPD, and separate real risks from persistent myths. By the end, you will understand why your drive lasts as long as it does, what actually shortens its life, and why the smartest thing most users can do is mostly to leave the controller alone and let it do its job.
+
+![Illustration of an NVMe SSD with glowing NAND flash chips and streams of data writes distributed evenly across every chip](/images/how-ssd-wear-leveling-works.jpg)
+
+## Why NAND flash wears out
+
+An SSD stores data in NAND flash cells. Each cell is a transistor with a floating gate or a charge-trap layer that can hold electrical charge. The amount of charge trapped in the cell shifts the voltage at which the transistor turns on, and the controller reads that threshold voltage to decide which bits the cell represents. A single-level cell, SLC, stores one bit with two voltage levels. A multi-level cell, MLC, stores two bits with four levels. Triple-level cell, TLC, stores three bits with eight levels, and quad-level cell, QLC, stores four bits with sixteen levels packed into the same voltage window. More bits per cell means more capacity for the same silicon, but the voltage levels sit closer together, so the margin for error shrinks with every generation.
+
+Writing a cell means forcing electrons through a thin oxide layer into the floating gate or charge trap, using a relatively high voltage. Erasing means pulling those electrons back out, again with high voltage, in the opposite direction. That oxide layer is an excellent insulator, which is why flash retains data without power, but it is not perfect. Each program and erase cycle, usually shortened to a P/E cycle, damages the oxide slightly. Defects accumulate, charge leaks more easily, threshold voltages drift, and eventually a cell can no longer hold a distinguishable level reliably. At that point the block containing it is retired as bad.
+
+The numbers explain why wear leveling is not optional. Older SLC flash might tolerate around 100,000 P/E cycles. MLC might manage roughly 3,000 to 10,000. Modern TLC is commonly rated in the low thousands, often around 1,000 to 3,000 cycles depending on the process node and quality grade. QLC may be rated in the hundreds to around 1,000 cycles. Those figures sound alarming until you multiply by capacity. A 1 TB TLC drive whose cells survive 2,000 cycles can, in principle, absorb about 2 petabytes of writes to the flash itself before wearing out, and real drives are rated far below that theoretical ceiling to leave safety margin. The catch is distribution. If writes concentrated on a small fraction of the drive, say the region holding a constantly updated database or swap file, that fraction could exhaust its cycles in months while ninety percent of the drive remained pristine. Wear leveling exists to prevent exactly that unfair aging.
+
+<Callout title="The one-sentence version" tone="green">
+Wear leveling spreads program and erase cycles evenly across all flash blocks in an SSD, so the whole drive ages together instead of a few hot blocks failing early while the rest of the capacity is still fresh.
+</Callout>
+
+## Pages, blocks, and the rule you cannot break
+
+Flash imposes two rules that shape everything. First, you write in pages, typically 4 KB, 8 KB, or 16 KB at a time, but you erase in blocks, which contain many pages, often 128 to 512 pages, so a block might be 1 MB to several megabytes. Second, a page must be erased before it can be written again. You cannot flip individual bits back and forth in place. Once a page is programmed, the only way to reuse it is to erase its entire block, including every other page in that block, whether those pages hold valid data or not.
+
+Imagine a notebook where you write in pencil on individual lines, but the only eraser you own wipes a whole chapter at once. If you want to revise one line, you copy the still-valid lines of that chapter somewhere else, erase the chapter, and then write fresh material into the blank pages. That is, almost literally, what an SSD controller does all day. It writes new data to already-erased pages, marks superseded pages as invalid, and periodically reclaims blocks by relocating their remaining valid pages and erasing the block so it returns to the pool of free space.
+
+This asymmetry has a deep consequence: the address your computer uses has almost nothing to do with the physical location of the data. Your operating system thinks in logical block addresses, LBAs, a tidy numbered sequence from zero to the capacity of the drive. The controller maintains a flash translation layer, the FTL, which maps each logical address to a physical page somewhere in the NAND. When you overwrite a file, the controller writes the new version to a different physical page, updates the map, and invalidates the old page. The logical address stays the same; the physical home moves. That indirection is what makes wear leveling possible, because the controller is free to choose any erased page in the drive for every write, regardless of which logical address the host asked for.
+
+## The flash translation layer: the drive's secret map
+
+The FTL is a small, high-performance database running inside the SSD controller, often backed by DRAM on the drive or by a portion of host memory in DRAM-less designs. For a 1 TB drive with 4 KB pages, a page-level map needs roughly 256 million entries, which is why controllers use clever compression, caching, and hierarchical structures to keep the map manageable. Every read consults the map to find the physical page. Every write updates it. The map itself must survive power loss, so controllers journal changes and store mapping metadata in flash with redundancy.
+
+Because the FTL decides placement, it can pursue several goals at once. It can stripe writes across multiple NAND dies and channels for parallelism, which is how SSDs reach gigabytes per second. It can avoid blocks that are showing errors. It can group data that is likely to be invalidated together, so garbage collection later finds blocks full of dead pages that are cheap to reclaim. And it can level wear, by preferring blocks with low erase counts when choosing where to write, and by moving cold data out of lightly worn blocks so those blocks can join the rotation.
+
+Placement decisions happen at block granularity for wear purposes, because erasure is what wears flash, and erasure happens per block. Controllers track an erase count for every block, sometimes called its wear count or P/E count. A healthy drive keeps the spread between the most-erased and least-erased blocks reasonably narrow. If the spread grows too wide, the controller intervenes. That intervention comes in two flavors, dynamic and static wear leveling, and the difference between them matters most on drives that are nearly full of data that rarely changes.
+
+## Dynamic wear leveling: rotating the free space
+
+Dynamic wear leveling is the baseline mechanism present in every SSD. When the controller needs an erased block for new writes, it picks one with a low erase count from the free pool. Blocks that have been erased many times are used less often; blocks that have been erased few times are preferred. As data is written, invalidated, and garbage-collected, blocks cycle through the free pool and gradually accumulate erases at a similar rate. Hot data, data that changes frequently, naturally rotates through many physical blocks because every overwrite lands somewhere new.
+
+For a drive with plenty of free space, dynamic leveling alone works well. There is a large pool of blocks participating in the rotation, so writes spread thinly. The weakness appears when most of the drive holds cold data: a photo library, a game installation, an archive that is written once and read for years. The blocks holding that cold data are never erased, because their pages remain valid. They sit out of the rotation entirely. All the churn of daily writes concentrates on the remaining free blocks, which then age much faster than the drive as a whole. A drive that is ninety percent full of cold data effectively levels wear across only ten percent of its capacity, and its endurance shrinks accordingly.
+
+Think of a parking lot where most spaces are occupied by cars that never move. All the arriving and departing traffic squeezes into the few open spaces, and those spaces, in our analogy, wear out. Dynamic leveling manages the open spaces fairly among themselves, but it cannot touch the occupied ones. Something else has to occasionally ask a long-parked car to move, not because its space is needed today, but so that every space shares the traffic over time. That something is static wear leveling.
+
+<Callout title="Dynamic versus static in one image" tone="blue">
+Dynamic wear leveling fairly rotates the blocks that are already free. Static wear leveling additionally relocates cold, rarely changed data out of lightly worn blocks, so those blocks can enter the rotation and share the wear instead of sitting idle for years.
+</Callout>
+
+## Static wear leveling: moving cold data on purpose
+
+Static wear leveling monitors the erase-count spread across the whole drive, including blocks holding valid data. When the gap between the least-worn blocks and the average grows beyond a threshold, the controller copies the valid pages from a lightly worn block to a more worn block, then erases the lightly worn block and returns it to the free pool. The cold data now lives on a block that has already seen many cycles, which is fine, because cold data will not demand many more erases. The fresh block is now available for hot writes. Over time, even data that never changes migrates slowly across the drive, and every block takes its turn absorbing writes.
+
+This relocation is not free. Copying pages consumes bandwidth and adds writes that the host never requested, contributing to write amplification, which we will measure shortly. Controllers therefore do static leveling reluctantly and gradually, usually in the background during idle time, and only when the wear imbalance justifies the cost. The policy balances two goods: evening out wear to extend total life, versus avoiding extra writes that themselves cause wear. Done well, a small amount of deliberate copying buys a large increase in usable endurance, especially on nearly full drives.
+
+There is a subtlety with data retention here. Flash cells that have endured many cycles leak charge faster, so data stored on a heavily worn block is less secure over long periods without power, especially at high temperatures. Moving cold data onto worn blocks is therefore a trade-off the controller must manage with error correction strength and periodic refresh, where data is read, corrected, and rewritten before errors grow uncorrectable. Modern controllers track error rates per block and refresh or retire blocks as needed. Wear leveling, error correction, and retention management are really one system viewed from three angles.
+
+
+## Garbage collection, TRIM, and why free space is fuel
+
+Wear leveling cannot be understood apart from garbage collection. As writes invalidate old pages, blocks accumulate a mixture of valid and invalid pages. To reclaim a block, the controller must copy its surviving valid pages elsewhere, then erase it. A block that is mostly invalid is cheap to reclaim; a block that is mostly valid is expensive, because nearly everything must be copied. Garbage collection algorithms therefore prefer victim blocks with the fewest valid pages, sometimes weighted by erase count so that reclaiming also serves wear leveling.
+
+TRIM is the host's way of helping. When you delete a file, the file system knows those logical blocks are no longer needed, but without TRIM the SSD does not, and it may faithfully copy dead pages during garbage collection, wasting effort and wear. With TRIM, supported by modern operating systems over SATA, NVMe, and properly configured USB enclosures, the host tells the drive which ranges are dead. The controller marks those pages invalid immediately, making future garbage collection cheaper and wear leveling more effective. This is also why secure erase and factory reset operations that issue discard commands restore performance on a tired drive: they hand the controller a clean slate of invalid pages.
+
+Free space is the other great helper. The more erased blocks the controller has in reserve, the more choices it has for placement, the cheaper garbage collection becomes, and the wider the wear-leveling rotation spreads. A drive kept at ninety-nine percent full forces the controller into constant, expensive copying just to make room for each new write, multiplying wear. Keeping some headroom, commonly ten to twenty percent, is one of the few user actions that genuinely helps endurance and sustained performance. Manufacturers also reserve hidden spare area, called over-provisioning, which brings us to the next piece of the system.
+
+## Over-provisioning: the spare capacity you cannot see
+
+Almost every SSD contains more physical flash than its advertised capacity. A drive sold as 1 TB, meaning about 931 GiB of usable space, may contain 1024 GiB or more of NAND. The difference is over-provisioning, OP. Some of that reserve replaces blocks that fail over the drive's life. The rest serves as working space: erased blocks ready for writes, room for garbage collection, and a larger pool across which to level wear. Consumer drives might have around seven percent OP, largely from the decimal-versus-binary capacity difference. Enterprise drives often have much more, sometimes twenty-eight percent or higher, because their buyers care about sustained write performance and endurance under constant load.
+
+Over-provisioning directly improves the mathematics of wear. More spare blocks mean each block is erased less often for the same host workload, and garbage collection copies less data because victim blocks are emptier on average. This is why two drives with identical NAND can have very different endurance ratings: the one with more OP and a smarter controller can honestly promise more total writes. It is also why some users manually leave unpartitioned space on a drive, effectively adding their own over-provisioning. The controller does not care whether spare capacity comes from the factory reserve or from space the host never writes to; unused logical space that has been trimmed behaves like spare area.
+
+There is a related feature in many consumer drives: an SLC cache. The controller temporarily treats some TLC or QLC cells as if they were single-level, storing one bit per cell for fast writes, then folds that data into dense storage later during idle time. SLC mode is faster and more durable per cycle, but folding adds extra writes, and a cache that fills during a long sustained write causes performance to drop to native TLC or QLC speed. Wear leveling must account for cache blocks cycling harder than the rest, another reason controllers track wear per block rather than assuming uniform behavior.
+
+## Write amplification: the multiplier that decides real endurance
+
+The host writes a certain amount of data. The flash endures a larger amount, because garbage collection copies valid pages, static leveling relocates cold data, SLC folding rewrites cached data, and metadata updates add their own traffic. The ratio of flash writes to host writes is write amplification, WA. A WA of 1.0 would mean perfect efficiency, achievable only with purely sequential writes to an empty drive. Real workloads often see WA between about 1.1 and 3, and pathological cases, small random writes on a nearly full drive without TRIM, can push it far higher.
+
+Write amplification is where wear leveling, garbage collection, and workload meet. Every clever relocation costs writes. The controller's job is to spend those writes where they buy the most life: copying a cold block once to unlock a fresh block for thousands of future cycles is a good trade; thrashing data around needlessly is not. Modern FTLs also try to segregate hot and cold data into different blocks, using hints such as write patterns or, in newer NVMe features, placement directives from the host. If hot data shares blocks with cold data, garbage collection must copy the cold survivors again and again. If they are separated, hot blocks become fully invalid on their own and are reclaimed for free, while cold blocks sit untouched. Good segregation lowers WA and makes wear leveling almost effortless.
+
+You can sometimes observe the effects through drive health reporting. NVMe and SATA SMART data may expose total host writes, a percentage-used or wear indicator, available spare, and media errors. Tools that read these values let you estimate how much of the rated endurance you have consumed. The percentage-used figure is the controller's own estimate based on erase counts relative to the rated P/E budget, which makes it a direct window into how well wear has been spread.
+
+| Factor | Effect on wear | What helps |
+| --- | --- | --- |
+| Hot data concentrated in few blocks | Those blocks age fast without leveling | Dynamic leveling rotating writes through free pool |
+| Cold data filling most of the drive | Free pool shrinks, churn concentrates | Static leveling relocating cold data occasionally |
+| Nearly full drive | Expensive garbage collection, high write amplification | Keep headroom, enable TRIM, over-provisioning |
+| Small random writes | Many partially invalid blocks, more copying | Hot and cold separation, larger spare area |
+| SLC cache folding | Extra internal rewrites after bursts | Idle time for folding, adequate cache sizing |
+| High temperature | Faster charge leakage, retention risk | Airflow, heatsinks on fast NVMe drives |
+| Power loss during writes | Map and metadata must stay consistent | Journaling, capacitors on enterprise drives |
+
+## Endurance ratings: TBW, DWPD, and what they really promise
+
+Manufacturers express endurance in two common ways. Terabytes written, TBW, is the total amount of host data the drive is rated to accept over its warranty life. A consumer 1 TB TLC drive might be rated at 600 TBW, meaning you could write 600 terabytes, six hundred full drive writes, within warranty. Drive writes per day, DWPD, expresses the same idea as a rate over a stated period, usually five years: 1 DWPD on a 1 TB drive means writing the full capacity every day for five years, roughly 1,825 TBW. Enterprise drives may offer 3, 10, or more DWPD, achieved through better NAND, more over-provisioning, and controllers tuned for write-heavy work.
+
+These ratings are warranty terms, not physical cliffs. A drive does not stop working the moment it crosses its TBW figure; independent endurance tests have repeatedly shown SSDs surviving many times their rated writes before failing, sometimes petabytes on consumer models. The rating is a conservative promise that accounts for write amplification under a reference workload, retention requirements after the writes are done, and the spread of manufacturing quality. Wear leveling is a core reason those promises can be made at all: without it, endurance would depend wildly on whether your workload happened to hammer one region, and no single number could describe the drive.
+
+For most home users, the arithmetic is reassuring. Writing 20 GB per day, a heavy desktop workload, consumes about 7.3 TB per year. Against a 600 TBW rating, that is more than eighty years of rated endurance. Even 100 GB per day reaches 600 TBW only after about sixteen years. The workloads that genuinely threaten SSD endurance are specialized: video editing scratch disks, database servers, Chia-style plotting, constant virtual machine churn, logging systems that never stop, and swap or cache drives in busy servers. Those users should buy endurance deliberately, choosing higher DWPD models and leaving generous free space, rather than hoping a consumer drive will stretch.
+
+<Callout title="Rated endurance is a promise, not a cliff" tone="amber">
+Crossing a TBW rating usually ends the warranty promise, not the drive. Wear leveling, spare blocks, and error correction mean many SSDs keep working far beyond their rated writes, but planning a write-heavy workload around that hope is poor engineering when high-endurance models exist.
+</Callout>
+
+## Bad blocks, error correction, and graceful aging
+
+Wear leveling assumes blocks age gradually and somewhat predictably, and the rest of the controller handles the exceptions. Every drive ships with some factory bad blocks already mapped out. During life, blocks that develop uncorrectable errors or fail to erase or program properly are retired, and their data, if recoverable through error correction and redundancy across dies, is moved to spare blocks. The available spare percentage in health reporting tracks this reserve. As long as spares remain, failures are invisible to you.
+
+Error correction is the silent partner in all of this. Modern controllers use powerful LDPC codes, far stronger than the BCH codes of early SSDs, to correct the growing number of bit errors as cells age. Read retry techniques adjust sensing voltages to recover data from cells whose thresholds have drifted. Periodic scrubbing or refresh reads data that is accumulating errors and rewrites it to fresher blocks before it becomes unreadable. These mechanisms extend useful life well beyond the raw P/E rating of the cells, because a block is only truly dead when errors exceed what correction and retries can handle.
+
+Read disturb is a lesser-known aging path. Reading a page applies voltages that slightly stress neighboring pages in the same block, and after very many reads, those neighbors can accumulate errors. Controllers count reads per block and refresh data when a threshold approaches. Retention loss is the mirror problem: data left unpowered for long periods, especially on worn cells stored hot, gradually leaks away. The JEDEC standards behind endurance ratings include retention requirements, such as consumer drives retaining data for a year at moderate temperature at end of rated life. Wear leveling interacts with both: spreading erases keeps every block younger, which keeps retention margins healthier across the whole drive.
+
+## A worked example: one year in the life of a busy drive
+
+Consider a 1 TB TLC SSD in a workstation that writes 50 GB of host data per day, about 18 TB per year. Suppose the controller achieves a write amplification of 1.5 under this mixed workload, so the flash absorbs roughly 27 TB of writes annually. Spread perfectly across 1 TB of NAND, that is about 27 full-drive program and erase cycles per year per block on average. Against a cell rating of, say, 2,000 cycles, the NAND would last decades. Even if the workload were ten times heavier, the drive would still be measured in years.
+
+Now remove wear leveling from the picture. Suppose the operating system, swap, and a busy project folder occupy a logical region that, without translation tricks, mapped to five percent of the physical drive, and suppose that region absorbs most of the 50 GB daily. That five percent, about 50 GB of flash, would endure the equivalent of a full cycle per day, reaching 2,000 cycles in roughly five and a half years, and with write amplification, sooner. Worse, the failure would arrive while ninety-five percent of the drive was nearly new, and it would likely corrupt exactly the data you use most. This is the counterfactual that justifies the entire FTL: the difference between a drive that ages as a unit and one that dies at its busiest address.
+
+Add the nearly-full complication. Fill the same drive to ninety-five percent with a media library, and dynamic leveling alone would confine rotation to the remaining five percent plus spare area. Static leveling rescues the situation by periodically swapping cold library blocks with worn free blocks, at the cost of copying. The copying adds write amplification, but it expands the effective rotation pool from a twentieth of the drive toward the whole drive, a trade that wins by an order of magnitude. This is why a good controller on a full drive still outlasts a naive one on an empty drive, and why firmware quality matters as much as NAND quality.
+
+
+## Myths, mistakes, and what actually matters for users
+
+Few topics attract more outdated advice than SSD care. The oldest myth says you should avoid writing to an SSD whenever possible, moving caches and temporary files to a hard disk to save the drive. That advice dates from the era of small, expensive, first-generation drives. On a modern drive with hundreds of terabytes of rated endurance, ordinary desktop writes are a rounding error, and crippling your workflow to save a few gigabytes a day buys nothing measurable. Use the fast drive for the things that benefit from speed; that is what it is for.
+
+A second myth says defragmenting helps, or at least does no harm. Defragmentation exists to reduce seek time on spinning disks, a cost SSDs do not have. Running a traditional defragmenter on an SSD shuffles data pointlessly and adds writes. Modern operating systems know this and substitute a retrim operation, which is helpful, for actual defragmentation on solid-state media. Leave the automatic optimization schedule alone and it will do the right thing.
+
+A third misunderstanding concerns partitioning. Some users worry that a small system partition will wear out its corner of the drive. It will not, because partitions are logical, and the FTL spreads physical writes across the entire NAND regardless of partition boundaries. The only partition-related choice that matters is total fullness: a drive filled to the brim, however partitioned, leaves the controller little room to work. Similarly, formatting does not reset wear, and a secure erase does not make cells young again; it merely invalidates data so garbage collection starts clean.
+
+What actually matters is a short list. Keep some free space. Make sure TRIM is enabled, which it is by default on current Windows, macOS, and Linux installations on internal drives, though some USB enclosures block it. Keep the drive reasonably cool, especially high-performance NVMe models that throttle and age faster when hot. Keep backups, because wear leveling protects against gradual exhaustion, not against controller failure, firmware bugs, theft, or accidental deletion, and a worn-out drive is only one of many ways to lose data. And when you buy for a write-heavy job, buy endurance on purpose: capacity itself is endurance, since a 2 TB drive spreads the same writes across twice the cells of a 1 TB model, which is often the cheapest way to double your margin.
+
+## Where wear leveling goes next
+
+Flash keeps getting denser and, per cell, more fragile. QLC is now common in consumer drives, and PLC, five bits per cell with thirty-two voltage levels, has been demonstrated and discussed for years, likely appearing first in specialized, read-heavy, capacity-focused products. Each step demands stronger error correction, more sophisticated signal processing, and smarter placement, because the raw cycle budget shrinks while capacities grow. The saving grace is arithmetic: bigger drives spread writes thinner, and most workloads are read-dominated, so endurance per dollar has stayed acceptable even as endurance per cell fell.
+
+Controllers are also getting help from the host. NVMe features such as Flexible Data Placement and zoned namespaces let the host hint which data shares a lifetime, so the controller can group it and slash write amplification. Computational storage and smarter file systems blur the line further. Machine learning techniques are being explored for predicting which blocks will fail and which data will turn cold, letting the controller level wear proactively rather than reactively. The direction is consistent: more information, finer placement decisions, less wasted copying.
+
+Meanwhile, alternative memories such as MRAM and resistive RAM promise far higher endurance in niches, and 3D NAND keeps adding layers, with well over two hundred layers in current production, to grow capacity without shrinking cells as aggressively. None of this makes wear leveling obsolete. As long as the dominant storage medium wears with erasure and erases in blocks, something must decide where writes land and how aging is shared. That something will keep getting smarter, and it will keep working invisibly, which is the highest compliment infrastructure can earn.
+
+## Frequently asked questions
+
+### Does wear leveling slow down my SSD?
+
+Not in any way you can feel during normal use. Placement decisions are made by the controller in hardware and firmware at speeds far beyond host requests, and background tasks such as static leveling and garbage collection are scheduled to yield to foreground reads and writes. A nearly full drive can slow down because garbage collection has to copy more data to make room, but that is a free-space problem, not a wear-leveling problem, and keeping headroom avoids it.
+
+### Can I see how worn my SSD is?
+
+Yes. NVMe drives report a percentage-used value and available spare through their health log, and SATA drives expose similar attributes through SMART, though attribute names vary by vendor. Operating system tools and vendor utilities can read these values. Percentage used reflects the controller's estimate of consumed rated life based on erase counts, so a drive at ten percent after two years is on pace for a very long service life.
+
+### Does filling an SSD completely damage it?
+
+It does not damage it immediately, but it makes the controller's job much harder. With almost no free blocks, every write may require copying valid pages out of a victim block before erasing it, raising write amplification and accelerating wear, while sustained write performance falls. Static wear leveling still functions, but with little room to maneuver. Keeping roughly ten to twenty percent free is a sensible habit for performance and endurance alike.
+
+### Is QLC flash too fragile for everyday use?
+
+For typical consumer workloads, no. QLC cells tolerate fewer cycles than TLC, but QLC drives are usually large, and capacity spreads wear. A 2 TB QLC drive rated at several hundred terabytes written will outlast a decade of ordinary desktop use. QLC is a poor choice for sustained write-heavy work such as database servers or constant video capture, where TLC or enterprise drives with higher DWPD ratings belong.
+
+### Will my SSD lose data if I leave it unplugged?
+
+Eventually, charge leakage affects all flash, and worn cells stored hot lose data faster than fresh cells stored cool. Consumer drives are designed to retain data for about a year at moderate temperatures at the end of their rated life, and a lightly used drive stored at room temperature will generally retain data far longer. For archival storage measured in years without power, however, an SSD is the wrong medium; use hard disks, tape, or cloud storage with redundancy instead.
+
+## Conclusion
+
+Wear leveling is the policy that turns a fragile physical medium into a dependable storage device. NAND flash can only be erased in blocks, each erase damages the cells a little, and modern cells tolerate a limited number of cycles. Left alone, the busiest addresses would die young while most of the drive stayed new. The flash translation layer breaks the link between logical addresses and physical locations, dynamic leveling rotates writes through the free pool, and static leveling occasionally relocates cold data so lightly worn blocks join the rotation. Garbage collection, TRIM, over-provisioning, error correction, and bad-block retirement complete the system, and endurance ratings such as TBW and DWPD summarize the result as a promise users can plan around.
+
+For most people, the practical message is calm. Your drive is already spreading its wear with a sophistication no manual tuning can match. Keep some free space, let TRIM do its work, keep the drive cool and backed up, and spend your attention on capacity and performance rather than fear of writes. The cells are aging, as all physical things do, but thanks to wear leveling, they are aging together, evenly, and slowly enough that the drive will almost certainly be replaced for being small long before it is replaced for being worn out.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the storage and data ideas in this article:
+
+- [Data Size Converter](https://meridianparagon.com/data-size-converter) — convert between bytes, kilobytes, megabytes, gigabytes, and terabytes instantly.
+- [Speed Test](https://meridianparagon.com/speed-test) — measure your connection speed and see how fast data really moves.
+- [Number Base Converter](https://meridianparagon.com/number-base-converter) — convert numbers between binary, octal, decimal, and hexadecimal.
+- [Binary Hex Text Converter](https://meridianparagon.com/binary-hex-text-converter) — translate text to and from binary and hexadecimal representations.
+- [Unicode ASCII Converter](https://meridianparagon.com/unicode-ascii-converter) — convert characters between Unicode code points and ASCII values.

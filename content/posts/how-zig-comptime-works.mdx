@@ -1,0 +1,301 @@
+import { Callout } from '@/components/Callout';
+
+## A language that runs while it compiles
+
+Most programming languages draw a hard line between compile time and run time. The compiler reads your source code, checks types, generates machine code, and stops. Your program then runs later, on inputs the compiler never saw. Metaprogramming, writing code that writes or transforms code, usually requires a separate mechanism bolted onto that line: a preprocessor that pastes text, a macro system with its own syntax, a template language with its own rules, or a build script in a different language entirely. Each of those mechanisms is a second language hiding inside the first, with its own semantics, its own error messages, and its own debugging story.
+
+Zig takes a different approach, and it is the feature that defines the language more than any other. In Zig, compile-time execution is not a separate system. It is the same language, running earlier. The keyword `comptime` marks code that the compiler evaluates while compiling, using the same functions, the same control flow, the same data structures, and the same semantics as ordinary runtime code. A function that adds two numbers at runtime can add two numbers at compile time. A loop that builds a table at runtime can build that table during compilation and embed the result in the binary as a constant. And because types themselves are values that exist at compile time, a function can accept a type as an argument and return a brand-new type, which is how Zig implements generics without any special generic syntax at all.
+
+This article explains how Zig comptime works in depth. We will look at what comptime values are, how the compiler decides what to evaluate early, how generic functions and generic data structures fall out of treating types as values, how reflection through `@typeInfo` lets programs inspect their own types, and how inline loops and compile-time branches reshape code generation. We will compare comptime with C macros, C++ templates, and Rust generics, examine the costs in compile time and binary size, walk through a worked example, and finish with the pitfalls and best practices that separate elegant comptime from an unmaintainable compile-time tangle.
+
+![Illustration of a compiler workshop where source code transforms through glowing gears and a lightning bolt into generic data structures at compile time](/images/how-zig-comptime-works.jpg)
+
+## What comptime actually means
+
+The word comptime is short for compile time, and in Zig it names both a keyword and a concept. The concept is partial evaluation: when the compiler can prove that a value is known during compilation, it may compute with that value immediately instead of emitting runtime instructions. The keyword forces or requests that behavior in specific places. A `comptime` parameter must be known at compile time. A `comptime` block is evaluated during compilation. A `comptime` variable holds a value that exists only while compiling and has no runtime storage at all.
+
+Consider the simplest possible example. The following function is completely ordinary Zig, with nothing compile-time-specific about it:
+
+```zig
+fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+const total = add(20, 22);
+```
+
+Because `total` is a top-level constant declaration, its initializer must be evaluable at compile time, so the compiler runs `add` during compilation and `total` becomes the constant 42. There is no function call in the generated program for this. Now call the same function with runtime input:
+
+```zig
+pub fn main() void {
+    var x: i32 = 20;
+    const y = add(x, 22);
+    _ = y;
+}
+```
+
+Here `x` is a runtime variable, so `add` is compiled into real machine code and executed when the program runs. The same function body serves both worlds. Zig does not have separate `constexpr` functions, template instantiations, or macro definitions. There is one function, and the compiler evaluates it early when its inputs are known early, or emits it for later when they are not.
+
+This uniformity is the heart of the design. In C++, `constexpr` began as a restricted subset of the language and has spent a decade expanding toward full parity with runtime code, with each standard revision lifting another restriction. In Zig there was never a subset. The compiler contains an interpreter for Zig itself, sometimes described as the semantic analysis stage evaluating expressions with known values, and any code whose inputs are comptime-known can be executed by that interpreter, subject to limits such as a maximum number of backward branches that prevents infinite compile-time loops from hanging the compiler forever.
+
+<Callout title='The one-sentence version' tone="green">
+Zig comptime means the compiler runs ordinary Zig code during compilation whenever the inputs are known at compile time, and because types are compile-time values, generic programming becomes nothing more than functions that take and return types.
+</Callout>
+
+## Comptime values, comptime types, and where things live
+
+To reason about comptime, it helps to sort every value in a Zig program into one of two categories. A runtime value exists in memory or registers while the program executes: a variable read from a file, a pointer to a heap allocation, the current time. A comptime value exists only inside the compiler: the literal 42, the length of an array type, a type itself, a string literal used as a field name. Some values start in one category and cross over. A comptime-known integer can be materialized as a runtime constant. But the reverse never happens: a runtime value can never flow into a comptime context, because the compiler cannot know it yet. Trying to use a runtime variable where a comptime value is required is a compile error, and that error is one of the first things new Zig programmers meet.
+
+Types are the most important comptime values. In Zig, `type` is itself a type, the type of types, and it is always comptime-only. You can store a type in a constant, pass it to a function, return it from a function, and choose between types with ordinary `if` expressions:
+
+```zig
+const Int = i32;
+const Float = f64;
+const use_float = true;
+const Number = if (use_float) Float else Int;
+```
+
+This looks almost too casual, and that casualness is the point. There is no angle-bracket syntax, no `template <typename T>`, no trait bounds grammar. A generic function is a function with a comptime parameter of type `type`:
+
+```zig
+fn max(comptime T: type, a: T, b: T) T {
+    return if (a > b) a else b;
+}
+
+const bigger_int = max(i32, 3, 7);
+const bigger_float = max(f64, 3.5, 2.5);
+```
+
+When the compiler sees the call `max(i32, 3, 7)`, it specializes the function for `T = i32`, type-checks the body with that substitution, and generates code for that instantiation. The call with `f64` produces a second instantiation. If a function is never called with a particular type, no code is generated for that type, and, importantly, the body is not even fully analyzed for it. This lazy analysis is why Zig libraries can contain generic code paths that only compile for the types actually used, and why error messages point into the generic function body with concrete types substituted, rather than into a separate template instantiation stack.
+
+Integers have a special comptime flavor worth understanding. A literal like `42` has type `comptime_int`, an arbitrary-precision integer that exists only at compile time, and it coerces to any concrete integer type that can hold it. That is why `const x: u8 = 200;` works and `const y: u8 = 300;` is a compile error rather than a silent truncation. Similarly, floating-point literals have type `comptime_float`. Arbitrary precision at compile time means constant arithmetic never overflows silently; the compiler computes exact results and only complains when a value must fit into a concrete type and does not. The same mechanism gives Zig its unusually precise compile errors for out-of-range constants, something C programmers accustomed to silent wraparound in constant expressions find startling at first.
+
+## Generic data structures: types that build types
+
+The real power appears when a function returns a type. A generic container in Zig is a function that takes an element type and returns a struct type, with methods defined inside that struct:
+
+```zig
+fn Stack(comptime T: type, comptime capacity: usize) type {
+    return struct {
+        items: [capacity]T = undefined,
+        len: usize = 0,
+
+        const Self = @This();
+
+        pub fn push(self: *Self, value: T) error{Full}!void {
+            if (self.len == capacity) return error.Full;
+            self.items[self.len] = value;
+            self.len += 1;
+        }
+
+        pub fn pop(self: *Self) ?T {
+            if (self.len == 0) return null;
+            self.len -= 1;
+            return self.items[self.len];
+        }
+    };
+}
+
+const IntStack = Stack(i32, 16);
+const NameStack = Stack([]const u8, 8);
+```
+
+Several ideas are packed into this small example. The returned struct closes over the comptime parameters `T` and `capacity`, so each instantiation is a distinct type with its own field layout: `IntStack` holds sixteen `i32` values, `NameStack` holds eight string slices. The array size `capacity` is a comptime parameter, which is how Zig expresses what C++ would call a non-type template parameter, again with no special syntax. The `@This()` builtin refers to the enclosing struct type, letting methods name their own type without knowing what the caller will call it. And because the struct is generated by ordinary code, the function can make decisions: it could choose a different internal representation for small element types, reject invalid parameters with `@compileError`, or add fields conditionally based on the element type.
+
+This is exactly how Zig's standard library is built. `std.ArrayList(T)` is a function returning a struct type. `std.HashMap` takes key and value types plus context and load-percentage parameters and returns a specialized hash table type. When you use the standard library, you are using comptime-generated types everywhere, and reading its source is one of the best ways to learn idiomatic comptime, because nothing is hidden behind compiler magic. The container you instantiate is plain Zig code that you can read, copy, and modify.
+
+The conditional-field trick deserves a closer look because it shows how far ordinary code can go. Suppose a buffer type should only store a length field when the capacity is not a power of two, or a wrapper should only carry an allocator field when the element type needs one. In a template language, this requires specialization machinery. In Zig, the struct literal is built by code, so a field type can be `void` when it is not needed, and a `void` field occupies no space:
+
+```zig
+fn Buffer(comptime T: type, comptime track_len: bool) type {
+    return struct {
+        data: []T,
+        len: if (track_len) usize else void,
+    };
+}
+```
+
+Real standard library types use variations of this pattern to make optional state literally zero-sized. The generated type's layout is computed from the actual fields, so unused machinery costs no memory and no runtime branches.
+
+<Callout title='Generics without generic syntax' tone="blue">
+A generic type in Zig is a function that returns a type, and a generic function is a function with a comptime type parameter. There is no separate template language to learn, no macro expansion to debug, and the standard library containers are built exactly this way, in plain readable Zig.
+</Callout>
+
+## Reflection: programs that inspect their own types
+
+If types are values, programs should be able to examine them, and Zig provides this through the `@typeInfo` builtin. Given a type, `@typeInfo` returns a tagged union describing its structure: whether it is a struct, enum, union, integer, pointer, array, function, and so on, along with the details of each. For a struct, the info includes the list of fields with their names, types, and default values. For an enum, it includes the variants and their integer values. This is compile-time reflection, and combined with `inline for`, which unrolls a loop at compile time, it enables a class of programs that other languages need code generators or serialization frameworks for.
+
+A classic example is automatically printing any struct:
+
+```zig
+const std = @import("std");
+
+fn printStruct(value: anytype) void {
+    const T = @TypeOf(value);
+    const fields = @typeInfo(T).@"struct".fields;
+    inline for (fields) |field| {
+        std.debug.print("{s} = {any}\n", .{ field.name, @field(value, field.name) });
+    }
+}
+```
+
+The `anytype` parameter means the function accepts a value of any type and infers that type at the call site, another comptime mechanism. Inside, `@TypeOf` recovers the type, `@typeInfo` decomposes it, and `inline for` iterates over the fields, generating one print statement per field with the field name baked in as a string literal. The `@field` builtin accesses a field by a comptime-known name. There is no runtime reflection cost, no metadata table in the binary, and no dynamic dispatch. The generated code is exactly what you would have written by hand for that struct.
+
+The same pattern powers automatic serialization, command-line argument parsing from a struct definition, enum-to-string conversion, and test-data generation. Zig's own `std.json` uses comptime reflection to parse JSON into arbitrary struct types, matching object keys to field names at compile time and generating a specialized parser for each target type. In languages without compile-time reflection, this requires runtime reflection with its performance and binary-size costs, or external code generation steps that drift out of sync with the source. In Zig it is a library, written in the language, using the same tools available to your code.
+
+Reflection also enables compile-time validation with excellent error messages. A generic function can inspect its type argument and reject unsuitable types with `@compileError`, producing a message that explains the requirement in plain language:
+
+```zig
+fn requireNumeric(comptime T: type) void {
+    switch (@typeInfo(T)) {
+        .int, .float => {},
+        else => @compileError("expected a numeric type, got " ++ @typeName(T)),
+    }
+}
+```
+
+Compare this with a C++ template error, which historically produced pages of instantiation backtraces, or with duck-typed macro systems that fail deep inside expansion. The Zig version is a switch statement that a beginner can read, and the error is a sentence the library author wrote. Good comptime libraries treat error messages as part of their interface, and the language gives them the tools to do so.
+
+## Inline loops, compile-time branches, and code generation
+
+Two more mechanisms complete the picture. The first is `inline for` and `inline while`, which force a loop to be unrolled during compilation. When the iterable is comptime-known, such as the fields of a struct or a tuple of types, unrolling is not merely an optimization; it is what allows each iteration to work with different types. A normal runtime loop body must have one type signature, but an inline loop body is stamped out once per iteration, so iteration one can handle an `i32` field and iteration two can handle a string field. Tuple iteration works the same way: a tuple in Zig is an anonymous struct with numeric field names, and `inline for` over a tuple lets a function process heterogeneous arguments, which is how `std.debug.print` handles its format arguments.
+
+The second mechanism is compile-time branching. When an `if` condition is comptime-known, the compiler only analyzes and generates code for the taken branch. The untaken branch may contain code that would not even compile for the current types, and that is fine, as long as it is syntactically valid. This is the foundation of cross-platform code in Zig. The standard library checks `builtin.os.tag`, a comptime-known value describing the target operating system, and entire platform-specific implementations live in branches that are discarded for other targets. There is no preprocessor, no `#ifdef`, and no separate files selected by a build system for most purposes. The condition is a normal expression, the branches are normal code, and the compiler prunes what the target does not need.
+
+```zig
+const builtin = @import("builtin");
+
+const page_size = if (builtin.os.tag == .windows) 4096 else 4096;
+```
+
+That example is trivial, but scale it up and you get operating-system abstraction layers where a Linux system call implementation and a Windows API implementation sit side by side in one function, each fully type-checked only on its own platform. The build system participates too: `build.zig` is itself a Zig program that the compiler runs to construct the build graph, and build options can be passed into the program as comptime-known values through a generated options module. Configuration that other ecosystems handle with generated headers and preprocessor definitions becomes typed constants that the compiler can branch on, fold, and validate.
+
+Comptime also computes data, not just code shape. Lookup tables that C programmers generate with scripts or compute in initialization code can be built by a comptime block and stored as constants:
+
+```zig
+const squares = blk: {
+    var table: [256]u16 = undefined;
+    for (&table, 0..) |*slot, i| {
+        slot.* = @intCast(i * i);
+    }
+    break :blk table;
+};
+```
+
+The loop runs inside the compiler. The resulting table is embedded in the binary's read-only data. At runtime there is no initialization cost, no mutable global, and no risk of the table being built incorrectly on some platform, because it was built once, by the compiler, with exact arithmetic. CRC tables, sine tables, parser state tables, and perfect hash functions are all natural fits. The compiler's backward-branch quota exists to keep such computations from running forever; `@setEvalBranchQuota` raises the limit for legitimately large compile-time computations, and hitting the quota is a useful signal that a comptime computation may be doing more work than intended.
+
+## How comptime compares with macros, templates, and generics
+
+It is worth placing comptime next to the mechanisms it replaces, because the differences explain both its appeal and its trade-offs.
+
+| Aspect | C macros | C++ templates | Rust generics | Zig comptime |
+| --- | --- | --- | --- | --- |
+| Mechanism | Text substitution | Separate template language | Typed generics with traits | Ordinary code run early |
+| Type safety | None | Checked after substitution | Checked against trait bounds | Checked with concrete types |
+| Types as values | No | Indirectly | No | Yes, first-class |
+| Reflection | No | Limited, evolving | Via macros and derives | Built in with @typeInfo |
+| Error messages | Expansion gibberish | Historically very long | Generally good | Point into real code |
+| Separate syntax to learn | Preprocessor rules | Large template sublanguage | Trait system | None beyond the language |
+| Runtime cost | None | None after instantiation | None after monomorphization | None after evaluation |
+
+C macros operate on text before the compiler understands the program, so they cannot respect types, scopes, or namespaces, and debugging them means reading expansion output. C++ templates are Turing-complete and powerful, but they grew as a separate language with its own syntax and semantics, and their error messages became a byword for hostility. Rust generics are type-safe and well-designed, with trait bounds checked at the definition site, but types are not values, reflection requires procedural macros, and const generics cover only part of the space. Zig's bet is that one language, evaluated at two times, is simpler than any of these: the metaprogram is just a program.
+
+The trade-off is discipline. Trait bounds tell a Rust compiler, and a Rust reader, exactly what a generic function requires of its type parameter, and the function body is checked once against those bounds. A Zig generic function states its requirements only implicitly, through what the body does with the type, unless the author adds explicit `@compileError` checks. Errors surface at instantiation, in the body, which is usually clear but can surprise library users. Zig programmers compensate with documentation, explicit comptime assertions, and the convention of checking type properties early in generic functions. It is a deliberate exchange: less ceremony up front, more responsibility on the library author to validate and explain.
+
+
+## A worked example: a compile-time keyword table
+
+Abstract mechanisms are easier to trust when they solve a concrete problem, so consider a small lexer for a programming language. The lexer reads identifiers from source text and must decide whether each identifier is a keyword, such as `if`, `while`, or `return`, or an ordinary name. A naive implementation compares the identifier against every keyword string in a chain of conditionals, which is slow and ugly. A hash table built at startup works but adds initialization code and a mutable global. With comptime, the table can be built during compilation, checked during compilation, and stored as read-only data.
+
+Zig's standard library even provides a tool for exactly this: `std.StaticStringMap`, which takes a list of key-value pairs at compile time and generates a data structure with a compile-time-chosen hash function that maps those specific keys efficiently. The generated structure is specialized to the exact keyword set, so lookups are fast and there is no runtime construction:
+
+```zig
+const std = @import("std");
+
+const Keyword = enum { kw_if, kw_else, kw_while, kw_return, kw_fn };
+
+const keywords = std.StaticStringMap(Keyword).initComptime(.{
+    .{ "if", .kw_if },
+    .{ "else", .kw_else },
+    .{ "while", .kw_while },
+    .{ "return", .kw_return },
+    .{ "fn", .kw_fn },
+});
+
+fn classify(word: []const u8) ?Keyword {
+    return keywords.get(word);
+}
+```
+
+Everything interesting happened before the program ran. The compiler received the key list, searched for a good hash function for those five strings, built the table, and emitted it as constant data. The runtime function is a hash computation and a probe. If the keyword list contained a duplicate, compilation would fail with a clear error. If a keyword were misspelled in the table, tests would catch it, but the table itself can never be half-initialized, corrupted, or built in the wrong order, because it was never built at runtime at all.
+
+The same pattern generalizes far beyond lexers. Protocol parsers generate state tables from grammars. Embedded firmware computes register configurations from board descriptions. Game engines bake asset metadata into the binary. In each case, work that other ecosystems do with code generators, build scripts, or startup initialization collapses into ordinary code that the compiler runs early, with the full type system watching. The code that builds the table is the same code you would write to build it at runtime, which means it can be unit-tested at runtime too: call the builder function in a test with sample inputs, and also let the compiler call it with the real inputs. One implementation, two execution times, no drift between them.
+
+## Performance, binary size, and compile time
+
+Comptime is often described as free, and at runtime it usually is: work done during compilation costs nothing when the program runs, and generated code is specialized, with constants folded, branches pruned, and layouts computed exactly. A generic container instantiated for a specific element type generates code as tight as a hand-written container for that type. There is no boxing, no type erasure, no virtual dispatch unless you ask for it explicitly.
+
+The costs appear elsewhere, and honest comptime use means watching them. The first cost is compile time. Every distinct instantiation of a generic function or type is analyzed and code-generated separately. A library that instantiates a large generic type for twenty element types does twenty times the analysis work, and heavy comptime computation, such as searching for hash functions or unrolling enormous inline loops, runs in the compiler's interpreter, which is slower than native code. Zig's incremental compilation efforts aim to soften this, but the fundamental exchange remains: runtime speed and specialization are bought with compiler effort.
+
+The second cost is binary size. Monomorphization, generating a specialized copy of generic code per type, can duplicate large function bodies across instantiations. This is the same trade-off C++ templates and Rust generics make, and the mitigations are the same: factor type-independent logic into non-generic helper functions that take erased data such as byte slices, keep generic layers thin, and check binary size when a generic abstraction spreads. Zig makes this easier than most languages because the boundary is visible: if a helper does not need the type parameter, remove it, and one copy serves every instantiation.
+
+The third cost is subtler: comptime values embedded in the binary, such as large lookup tables, trade memory for speed. A 256-entry table is nothing; a megabyte of precomputed data may not be, especially on embedded targets. The compiler will not warn you that your elegant compile-time table doubled the firmware size. Measuring the output, with tools that report section sizes, is part of the workflow, just as it is with any optimization.
+
+| Cost | Where it appears | How to manage it |
+| --- | --- | --- |
+| Compile time | Each generic instantiation, heavy comptime loops | Fewer instantiations, raise branch quota deliberately, profile builds |
+| Binary size | Duplicated specialized code, embedded tables | Type-erased helpers, thin generic layers, size checks |
+| Error clarity | Failures inside generic bodies | Early @compileError checks with plain-language messages |
+| Cognitive load | Clever metaprograms | Prefer plain code, document requirements, test instantiations |
+
+## Pitfalls and best practices
+
+The most common beginner pitfall is trying to use a runtime value in a comptime context: sizing an array with a variable read from input, or passing a runtime string where a field name is needed. The compiler rejects this, and the fix is to restructure so that the comptime-known parts, types, sizes, layouts, are separated from the runtime parts, data and lengths. This separation is actually a design gift. It forces you to decide what is fixed about your program's shape and what varies, and programs with that decision made explicitly tend to be simpler. When a size genuinely varies at runtime, the answer is a slice and an allocator, not a comptime parameter, and Zig's explicit allocator passing makes that choice visible in function signatures.
+
+A second pitfall is over-generalizing. Because comptime makes abstraction cheap to write, it is tempting to parameterize everything: every container over element type, capacity, allocator strategy, and error policy, until the generic signature is longer than the implementation. Each parameter multiplies instantiations and makes errors harder to read. The standard library's style is instructive: parameterize what callers genuinely vary, provide sensible defaults through wrapper types such as the managed and unmanaged variants of containers, and keep the core implementation as concrete as possible.
+
+A third pitfall is hiding runtime behavior inside comptime cleverness, such as generating enormous unrolled code with `inline for` over a large range, producing a function the instruction cache cannot hold. Unrolling is a tool for heterogeneous iteration and small fixed loops, not a substitute for ordinary loops over data. If every iteration does the same thing to the same type, a runtime loop with a good optimizer is usually smaller and just as fast.
+
+Finally, test your generic code the way you test any code, but remember that uninstantiated generic code is unchecked code. A generic function that is never called with a particular type may contain errors that only appear when a user instantiates it that way. Library authors should instantiate their generics in tests across the type space they claim to support: integers, floats, structs, slices, optionals, error unions. Zig's test blocks make this easy, and `std.testing` provides allocation-failure injection and leak detection that pair well with generic containers. The compiler checks what you instantiate, so instantiate what you ship.
+
+<Callout title='Use comptime where it removes a mechanism' tone="amber">
+Comptime earns its keep when it replaces a preprocessor, a code generator, a runtime reflection system, or startup initialization with plain code the compiler runs early. If a comptime trick does not remove a mechanism or a runtime cost, plain runtime code is probably clearer and compiles faster.
+</Callout>
+
+## Frequently asked questions
+
+### What is the difference between comptime and a macro?
+
+A macro transforms text or syntax before type checking, in a separate language with its own rules. Comptime runs ordinary, type-checked Zig code during compilation. Comptime code can inspect types, compute values with exact arithmetic, and produce deliberate error messages, and it is debugged like normal code because it is normal code. There is no expansion output to read and no hygiene rules to learn.
+
+### Does comptime make programs slower to compile?
+
+It can. Each distinct instantiation of a generic function or type is analyzed and generated separately, and heavy compile-time computation runs in the compiler. In exchange, the resulting program has specialized code and precomputed data with no runtime cost. Managing compile time means limiting unnecessary instantiations, factoring type-independent logic into non-generic helpers, and treating large comptime computations as deliberate choices rather than accidents.
+
+### Can comptime code do everything runtime code can do?
+
+Almost everything that makes sense without a running program. It can allocate comptime memory, manipulate strings and arrays, call functions, and build complex data structures. It cannot perform input or output, read files at the point of evaluation in the general case, or depend on runtime values such as user input or the current time. The branch quota also bounds how much computation a single comptime evaluation may perform, and it can be raised explicitly when a large computation is intended.
+
+### How does Zig implement generics without generic syntax?
+
+Types are compile-time values, so a generic function is a function with a comptime parameter of type `type`, and a generic container is a function that returns a struct type built from its parameters. The compiler specializes the code for each concrete type it is called with. The standard library containers, such as `std.ArrayList`, are written exactly this way in plain Zig that anyone can read.
+
+### When should I avoid comptime?
+
+Avoid it when the value genuinely depends on runtime input, when a plain runtime loop or function is clearer, when unrolling would bloat the binary, or when parameterization multiplies instantiations without serving real callers. Comptime is best where it removes a separate mechanism, a code generator, a preprocessor, runtime reflection, or startup initialization, and replaces it with checked code that runs early.
+
+## Conclusion
+
+Zig comptime is a single idea with far-reaching consequences: the compiler runs the same language the program runs, just earlier, whenever the inputs are known early. From that idea, generics fall out as functions over type values, containers become functions that return struct types, reflection becomes a builtin that decomposes types for `inline for` loops to consume, cross-platform code becomes ordinary branches on comptime-known target facts, and lookup tables become constants the compiler builds and validates before the program ever starts. No preprocessor, no template sublanguage, no code generation step, and no runtime reflection tax.
+
+The costs are real and worth respecting: compile time grows with instantiations, binaries grow with specialization, and library authors carry the responsibility of validating type arguments and writing clear errors. But the exchange is unusually honest. The metaprogram is a program, readable in the same language, testable with the same tools, and checked by the same type system. For programmers who have wrestled macro expansions, template error walls, or generated code that drifts from its source, comptime feels less like a new feature and more like the removal of several old ones. That removal, more than any single trick, is why Zig programmers tend to describe comptime as the feature they cannot give up.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the programming ideas in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy source code into a clean, readable layout.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON data into typed code structures for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — shrink JavaScript files by removing unnecessary characters.
+- [Code Diff Checker](https://meridianparagon.com/code-diff-checker) — compare two versions of code and highlight every change.
