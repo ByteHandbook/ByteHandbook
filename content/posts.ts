@@ -1,3 +1,13 @@
+import HowChipletArchitecturesWork from './posts/how-chiplet-architectures-work.mdx';
+import HowTidalEnergyTurbinesWork from './posts/how-tidal-energy-turbines-work.mdx';
+import HowSelfConsistencySamplingWorks from './posts/how-self-consistency-sampling-works.mdx';
+import HowPhotogrammetryWorks from './posts/how-photogrammetry-works.mdx';
+import HowCssHasSelectorWorks from './posts/how-css-has-selector-works.mdx';
+import HowSsrfAttacksWork from './posts/how-ssrf-attacks-work.mdx';
+import HowSparseTablesWork from './posts/how-sparse-tables-work.mdx';
+import HowAutomatedShuttlesWork from './posts/how-automated-shuttles-work.mdx';
+import HowJavaRecordsSealedClassesWork from './posts/how-java-records-sealed-classes-work.mdx';
+import HowGraphOfThoughtsPromptingWorks from './posts/how-graph-of-thoughts-prompting-works.mdx';
 import HowNumaArchitectureWorks from './posts/how-numa-architecture-works.mdx';
 import HowDeepSeaCablesAreRepaired from './posts/how-deep-sea-cables-are-repaired.mdx';
 import HowBestOfNSamplingWorks from './posts/how-best-of-n-sampling-works.mdx';
@@ -329,6 +339,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-chiplet-architectures-work',
+    tags: ['chiplets','computer architecture','packaging','processors'],
+    title: 'How Chiplet Architectures Work: Building Big Processors From Small Dies',
+    description: 'Reticle limits, yield math, die-to-die interconnects, and 2.5D and 3D packaging: why modern processors are assembled from small dies instead of carved from one giant chip.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-chiplet-architectures-work.jpg', popular: 90, Content: HowChipletArchitecturesWork,
+  },
+  {
+    slug: 'how-tidal-energy-turbines-work',
+    tags: ['tidal energy','turbines','renewable energy','ocean'],
+    title: 'How Tidal Energy Turbines Work: Turning Ocean Currents Into Electricity',
+    description: 'Barrages, tidal streams, and the physics of moving water: how underwater turbines harvest the most predictable renewable energy on Earth.',
+    category: 'Technology', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-tidal-energy-turbines-work.jpg', popular: 90, Content: HowTidalEnergyTurbinesWork,
+  },
+  {
+    slug: 'how-self-consistency-sampling-works',
+    tags: ['self-consistency','llm inference','reasoning','sampling'],
+    title: 'How Self-Consistency Sampling Works: Voting Among Many Reasoning Paths',
+    description: 'Sample many chains of thought and take the majority answer: the simple inference-time technique that makes language models far more reliable at math and logic.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-consistency-sampling-works.jpg', popular: 90, Content: HowSelfConsistencySamplingWorks,
+  },
+  {
+    slug: 'how-photogrammetry-works',
+    tags: ['photogrammetry','3d reconstruction','computer vision','mapping'],
+    title: 'How Photogrammetry Works: Rebuilding 3D Worlds From Ordinary Photos',
+    description: 'Feature matching, structure from motion, and dense reconstruction: how overlapping photographs become measurable three-dimensional models.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-photogrammetry-works.jpg', popular: 90, Content: HowPhotogrammetryWorks,
+  },
+  {
+    slug: 'how-css-has-selector-works',
+    tags: ['css has','css selectors','web development','stylesheets'],
+    title: 'How the CSS :has() Selector Works: The Parent Selector Finally Arrives',
+    description: 'Style a parent based on its children, a label based on its input, a card based on its badge: how :has() changed what CSS can express without JavaScript.',
+    category: 'Web Development', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-has-selector-works.jpg', popular: 90, Content: HowCssHasSelectorWorks,
+  },
+  {
+    slug: 'how-ssrf-attacks-work',
+    tags: ['ssrf','cybersecurity','web security','cloud metadata'],
+    title: 'How SSRF Attacks Work: Tricking Servers Into Calling Themselves',
+    description: 'When a server fetches a URL the attacker chose, internal systems become reachable: how SSRF works and how allowlists, isolation, and metadata protections stop it.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ssrf-attacks-work.jpg', popular: 90, Content: HowSsrfAttacksWork,
+  },
+  {
+    slug: 'how-sparse-tables-work',
+    tags: ['sparse table','data structures','range queries','algorithms'],
+    title: 'How Sparse Tables Work: Constant-Time Range Queries With Precomputation',
+    description: 'Precompute answers for power-of-two intervals and overlap two of them: O(1) range minimum queries, the idempotence requirement, and when segment trees win instead.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sparse-tables-work.jpg', popular: 90, Content: HowSparseTablesWork,
+  },
+  {
+    slug: 'how-automated-shuttles-work',
+    tags: ['automated shuttles','self-driving','public transit','lidar'],
+    title: 'How Automated Shuttles Work: Slow, Careful, and Driverless by Design',
+    description: 'Low speeds, fixed routes, and layered sensors: how driverless shuttles serve campuses and neighborhoods, and why their caution is the whole point.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-shuttles-work.jpg', popular: 90, Content: HowAutomatedShuttlesWork,
+  },
+  {
+    slug: 'how-java-records-sealed-classes-work',
+    tags: ['java','records','sealed classes','programming languages'],
+    title: 'How Java Records and Sealed Classes Work: Data Carriers With Closed Hierarchies',
+    description: 'Immutable data carriers, compact constructors, and hierarchies the compiler can check exhaustively: how records and sealed classes modernized Java modeling.',
+    category: 'Programming', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-java-records-sealed-classes-work.jpg', popular: 90, Content: HowJavaRecordsSealedClassesWork,
+  },
+  {
+    slug: 'how-graph-of-thoughts-prompting-works',
+    tags: ['graph of thoughts','prompting','reasoning','llm'],
+    title: 'How Graph-of-Thoughts Prompting Works: Reasoning as a Network, Not a Chain',
+    description: 'Aggregate, refine, and branch: how graph-structured reasoning lets language models merge partial solutions instead of following one fragile chain.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-graph-of-thoughts-prompting-works.jpg', popular: 90, Content: HowGraphOfThoughtsPromptingWorks,
+  },
   {
     slug: 'how-numa-architecture-works',
     tags: ['numa','computer architecture','memory','servers'],

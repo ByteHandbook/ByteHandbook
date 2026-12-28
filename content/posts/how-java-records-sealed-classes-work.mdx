@@ -1,0 +1,219 @@
+import { Callout } from '@/components/Callout';
+
+## Data carriers and closed hierarchies
+
+For most of its history, Java made two everyday jobs surprisingly expensive. The first job is carrying data: a point with an x and a y, a customer with a name and an email, a payment with an amount and a currency. Writing one of these as a traditional class meant pages of boilerplate — private fields, a constructor, getters, and hand-written equals, hashCode, and toString methods that everyone copied, nobody enjoyed, and somebody eventually got subtly wrong. The second job is modeling a fixed set of alternatives: a shape that is a circle, a rectangle, or a triangle and nothing else; a payment result that succeeded, failed, or is pending; an expression tree node that is a literal, an addition, or a negation. Java's open inheritance model made that second job awkward too, because any class anywhere could extend your type, so the compiler could never know the full list of possibilities, and every switch over the alternatives needed a defensive default branch that existed only to satisfy the compiler.
+
+Records and sealed classes are Java's answer to those two jobs, and they arrived as part of the same long-term design effort, sometimes described as data-oriented programming. Records, finalized in Java 16, turn a data carrier into a single line of declaration while keeping the type honest and immutable. Sealed classes and interfaces, finalized in Java 17, let you declare exactly which subtypes are permitted, closing a hierarchy that would otherwise be open to the world. Together with pattern matching for switch and record patterns, they give Java something it historically lacked: algebraic data types, the same modeling tool that functional languages have used for decades, expressed in a way that fits Java's object-oriented roots. This article explains how both features work under the hood, what the compiler generates for you, where the sharp edges are, and how to combine them into domain models that are smaller, safer, and far easier to reason about. The examples use modern Java, and the ideas apply to any codebase running Java 17 or later, which by now means most production systems that have kept up with long-term support releases.
+
+![Sealed hierarchy tree with a locked parent node branching into three protected child nodes beside immutable data record cards with lock icons](/images/how-java-records-sealed-classes-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A record is an immutable data carrier whose fields, constructor, accessors, equals, hashCode, and toString are generated from a single header declaration, and a sealed class or interface is a type that explicitly lists its permitted subtypes, so the compiler knows every possible case and can check that your switches handle all of them.
+</Callout>
+
+## Why Java needed records
+
+To appreciate records, remember what the alternative looked like. A simple immutable point class in old Java required roughly fifty lines: two final fields, a constructor assigning them, two getters, an equals method with instanceof checks and casts, a hashCode method combining the fields, and a toString method formatting them. Multiply that by every data transfer object, configuration value, coordinate, money amount, and API response in a large system, and a significant fraction of the codebase was mechanical text that carried almost no information. Worse, the mechanical text was a source of bugs. Forget to include a new field in equals and two different objects compare as equal. Include a mutable field in hashCode and objects vanish inside hash-based collections. Write a toString that leaks a password field and the secret ends up in logs. The information content of the class was "a point is an x and a y," but the code said it five times in five places that all had to agree.
+
+Libraries filled the gap for years. Lombok generated the boilerplate with annotations, AutoValue generated immutable implementations from abstract classes, and Kotlin's data classes showed how pleasant the one-line version could be. But each solution had costs: annotation processing magic, generated code you could not easily step through, or a second language. The Java language designers wanted a built-in answer with a clear philosophy. That philosophy, articulated in the records design documents, is that a record is a transparent carrier for immutable data. Transparent means the state is fully described by the declaration; there is no hidden state. Immutable means the components cannot change after construction. The class is a named tuple with behavior attached, and the language, not a library, guarantees the semantics. That guarantee matters for the whole ecosystem: serialization libraries, frameworks, and the runtime itself can rely on knowing exactly what a record's components are, because the declaration is the complete description of its state.
+
+## Anatomy of a record
+
+A record declaration names its components in the header, and that header drives everything else:
+
+```java
+public record Point(double x, double y) {
+}
+```
+
+From that one line, the compiler generates a final class extending java.lang.Record, two private final fields, a public canonical constructor taking x and y in order, two public accessor methods named x() and y() — note, not getX() — and implementations of equals, hashCode, and toString based on both components. The accessors deliberately avoid the JavaBeans get prefix, because a record component is not a bean property with possible side effects; it is a direct, transparent read of state. Records are implicitly final, so they cannot be extended, and they cannot extend any other class, although they can implement interfaces. You cannot declare additional instance fields in a record body, because that would break transparency: all instance state must appear in the header. Static fields and methods are fine, as are instance methods that compute derived values from the components.
+
+The generated equals compares component by component, using the appropriate comparison for primitives and Objects.equals semantics for references, and it requires the other object to be the same record type. The generated hashCode combines the components in a way the specification deliberately leaves unspecified in detail, so you must not depend on exact hash values across versions. The generated toString produces a readable form like Point[x=1.0, y=2.0], which is excellent for logging and debugging. Crucially, you may override any of these generated members if you need custom behavior, and you may override an accessor too, although doing so to return something other than the stored component is strongly discouraged because it breaks the transparency contract that other code and libraries rely on.
+
+<Callout title="Records are not just shorter classes" tone="blue">
+The point of a record is not saving keystrokes; it is making a semantic commitment. By declaring a record you promise that the type is a transparent, immutable carrier whose entire state is listed in the header. The compiler, the runtime, serialization libraries, and pattern matching all build on that promise. If your type has hidden state, identity-based equality, or mutation, it is not a record, no matter how much boilerplate you would save.
+</Callout>
+
+## Constructors, validation, and defensive copying
+
+Real data carriers need validation. A record representing an email address should reject null and malformed values; a record representing a date range should reject an end before its start. Records support this through the compact constructor, a constructor declaration with no parameter list that runs before the fields are assigned. Inside it, you validate and normalize the parameters, and the compiler then assigns the possibly adjusted values to the fields automatically:
+
+```java
+import java.util.Objects;
+
+public record EmailAddress(String value) {
+    public EmailAddress {
+        Objects.requireNonNull(value, "value");
+        value = value.trim().toLowerCase();
+        if (!value.contains("@")) {
+            throw new IllegalArgumentException("Not an email address: " + value);
+        }
+    }
+}
+```
+
+The compact constructor is the idiomatic place for invariant enforcement because it cannot be bypassed: every construction path goes through the canonical constructor, and any additional constructors you declare must delegate to it. That gives records a property ordinary classes often lack — it is impossible to create an invalid instance through the public API. Normalization in the compact constructor, such as trimming strings or converting collections to unmodifiable copies, means the stored state is always in canonical form, which makes equality behave the way users expect.
+
+Defensive copying deserves special attention because records are only shallowly immutable. The fields are final, but if a component is a mutable object such as a list or an array, callers can still mutate its contents after construction, changing the record's effective state and corrupting its hash code. The standard remedy is to copy in the compact constructor and, for arrays, to copy again in an overridden accessor. For collections, storing an unmodifiable copy solves both directions at once:
+
+```java
+import java.util.List;
+
+public record Team(String name, List<String> members) {
+    public Team {
+        members = List.copyOf(members);
+    }
+}
+```
+
+List.copyOf rejects null elements and returns an unmodifiable list, so the record is now deeply safe with respect to that component. This pattern — validate, normalize, copy — in the compact constructor is the single most important habit for writing records that behave well in production.
+
+## What records can and cannot do
+
+Records can implement interfaces, declare static factory methods, define derived instance methods, be generic, be nested inside other types, and be local to a method, which is handy for grouping intermediate values inside an algorithm. A record can also implement a sealed interface, which is where the two halves of this article meet. What records cannot do is extend a class, be extended, declare extra instance fields, or have their components reassigned. They also cannot be abstract. These restrictions are features, not oversights: each one protects the transparency and immutability contract.
+
+It is worth contrasting records with the alternatives developers reach for. An enum is right when the set of instances is fixed and known at compile time. A regular class is right when identity matters, when state mutates, or when invariants involve hidden internal representation. A record is right when the type is fundamentally a bundle of values whose equality is determined by those values. The following table summarizes the decision:
+
+| Question | Record | Regular class | Enum |
+| --- | --- | --- | --- |
+| Equality based on component values? | Yes, generated | Only if you write it | Identity, one instance each |
+| Mutable state allowed? | No | Yes | Discouraged |
+| Hidden internal fields? | No | Yes | Yes |
+| Can be extended? | No, implicitly final | Yes, unless final | No |
+| Number of possible instances | Unlimited | Unlimited | Fixed list |
+| Boilerplate required | Almost none | Substantial | Minimal |
+| Best for | Data carriers, value objects | Entities, services, stateful objects | Fixed constants with behavior |
+
+A common migration path in older codebases is to convert data transfer objects, configuration holders, and simple value types to records first, because those conversions are mechanical and immediately delete large amounts of code. Frameworks have adapted: Jackson, Gson, and the Java serialization mechanism all understand records, and dependency injection and web frameworks increasingly accept them as request and response types. One caution is JPA entities, which require a no-argument constructor and mutable fields, so entities generally stay as classes while the data crossing API boundaries becomes records.
+
+## Why Java needed sealed classes
+
+Inheritance in Java was traditionally open by default. If you declared a public class Shape, anyone in any package could extend it, forever. That openness is valuable for frameworks and extension points, but it is actively harmful when you are modeling a closed set of alternatives. Consider a payment result, a compiler's abstract syntax tree, or the states of an order. In each case the domain says the possibilities are exactly these, and code that handles them should handle all of them and only them. With open inheritance, the compiler cannot verify completeness, so a switch over subtypes needs a default branch, and when someone later adds a new subtype, existing switches silently route it into the default instead of failing to compile and forcing a review. Bugs hide in that default branch.
+
+Before sealed classes, developers simulated closed hierarchies with package-private constructors, private constructors with nested subclasses, or enums with fields. Each workaround was fragile or limiting. Sealed classes make the closed set explicit, checkable, and visible in the declaration itself. The author of the hierarchy lists the permitted subtypes, and the compiler enforces that no other class may extend or implement the type. In return, the compiler gains complete knowledge of the hierarchy, which it uses to check exhaustiveness in pattern matching switches. That trade — giving up unlimited extensibility in exchange for compile-time completeness checking — is exactly right for domain modeling, where the alternatives are part of the design rather than an extension point for strangers.
+
+## Declaring a sealed hierarchy
+
+A sealed type uses the sealed modifier and a permits clause listing its direct subtypes. Each permitted subtype must itself be declared final, sealed, or non-sealed, which forces an explicit decision at every level about whether the hierarchy continues to branch, closes, or reopens:
+
+```java
+public sealed interface Shape permits Circle, Rectangle, Triangle {
+}
+
+public record Circle(double radius) implements Shape {
+}
+
+public record Rectangle(double width, double height) implements Shape {
+}
+
+public record Triangle(double base, double height) implements Shape {
+}
+```
+
+Records are implicitly final, so they satisfy the requirement automatically, which is one reason records and sealed interfaces pair so naturally: the sealed interface defines the closed set of alternatives, and each alternative is an immutable data carrier. A permitted subtype declared sealed continues the closed hierarchy one level deeper, which is useful for grouping. A subtype declared non-sealed reopens that branch to arbitrary extension, which is occasionally what you want — for example, a sealed hierarchy of built-in node types where one branch is intentionally open for plugins. The rules include some placement constraints: permitted subtypes must be in the same module as the sealed type, or the same package if the code is in the unnamed module, and the permits clause can be omitted when all permitted subtypes are declared in the same source file, in which case the compiler infers the list.
+
+<Callout title="Final, sealed, or non-sealed: choose deliberately" tone="amber">
+Every direct subtype of a sealed type must declare how it continues the hierarchy. Final closes the branch completely, sealed continues it under your control, and non-sealed reopens it to anyone. Records are final by nature, making them the default choice for leaf alternatives. Reach for non-sealed only when you genuinely intend that branch to be an extension point, because it gives up exhaustiveness guarantees below that point.
+</Callout>
+
+## Pattern matching: where the payoff lands
+
+Sealed hierarchies pay off when combined with pattern matching for switch, finalized in Java 21. Because the compiler knows every permitted subtype, a switch over a sealed type can be exhaustive without a default branch, and adding a new permitted subtype later turns every incomplete switch into a compile error — exactly the forcing function domain modeling needs. Record patterns, also finalized in Java 21, let you deconstruct a record's components directly in the case label, so handling code reads like a description of the data:
+
+```java
+static double area(Shape shape) {
+    return switch (shape) {
+        case Circle(double radius) -> Math.PI * radius * radius;
+        case Rectangle(double width, double height) -> width * height;
+        case Triangle(double base, double height) -> 0.5 * base * height;
+    };
+}
+```
+
+There is no default branch, no cast, and no getter call. If a Square alternative is added to the permits clause tomorrow, this method stops compiling until someone decides how a square's area is computed. Compare that with the visitor pattern, the classic object-oriented solution to the same problem, which required an interface, a visit method per alternative, and accept methods everywhere, and still could not stop a new subtype from breaking implementations at runtime. Pattern matching over sealed records delivers the same safety with a fraction of the code, and the logic for an operation lives in one readable place instead of being scattered across classes.
+
+Guards add another layer. A case can include a when clause to refine a pattern with a boolean condition, which lets you split handling by value as well as by type. Null handling is also explicit: a switch over a reference type historically threw NullPointerException on null input, but pattern matching switches let you write a case null branch and handle it deliberately. Together these features make the switch expression the natural home for operations over closed hierarchies: total, checked, and expressive.
+
+## Modeling a domain with both features together
+
+The combination shines brightest in domain modeling, where sealed interfaces describe the alternatives and records carry the data for each one. Consider the result of processing a payment in an e-commerce system. The outcome is not a boolean and not a nullable object with an error string; it is one of a few distinct situations, each with different data attached. A success has a transaction identifier and a receipt reference. A decline has a reason code and a message safe to show the customer. A pending outcome has a polling reference and a retry time. Modeling that as a sealed interface with three record implementations makes illegal states unrepresentable: there is no way to construct a success that also has a decline reason, and no way to forget to handle the pending case, because the compiler will not let the handling switch compile without it.
+
+```java
+import java.time.Instant;
+
+public sealed interface PaymentResult
+        permits PaymentResult.Success, PaymentResult.Declined, PaymentResult.Pending {
+
+    record Success(String transactionId, String receiptReference) implements PaymentResult {
+    }
+
+    record Declined(String reasonCode, String customerMessage) implements PaymentResult {
+    }
+
+    record Pending(String pollingReference, Instant retryAt) implements PaymentResult {
+    }
+}
+```
+
+Nesting the records inside the sealed interface keeps the whole model in one file and lets the permits clause be inferred. The same pattern models compiler syntax trees, protocol messages, configuration variants, game states, and API responses. It is the Java expression of a sum type, and experienced Java developers often describe the before-and-after as dramatic: code that previously relied on documentation and discipline to keep alternatives straight now relies on the type system, which never forgets.
+
+This style is the heart of data-oriented programming as the Java platform team describes it: model data as data, keep it immutable and transparent, separate the data from the operations that process it, and let pattern matching handle the dispatch. It contrasts with the classic object-oriented style where each class hides its state and exposes behavior through methods. Neither style is universally better. Entities with identity and lifecycle still suit classic classes. But for the large portion of most systems that moves, transforms, and validates structured data, the data-oriented style produces code that is shorter, more testable, and easier to change safely, because adding a case produces compiler errors at every site that must make a decision about it.
+
+## Under the hood: what the compiler and runtime do
+
+Records are not syntactic sugar that vanishes at compile time; they have real runtime support. A record class carries a Record attribute in its class file listing its components, and reflection exposes them through getRecordComponents, so frameworks can discover the components, their names, types, and annotations without guessing from fields or methods. The canonical constructor is a real constructor, and the accessors are real methods. The generated equals, hashCode, and toString are implemented through invokedynamic bootstrap methods in java.lang.runtime.ObjectMethods, which lets the runtime generate efficient implementations and, importantly, lets the exact algorithms evolve without breaking binary compatibility. Serialization treats records specially too: deserialization invokes the canonical constructor with the component values, so validation in your compact constructor runs even when an object is reconstructed from a stream, closing a classic hole where deserialization bypassed constructors and produced invalid objects.
+
+Sealed classes likewise have class-file support. The sealed type records its permitted subclasses in a PermittedSubclasses attribute, and the virtual machine enforces the restriction when classes are loaded, so the closed hierarchy is not merely a compile-time convention that bytecode tricks can ignore. Reflection can query whether a class is sealed and retrieve its permitted subclasses. This runtime backing is why the features compose so well with libraries: a JSON mapper can see that a type is sealed, enumerate its permitted subtypes, and deserialize polymorphically without fragile configuration, and a dependency injection framework can reason about the complete set of implementations.
+
+There is a performance angle as well, though it is modest. Records do not currently receive special allocation treatment, but their final fields and simple structure are friendly to just-in-time compiler optimizations, and value-based semantics align with the direction of Project Valhalla, which aims to bring value types to the platform. Developers should choose records for modeling clarity rather than speed, while noting that immutable data also simplifies concurrency: a record can be shared between threads without synchronization as long as its components are themselves immutable or safely copied, which removes a whole category of data-race bugs from concurrent code.
+
+## Common pitfalls and how to avoid them
+
+Several mistakes recur in early adoption. The first is using a record for something with identity. If two objects with the same field values are still different things — two bank accounts with the same balance, two users who happen to share a name — value equality is wrong, and a class is the right tool. The second is forgetting defensive copies for mutable components, especially arrays and collections, which quietly breaks immutability and hash-based collections. The third is overriding equals or an accessor to do something clever, which breaks the transparency contract that libraries and pattern matching assume. The fourth is stuffing behavior that needs hidden state into a record through static caches keyed by the record itself, which reintroduces the complexity records were meant to remove.
+
+On the sealed side, the common pitfall is sealing a hierarchy that is actually an extension point. If third parties are supposed to implement your interface, sealing it will break them, and the decision is hard to reverse once published. Seal the hierarchies you own completely, such as internal domain models and message types, and keep public extension interfaces open. Another pitfall is reaching for non-sealed casually; it reopens a branch and silently surrenders exhaustiveness below that point, so it should be a deliberate, documented choice. Finally, teams sometimes add a default branch to a switch over a sealed type out of habit. That default defeats the main benefit, because future subtypes will fall into it silently instead of producing compile errors. Leave the default out and let the compiler do its job.
+
+Versioning deserves a mention for library authors. Adding a component to a record changes its canonical constructor and breaks binary and source compatibility for callers, and adding a permitted subtype to a sealed hierarchy breaks exhaustive switches in client code. Both are honest breaking changes — the type really did change — but they mean records and sealed types in public APIs should be designed with evolution in mind. Where evolution is expected, some teams keep records internal and expose interfaces, or provide builder-style factory methods so construction sites have a stable surface.
+
+## Migrating existing code
+
+Migration works best incrementally. Start with leaf data types: data transfer objects, request and response payloads, coordinates, money, identifiers wrapped as types, and configuration values. These convert mechanically, delete the most boilerplate, and carry the least risk. Next, look for class hierarchies where the subclasses are all in your codebase and switches over them carry default branches that throw exceptions; those are sealed hierarchy candidates, and converting them usually reveals places where a case was genuinely unhandled. Introduce pattern matching switches as you go, replacing instanceof chains and casts, because the readability gain compounds.
+
+Tooling helps. Modern integrated development environments offer intentions to convert a class to a record and to replace instanceof chains with pattern matching switches, and static analysis tools flag records with mutable components that lack defensive copies. The main cultural shift is learning to ask, for each new type, whether it is data or behavior. If it is data with a fixed set of alternatives, the answer is a sealed interface and records. If it is data with unlimited values, the answer is a record. If it is a stateful entity or a service, the answer remains a class. Teams that internalize that one question find that a surprising amount of their design debate simply dissolves.
+
+## Frequently asked questions
+
+### Are Java records immutable?
+
+Records are shallowly immutable by construction: their component fields are private and final, there are no setters, and the class itself is final. Deep immutability depends on the components. If a component is a mutable list or array, its contents can still change unless you defensively copy it in the compact constructor, for example by storing an unmodifiable copy of a collection. With that habit in place, records are effectively deeply immutable and safe to share between threads.
+
+### Can a record extend a class or be extended?
+
+No on both counts. Every record implicitly extends java.lang.Record and is implicitly final, so it cannot extend another class and nothing can extend it. Records can implement interfaces, including sealed interfaces, which is how they participate in hierarchies. If you need inheritance of implementation, use composition: hold the shared data as a component record inside other records, or extract shared behavior into interface default methods.
+
+### What is the difference between sealed and final?
+
+Final closes a single class completely: it cannot be extended at all. Sealed closes a hierarchy at a chosen level: the sealed type lists exactly which direct subtypes are permitted, and each of those subtypes then declares itself final, sealed, or non-sealed. Final says no subtypes; sealed says only these subtypes, which lets the compiler know the complete set and check that switches over the type are exhaustive.
+
+### Do records work with frameworks like Jackson and Spring?
+
+Yes. Major serialization libraries read record components through reflection and construct records through their canonical constructor, and web frameworks accept records as request and response types. The main exception is JPA, whose entities need a no-argument constructor and mutable fields, so persistent entities usually remain regular classes while the data crossing boundaries becomes records. Always check your framework version, since record support arrived in specific releases.
+
+### When should I use a sealed interface instead of an enum?
+
+Use an enum when the alternatives are fixed constants with no varying data, such as days of the week or status codes that carry only fixed attributes. Use a sealed interface with record implementations when each alternative carries different data, such as a success with a transaction identifier versus a decline with a reason code, or when alternatives need distinct behavior and structure. Sealed hierarchies are enums generalized to carry data per case.
+
+## Conclusion
+
+Records and sealed classes fix two of Java's oldest ergonomic and modeling weaknesses, and they do so as a coherent pair. Records make immutable data carriers a one-line declaration with generated equality, hashing, and string representation, validation through the compact constructor, and a transparency contract the whole platform can rely on. Sealed classes close a hierarchy to an explicit list of permitted subtypes, giving the compiler complete knowledge of the alternatives. Pattern matching for switch and record patterns turn that knowledge into exhaustive, cast-free handling code that fails to compile when a new case is added and forgotten. The result is data-oriented programming in Java: illegal states become unrepresentable, boilerplate disappears, and design intent moves from documentation into the type system, where it is enforced on every build. For any team on a modern Java version, adopting these features for domain data is one of the highest-leverage improvements available.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy companions when you are writing, formatting, or comparing Java and other code:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy code into a clean, consistent, readable layout.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model code for your language of choice.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text in real time.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — shrink JavaScript files by removing unnecessary characters safely.
+- [Code Diff Checker](https://meridianparagon.com/code-diff-checker) — compare two versions of code and see exactly what changed line by line.
