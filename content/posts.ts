@@ -1,3 +1,13 @@
+import HowPacketSwitchingWorks from './posts/how-packet-switching-works.mdx';
+import HowNeuralNetworkTrainingUsesGpus from './posts/how-neural-network-training-uses-gpus.mdx';
+import HowPasskeysWebauthnWork from './posts/how-passkeys-webauthn-work.mdx';
+import HowEInkDisplaysWork from './posts/how-e-ink-displays-work.mdx';
+import HowEventDrivenArchitectureWorks from './posts/how-event-driven-architecture-works.mdx';
+import HowSupplyChainAttacksWork from './posts/how-supply-chain-attacks-work.mdx';
+import HowColumnarDatabasesWork from './posts/how-columnar-databases-work.mdx';
+import HowDronesNavigate from './posts/how-drones-navigate.mdx';
+import HowRustOwnershipBorrowingWork from './posts/how-rust-ownership-borrowing-work.mdx';
+import HowFederatedLearningWorks from './posts/how-federated-learning-works.mdx';
 import HowCompilersParseCodeAst from './posts/how-compilers-parse-code-ast.mdx';
 import HowEdgeComputingWorks from './posts/how-edge-computing-works.mdx';
 import HowDiffusionModelsWork from './posts/how-diffusion-models-work.mdx';
@@ -139,6 +149,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-packet-switching-works',
+    tags: ['packet switching','routing','networks','queues','internet'],
+    title: 'How Packet Switching Works: Routing, Queues, and Why the Internet Shares',
+    description: 'How packets, routing tables, queues, and statistical multiplexing let billions of devices share links efficiently, and where congestion, jitter, and bufferbloat come from.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-packet-switching-works.jpg', popular: 88, Content: HowPacketSwitchingWorks,
+  },
+  {
+    slug: 'how-neural-network-training-uses-gpus',
+    tags: ['gpu','neural networks','training','mixed precision','cuda'],
+    title: 'How Neural Network Training Uses GPUs: Matrices, Memory, and Mixed Precision',
+    description: 'Why training is mostly matrix multiplication, how tensor cores, memory bandwidth, mixed precision, and data parallelism decide how fast a model actually learns.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-neural-network-training-uses-gpus.jpg', popular: 87, Content: HowNeuralNetworkTrainingUsesGpus,
+  },
+  {
+    slug: 'how-passkeys-webauthn-work',
+    tags: ['passkeys','webauthn','authentication','phishing','fido2'],
+    title: 'How Passkeys and WebAuthn Work: Passwordless Login Without Phishing',
+    description: 'Public-key credentials bound to a website origin, attestation, synced passkeys, and why WebAuthn removes the shared secret that phishing depends on.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-passkeys-webauthn-work.jpg', popular: 86, Content: HowPasskeysWebauthnWork,
+  },
+  {
+    slug: 'how-e-ink-displays-work',
+    tags: ['e-ink','displays','e-readers','electrophoretic','low power'],
+    title: 'How E-Ink Displays Work: Electrophoretic Ink and the Paper-Like Screen',
+    description: 'Charged pigment particles in microcapsules, waveform driving, ghosting, color e-paper, and why a screen that only spends power when it changes feels like paper.',
+    category: 'Technology', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-e-ink-displays-work.jpg', popular: 85, Content: HowEInkDisplaysWork,
+  },
+  {
+    slug: 'how-event-driven-architecture-works',
+    tags: ['event-driven','kafka','microservices','eventual consistency','saga'],
+    title: 'How Event-Driven Architecture Works: Events, Brokers, and Eventual Consistency',
+    description: 'Events versus commands, brokers and consumer groups, delivery guarantees, the transactional outbox, sagas, and schema evolution in event-driven systems.',
+    category: 'Web Development', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-event-driven-architecture-works.jpg', popular: 84, Content: HowEventDrivenArchitectureWorks,
+  },
+  {
+    slug: 'how-supply-chain-attacks-work',
+    tags: ['supply chain','dependencies','sbom','sigstore','security'],
+    title: 'How Supply-Chain Attacks Work: Poisoned Dependencies and Build Compromise',
+    description: 'Typosquatting, dependency confusion, maintainer takeover, and build-system compromise, plus SBOMs, provenance, and reproducible builds as defenses.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-supply-chain-attacks-work.jpg', popular: 83, Content: HowSupplyChainAttacksWork,
+  },
+  {
+    slug: 'how-columnar-databases-work',
+    tags: ['columnar databases','analytics','compression','vectorization','olap'],
+    title: 'How Columnar Databases Work: Compression, Vectorization, and Analytical Speed',
+    description: 'Storing columns together enables extreme compression, late materialization, and vectorized execution, which is why analytical queries scan billions of rows fast.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-columnar-databases-work.jpg', popular: 82, Content: HowColumnarDatabasesWork,
+  },
+  {
+    slug: 'how-drones-navigate',
+    tags: ['drones','gps','imu','visual odometry','navigation'],
+    title: 'How Drones Navigate: GPS, Inertial Sensors, and Visual Odometry',
+    description: 'Sensor fusion across GPS, inertial measurement, barometers, magnetometers, and cameras, and how drones hold position when satellite signals fail.',
+    category: 'Technology', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-drones-navigate.jpg', popular: 81, Content: HowDronesNavigate,
+  },
+  {
+    slug: 'how-rust-ownership-borrowing-work',
+    tags: ['rust','ownership','borrowing','memory safety','lifetimes'],
+    title: 'How Rust Ownership and Borrowing Work: Memory Safety Without a Garbage Collector',
+    description: 'Ownership, moves, borrowing rules, lifetimes, and the borrow checker: how Rust guarantees memory safety at compile time with no runtime collector.',
+    category: 'Programming', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rust-ownership-borrowing-work.jpg', popular: 80, Content: HowRustOwnershipBorrowingWork,
+  },
+  {
+    slug: 'how-federated-learning-works',
+    tags: ['federated learning','privacy','machine learning','differential privacy'],
+    title: 'How Federated Learning Works: Training Models Without Moving the Data',
+    description: 'Federated averaging across phones and hospitals, non-IID data, secure aggregation, and differential privacy for learning without centralizing raw data.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-federated-learning-works.jpg', popular: 79, Content: HowFederatedLearningWorks,
+  },
   {
     slug: 'how-compilers-parse-code-ast',
     tags: ['compilers','parsing','ast','lexing','grammars'],
