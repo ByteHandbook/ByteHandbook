@@ -1,3 +1,13 @@
+import HowCpuCacheMemoryWorks from './posts/how-cpu-cache-memory-works.mdx';
+import HowFirewallsWork from './posts/how-firewalls-work.mdx';
+import HowTransformersAttentionWork from './posts/how-transformers-attention-work.mdx';
+import HowFingerprintSensorsWork from './posts/how-fingerprint-sensors-work.mdx';
+import HowAv1VideoCodecWorks from './posts/how-av1-video-codec-works.mdx';
+import HowDatabaseShardingWorks from './posts/how-database-sharding-works.mdx';
+import HowMatterSmartHomeWorks from './posts/how-matter-smart-home-works.mdx';
+import HowPhishingWorks from './posts/how-phishing-works.mdx';
+import HowCompilersOptimizeCode from './posts/how-compilers-optimize-code.mdx';
+import HowLidarSlamRobotsSee from './posts/how-lidar-slam-robots-see.mdx';
 import HowRaidDataRedundancyWorks from './posts/how-raid-data-redundancy-works.mdx';
 import HowSmartphoneCamerasComputePhotos from './posts/how-smartphone-cameras-compute-photos.mdx';
 import HowDnssecWorks from './posts/how-dnssec-works.mdx';
@@ -109,6 +119,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-cpu-cache-memory-works',
+    tags: ['cpu cache','memory hierarchy','l1 l2 l3','locality','performance'],
+    title: 'How CPU Cache Memory Works: L1, L2, L3, and the Memory Hierarchy',
+    description: 'How L1, L2, and L3 caches hide RAM latency: cache lines, locality, miss types, coherence, prefetching, and writing cache-friendly code.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cpu-cache-memory-works.jpg', popular: 69, Content: HowCpuCacheMemoryWorks,
+  },
+  {
+    slug: 'how-firewalls-work',
+    tags: ['firewall','network security','packet filtering','ngfw','zero trust'],
+    title: 'How Firewalls Work: Packet Filtering, Stateful Inspection, and Next-Generation Defense',
+    description: 'From packet filters to stateful inspection and next-generation firewalls: NAT, WAFs, TLS inspection, rule design, and honest limits.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-firewalls-work.jpg', popular: 68, Content: HowFirewallsWork,
+  },
+  {
+    slug: 'how-transformers-attention-work',
+    tags: ['transformers','attention','llm','deep learning','rope'],
+    title: 'How Transformers and Attention Work: Queries, Keys, Values, and Positional Encoding',
+    description: 'Queries, keys, and values explained: scaled dot-product and multi-head attention, positional encoding, KV cache, and FlashAttention.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-transformers-attention-work.jpg', popular: 67, Content: HowTransformersAttentionWork,
+  },
+  {
+    slug: 'how-fingerprint-sensors-work',
+    tags: ['fingerprint','biometrics','sensors','authentication','secure enclave'],
+    title: 'How Fingerprint Sensors Work: Optical, Capacitive, and Ultrasonic Biometrics',
+    description: 'Optical, capacitive, and ultrasonic fingerprint sensors compared: minutiae, templates, error rates, spoofing, and secure storage.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-fingerprint-sensors-work.jpg', popular: 66, Content: HowFingerprintSensorsWork,
+  },
+  {
+    slug: 'how-av1-video-codec-works',
+    tags: ['av1','video codec','streaming','compression','aomedia'],
+    title: 'How the AV1 Video Codec Works: Open Compression for the Streaming Era',
+    description: 'Inside AV1: superblocks, prediction, transforms, film grain synthesis, profiles, and how it compares with HEVC and VVC for streaming.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-av1-video-codec-works.jpg', popular: 65, Content: HowAv1VideoCodecWorks,
+  },
+  {
+    slug: 'how-database-sharding-works',
+    tags: ['sharding','databases','partitioning','scaling','consistent hashing'],
+    title: 'How Database Sharding Works: Partitioning Data Across Servers',
+    description: 'Shard keys, range and hash placement, consistent hashing, cross-shard queries, rebalancing, and when not to shard at all.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-database-sharding-works.jpg', popular: 64, Content: HowDatabaseShardingWorks,
+  },
+  {
+    slug: 'how-matter-smart-home-works',
+    tags: ['matter','smart home','thread','iot','local control'],
+    title: 'How Matter and Smart Home Protocols Work: Thread, Wi-Fi, and Local Control',
+    description: 'Matter explained: data model, fabrics, commissioning, Thread mesh, bridges, local control, and what to check before buying.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-matter-smart-home-works.jpg', popular: 63, Content: HowMatterSmartHomeWorks,
+  },
+  {
+    slug: 'how-phishing-works',
+    tags: ['phishing','social engineering','email security','dmarc','passkeys'],
+    title: 'How Phishing Works: Social Engineering, Spoofed Sites, and How to Spot Them',
+    description: 'The anatomy of phishing: spoofed domains, cloned login pages, AiTM proxies, smishing and quishing, and defenses that actually work.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-phishing-works.jpg', popular: 62, Content: HowPhishingWorks,
+  },
+  {
+    slug: 'how-compilers-optimize-code',
+    tags: ['compilers','optimization','inlining','ssa','performance'],
+    title: 'How Compilers Optimize Code: Inlining, Loop Transforms, and Dead Code Elimination',
+    description: 'Inlining, constant folding, dead code elimination, loop transforms, aliasing, LTO, and profile-guided optimization explained.',
+    category: 'Programming', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-compilers-optimize-code.jpg', popular: 61, Content: HowCompilersOptimizeCode,
+  },
+  {
+    slug: 'how-lidar-slam-robots-see',
+    tags: ['lidar','slam','robotics','mapping','sensor fusion'],
+    title: 'How Robots See: LiDAR, SLAM, and Mapping the World in 3D',
+    description: 'LiDAR point clouds, scan matching, pose graphs, loop closure, and sensor fusion: how robots map places while locating themselves.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-lidar-slam-robots-see.jpg', popular: 60, Content: HowLidarSlamRobotsSee,
+  },
   {
     slug: 'how-raid-data-redundancy-works',
     tags: ['raid','data redundancy','parity','storage','disk failure'],

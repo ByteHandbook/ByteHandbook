@@ -1,0 +1,164 @@
+import { Callout } from '@/components/Callout';
+
+## The codec built to end the royalty wars
+
+Every second of video you stream is a negotiation between quality and bandwidth. A raw 4K frame at 60 frames per second carries roughly 1.5 gigabytes of pixel data per second — far more than any home connection, phone radio, or data center link wants to move for a single viewer. Video codecs exist to shrink that torrent by factors of a hundred or more while convincing your eyes that almost nothing was lost. For three decades, the best tools for that job were patented standards — H.264, then HEVC (H.265) — controlled by patent pools whose licensing terms were expensive, fragmented, and, in HEVC's case, so contentious that much of the industry simply refused to adopt it on the web.
+
+AV1 is the industry's answer to that standoff. Released in 2018 by the Alliance for Open Media (AOMedia) — a consortium whose members include Google, Netflix, Amazon, Apple, Microsoft, Meta, Intel, NVIDIA, and dozens of others — AV1 is a royalty-free, open video coding format designed to beat HEVC and Google's VP9 on compression efficiency while being free for anyone to implement, ship, and stream. It is now the codec behind a large share of YouTube's high-resolution catalog, much of Netflix's streaming ladder, and a growing slice of video calls, game streaming, and social video. Understanding AV1 means understanding both a remarkable piece of compression engineering and a deliberate act of industrial strategy: the companies that pay the most for bandwidth decided to build the codec themselves and give it away.
+
+This article explains how AV1 actually works, from the block partitioning and prediction tools inside the bitstream to the entropy coder that squeezes out the last bits, then examines the practical trade-offs — encoding cost, hardware support, profiles, and where AV1 sits relative to HEVC and the newer VVC — that determine whether it is the right choice for a given streaming pipeline.
+
+![A video frame dissolving into compression blocks and reassembling across a television, phone, and laptop](/images/how-av1-video-codec-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+AV1 predicts each block of a frame from neighboring pixels and earlier frames, transforms and quantizes only the prediction error, and entropy-codes the result — using a much larger toolbox of prediction modes, block shapes, and filters than earlier codecs, so it typically delivers the same visual quality as VP9 or HEVC at roughly 20–30% lower bitrate, with no royalty obligations.
+</Callout>
+
+## Why a new codec was needed
+
+To see why AV1 exists, it helps to recall the licensing history it reacted against. H.264 (AVC), standardized in 2003, was a triumph: efficient, hardware-supported everywhere, and licensed through a single patent pool with predictable terms. Its successor, HEVC, roughly halved bitrates again for the same quality, but its patent landscape fractured into multiple pools with overlapping claims and terms that many implementers considered unreasonable, especially for free, browser-based distribution where per-unit royalties make no sense. The result was a split world: HEVC thrived in broadcast, Blu-ray, and Apple devices, while the open web stuck with H.264 and Google's royalty-free VP8 and VP9.
+
+Google had already shown the alternative path. After acquiring On2 Technologies in 2010, it released VP8, then VP9 in 2013, which powered YouTube's 4K streaming and matched HEVC-class efficiency. But a codec controlled by one company, however open its license, made competitors nervous. In 2015, seven companies formed the Alliance for Open Media to pool their research — Google's VP10 work, Mozilla and Xiph's Daala, Cisco's Thor — into a single next-generation format with a royalty-free patent license from every member. Three years later, AV1 1.0 was frozen. The design goal was explicit: at least 30% better compression than VP9 at the same quality, decodable in software on contemporary devices, and implementable in hardware without licensing friction.
+
+That last constraint shaped the engineering. AV1 is not the most exotic codec that could have been built; it is the most efficient codec that could be built while remaining practical to decode on phones and TVs and defensible as genuinely royalty-free. Every tool in the specification passed through that filter.
+
+## The basic shape of video compression
+
+AV1 belongs to the block-based hybrid coding family that has dominated video since the 1990s. The recipe has five ingredients, and AV1's advances are refinements of each:
+
+1. **Partitioning.** Each frame is divided into blocks, and the encoder decides how finely to split each region based on its complexity.
+2. **Prediction.** Each block is predicted either from already-decoded neighbors in the same frame (intra prediction) or from blocks in previously decoded frames (inter prediction, i.e., motion compensation). Only the difference — the residual — needs to be sent.
+3. **Transform.** The residual is converted from pixels into frequency coefficients with a discrete transform, concentrating energy into a few large values.
+4. **Quantization.** Coefficients are divided by a step size and rounded, discarding fine detail the eye is unlikely to miss. This is where loss actually happens, and where the bitrate knob lives.
+5. **Entropy coding.** The quantized coefficients, motion vectors, and mode decisions are compressed losslessly with an arithmetic coder driven by adaptive probability models.
+
+A decoder reverses the process exactly: it reads the same decisions, rebuilds the same predictions, adds the decoded residual, applies in-loop filters to clean up artifacts, and displays the frame. Because encoder and decoder must stay in perfect sync, the specification defines the decoder bit-exactly, while encoders are free to search as cleverly — or as slowly — as they like. That asymmetry is why AV1 encoding can be enormously expensive while decoding stays manageable, a theme that returns throughout this article.
+
+## Partitioning: superblocks and recursive splitting
+
+Where H.264 used 16×16 macroblocks and HEVC introduced coding tree units up to 64×64, AV1 starts with superblocks of 128×128 or 64×64 pixels. Each superblock is recursively partitioned: it can stay whole, split into halves, quarters, and — unlike HEVC's strict quadtree — into a rich set of rectangular and even T-shaped partitions. AV1 allows ten partition types, including 4:1 and 1:4 rectangles, so a long horizontal edge, a thin vertical structure, or an L-shaped region of similar texture can be coded as a few well-fitting blocks instead of many ill-fitting squares. Partitioning can recurse down to 4×4 blocks, giving the encoder a canvas that ranges from one giant block for a clear sky to a mosaic of tiny blocks for a crowd scene.
+
+This flexibility matters because prediction quality depends on block shape. A block that aligns with an object's boundary predicts well; a block straddling two differently moving objects predicts badly and leaves a large residual. Finer, more varied partitions let the encoder trace the geometry of the scene more faithfully, at the cost of more mode signaling and a vastly larger search space. Much of an AV1 encoder's runtime is spent exploring partition trees and deciding, via rate-distortion optimization, whether each split earns its bits.
+
+Chroma — the color-difference planes — adds another dimension. AV1 supports 4:4:4, 4:2:2, and 4:2:0 chroma subsampling depending on profile, plus monochrome. Most streaming uses 4:2:0, storing color at quarter resolution because human vision is far more sensitive to brightness than to color detail. AV1 also supports 8-, 10-, and 12-bit samples; 10-bit is the workhorse for HDR, reducing banding in gradients such as skies and shadows.
+
+## Intra prediction: guessing from neighbors
+
+For the first frame of a scene, and for regions where motion prediction fails, AV1 predicts a block from the already-decoded pixels above and to its left. Classic codecs offered a handful of directional modes — extrapolate pixels downward, rightward, or diagonally — plus a flat DC mode. AV1 expands this dramatically:
+
+- **Directional modes** increase to 56 angles, with fine-grained angle deltas, so edges at almost any orientation can be extrapolated cleanly.
+- **Smooth modes** blend predictions from the top and left edges with smooth weightings, ideal for gradients.
+- **Paeth prediction**, borrowed from PNG, picks per-pixel whichever neighbor best continues the local gradient.
+- **Chroma-from-luma (CfL)** predicts color blocks from the decoded brightness of the same block, exploiting the strong correlation between luma and chroma — a tool inherited from Daala that is especially effective on colorful, detailed content.
+- **Recursive intra prediction and intra block copy** allow a block to copy pixels from elsewhere in the same frame, which is powerful for screen content: repeated text glyphs, icons, and window elements can be referenced rather than re-encoded.
+- **Palette modes** encode a block as a small set of colors plus an index map, again aimed at screen content and graphics where a few flat colors dominate.
+
+The encoder tries candidate modes, measures the residual energy and signaling cost of each, and keeps the winner. The decoder simply executes the signaled mode. More modes mean better predictions and smaller residuals, but also more bits spent signaling choices and more encoder search — the eternal codec trade-off, pushed further in AV1 than in any predecessor.
+
+## Inter prediction: motion, warped and compounded
+
+Most frames in a video resemble their predecessors, so inter prediction does the heavy lifting. For each block, the encoder searches reference frames for a similar block and signals a motion vector describing the displacement. AV1 keeps up to seven reference frames in its decoded picture buffer, selected from a set of reference types (last, last2, last3, golden, backward reference, alternate reference, and so on), which lets it reach back to a clean keyframe or forward to a future frame in bidirectional structures.
+
+Several AV1 tools make motion compensation far more expressive than a simple block copy:
+
+- **Compound prediction** averages predictions from two references, canceling noise and handling fades and occlusions.
+- **Warped motion** applies an affine transform — rotation, zoom, shear — to a reference block, so camera pans with perspective, rotating objects, and scaling are predicted with a handful of parameters instead of many independent vectors.
+- **Overlapped block motion compensation (OBMC)** blends predictions from neighboring blocks at the edges, softening block boundaries.
+- **Sub-pixel motion vectors** with eighth-pixel precision and switchable interpolation filters (regular, smooth, sharp) let the encoder match motion to a fraction of a pixel and tune how much the reference is blurred in the process.
+- **Motion vector prediction** from spatial and temporal neighbors means vectors themselves cost few bits, since neighboring blocks usually move together.
+
+Frame types tie this together. Keyframes are intra-only and reset the stream. Inter frames reference the past (and, in display order, sometimes the future). AV1 also supports scalable structures through temporal and spatial layers, and a particularly useful trick: **show-existing-frame** and alternate-reference frames, which are decoded but not displayed, serving as high-quality references — often temporally filtered versions of several frames blended together to remove noise. Netflix and YouTube encoders lean heavily on such structures, spending bits on invisible reference frames to make every visible frame cheaper.
+
+<Callout title="Why encoding is so much harder than decoding" tone="blue">
+A decoder follows instructions: read the partition, apply the signaled prediction, add the residual. An encoder must *choose* among astronomical combinations of partitions, modes, motion vectors, and references, scoring each by rate-distortion cost — bits spent versus quality gained. AV1's enlarged toolbox multiplies those combinations, which is why a high-quality AV1 encode can run hundreds of times slower than real time while a phone still decodes it smoothly. Encoder speed presets exist precisely to trade that search depth for practicality.
+</Callout>
+
+## Transforms, quantization, and the residual
+
+Once prediction leaves a residual block, AV1 transforms it. Where older codecs relied almost exclusively on integer approximations of the discrete cosine transform (DCT), AV1 offers a family: DCT, asymmetric DST, identity (no transform), and flipped variants, in sizes from 4×4 up to 64×64, including rectangles. The encoder picks the transform whose basis functions best match the residual's structure — directional residuals from intra prediction, for example, often suit the DST, which assumes the error grows away from the prediction edge. Larger transforms compact smooth residuals into very few coefficients; smaller ones localize detail.
+
+Quantization then divides coefficients by a step size derived from a quantizer index (0–255 in AV1, finer-grained than HEVC's 0–51 QP scale) and rounds. Small coefficients become zero — that is the loss, and also the savings, since zeros are nearly free to code. AV1 adds perceptual tools around this step: quantization matrices that weight frequencies by visual sensitivity, adaptive quantization that spends more bits on flat areas where artifacts are visible and fewer on busy textures that mask them, and segment-based adjustment so different regions of a frame can use different quantizers.
+
+A crucial AV1 detail is that transform block size is decoupled from prediction block size. A large predicted block can carry several smaller transforms, or vice versa, letting the encoder match each stage to the local signal instead of forcing one geometry on both.
+
+## Entropy coding: the multi-symbol arithmetic coder
+
+The final stage compresses the stream of decisions and coefficients losslessly. AV1 uses a multi-symbol arithmetic coder descended from Daala's range coder, with probability models that adapt as symbols are coded and contexts that depend on neighboring blocks, position within the block, and coefficient magnitude. Coefficients are coded with a sophisticated scheme: significance maps, sign bits, and levels, using context modeling that exploits the tendency of large coefficients to cluster near the DC corner. The result approaches the theoretical entropy of the symbol stream closely — typically a few percent better than the CABAC coder in HEVC, which itself was a major advance over earlier variable-length codes.
+
+Entropy coding sounds like a footnote, but at streaming scale a few percent is real money: for a service delivering billions of hours, every percentage point of bitrate is bandwidth, storage, and carbon. AV1's gains come from dozens of such improvements compounding — better partitions, better prediction, better transforms, better probability models — rather than any single breakthrough.
+
+## In-loop filtering and film grain synthesis
+
+Decoded frames become references for future prediction, so cleaning them up pays twice: the viewer sees a better picture, and later frames predict from a cleaner source. AV1 applies a chain of in-loop filters:
+
+- **Deblocking** smooths artificial edges at block boundaries, with strength adapted to quantizer and edge type.
+- **CDEF (Constrained Directional Enhancement Filter)** detects local edge direction and applies a directional smoothing that removes ringing artifacts while preserving real edges — a Daala inheritance and one of AV1's signature tools.
+- **Loop restoration**, using Wiener filters and self-guided projection filters whose parameters are signaled per region, attempts to invert some of the blur and noise quantization introduced, guided by the original frame at the encoder.
+
+Then there is **film grain synthesis**, arguably AV1's most elegant idea. Film grain — the random texture in movies and many shows — is nearly incompressible noise: encoders traditionally burn enormous bitrate trying to reproduce grain exactly, or smooth it away and lose the cinematic look. AV1 instead lets the encoder analyze the grain, remove it before encoding, and transmit a compact parametric model of its statistics. The decoder synthesizes fresh, perceptually equivalent grain and adds it back. The viewer sees the intended texture; the bitstream never pays to transmit randomness. For catalogs of grainy film content, this alone can save a substantial fraction of bitrate.
+
+## Profiles, levels, and what "AV1 support" means
+
+AV1 defines three profiles. **Main** covers 8- and 10-bit 4:2:0 and monochrome — the streaming mainstream. **High** adds 4:4:4 and higher throughput for professional and screen content. **Professional** adds 12-bit and 4:2:2. Levels cap resolution, frame rate, and bitrate so a decoder can advertise exactly what it handles. Containers matter too: AV1 travels in MP4 (the `av01` codec string), WebM, and Matroska, with HDR metadata carried for PQ and HLG content, and it is supported in WebRTC for real-time calls, where its screen-content tools shine.
+
+Hardware support followed the usual S-curve. Early AV1 was software-decoded — dav1d, the fast open-source decoder from VideoLAN and FFmpeg contributors, made that viable on phones and browsers — while encoding was confined to data centers. Since roughly 2020–2022, hardware decode has spread through TVs, phones, GPUs, and set-top chips, and hardware encode has arrived in consumer GPUs and recent mobile silicon. That asymmetry explains AV1's deployment pattern: perfect for video-on-demand, where a title is encoded once and watched millions of times, and progressively viable for live and interactive uses as encoders — both hardware and fast software presets like SVT-AV1 — improve.
+
+## AV1 versus HEVC and VVC
+
+Measured at equivalent perceptual quality, AV1 typically saves about 20–30% bitrate over VP9 and HEVC on typical streaming content, with larger gains on high-resolution, high-quality encodes and smaller gains at very low bitrates or with fast encoder presets. The cost is encoding complexity: a thorough AV1 encode can be an order of magnitude slower than HEVC at similar settings, though modern encoders (SVT-AV1, libaom with tuned presets, and hardware encoders) have narrowed the practical gap considerably.
+
+VVC (H.266), finalized in 2020 by the MPEG/ITU process, pushes compression further still — roughly another 30–50% over HEVC in many tests — but returns to the patent-pool licensing model whose friction motivated AV1. The industry thus faces a familiar fork: VVC for broadcast and premium niches where licensing is manageable, AV1 for the open web and royalty-sensitive distribution. AOMedia is meanwhile developing AV2, targeting another generation of gains. The pattern to notice is that codec adoption is decided as much by licensing, hardware ecosystems, and encoding economics as by laboratory compression numbers.
+
+| Codec | Finalized | Licensing | Typical efficiency vs H.264 | Main strongholds |
+| --- | --- | --- | --- | --- |
+| H.264 (AVC) | 2003 | Single patent pool | Baseline | Universal fallback, cameras, calls |
+| VP9 | 2013 | Royalty-free (Google) | ~40–50% saving | YouTube, WebM, browsers |
+| HEVC (H.265) | 2013 | Multiple patent pools | ~50% saving | Broadcast, Blu-ray, Apple devices |
+| AV1 | 2018 | Royalty-free (AOMedia) | ~60–65% saving | YouTube, Netflix, web, calls |
+| VVC (H.266) | 2020 | Patent pools | ~65–75% saving | Broadcast trials, premium niches |
+
+The percentages are rules of thumb for well-tuned encodes of typical content; real results vary with source material, resolution, encoder, and quality metric. The ordering, however, is robust, and it explains why services with enormous bandwidth bills were AV1's earliest and most committed adopters.
+
+## How a streaming service actually uses AV1
+
+In production, AV1 rarely replaces other codecs outright; it joins an encoding ladder. A service ingests a master file, analyzes its complexity, and produces multiple renditions — resolutions and bitrates — in several codecs. Clients negotiate based on device capability: a modern TV or phone that hardware-decodes AV1 gets the AV1 ladder and its lower bitrates; an older device falls back to VP9, HEVC, or H.264. Per-title and per-scene encoding adjust the ladder to the content, so an animated film and a grainy action movie at the same resolution get very different bitrates. AV1's film grain synthesis and strong low-bitrate performance make it especially valuable at the top of the ladder (4K HDR, where absolute savings are largest) and increasingly at the bottom, where every kilobit decides whether a viewer on a weak connection sees a watchable picture.
+
+The economics are a calculation: AV1 encoding costs more compute per title, sometimes much more, but distribution savings repeat for every view. For popular catalog content the trade is overwhelmingly favorable; for a video watched three times, it may never pay back, which is why platforms triage encoding effort by expected popularity. This is also why AV1 adoption is led by the largest platforms and hardware vendors rather than by individual creators, for whom upload-time transcoding by the platform absorbs the cost invisibly.
+
+For creators and small publishers, the practical route is usually indirect: upload high-quality masters to platforms that transcode to AV1, or use hardware encoders and fast presets for local files. Tools from MeridianParagon can help inspect and prepare video before encoding, but the codec decision itself should be driven by audience device support and whether the content will be watched enough to justify the encode.
+
+## Limits and open questions
+
+AV1 is not magic. Its software encoding remains heavy for live workflows, though real-time AV1 is now feasible with tuned encoders and hardware. Its toolset complexity makes encoder tuning an art: the same specification yields mediocre results from a rushed preset and excellent results from a careful one, so "AV1 quality" is really "this encoder, at this speed, on this content." Patent risk, while mitigated by the AOMedia license and defensive arrangements, has not vanished entirely — a small number of parties have asserted AV1-related patents, and the industry watches those disputes. And AV1's very success raises the stakes for AV2: each generation must justify new hardware, and the gains must be large enough to matter after AV1's already-strong baseline.
+
+None of that changes the central fact. AV1 proved that a royalty-free codec, built collaboratively by the companies that operate the internet's largest video services, could match and beat the patented state of the art and ship in billions of devices. For viewers, that means sharper video on the same connection. For the open web, it means the most important media format of the streaming era belongs to everyone.
+
+## Frequently asked questions
+
+### Is AV1 really free to use?
+
+Yes. AV1 is published by the Alliance for Open Media under a royalty-free patent license: implementers and distributors do not pay per-unit or per-stream royalties to AOMedia members for using the format. That is the central difference from HEVC and VVC, whose patent pools charge licensing fees. As with any standard, unrelated third-party patent claims are a theoretical possibility, but the royalty-free commitment from the major contributors is what enabled browsers, TVs, and streaming services to adopt AV1 without licensing negotiations.
+
+### How much bandwidth does AV1 save compared with H.264?
+
+For typical streaming content encoded carefully, AV1 often delivers equivalent visual quality at roughly 40–60% lower bitrate than H.264, and about 20–30% lower than VP9 or HEVC. Savings are largest at high resolutions and high quality targets, and smaller for very low bitrates, noisy sources, or fast encoder presets. Exact numbers depend heavily on the encoder and content, so treat any single percentage as a rule of thumb rather than a guarantee.
+
+### Why does encoding AV1 take so long?
+
+The encoder must search an enormous space of choices — block partitions, prediction modes, motion vectors, reference frames, transforms — and score each by the trade-off between bits spent and quality gained. AV1's toolbox is much larger than earlier codecs', so thorough searches are slow. Decoders face no such search; they simply execute the chosen instructions, which is why phones decode AV1 easily while high-quality encoding is usually done in data centers or with hardware encoders.
+
+### Which devices can play AV1 video?
+
+Modern smart TVs, recent Android phones, current-generation GPUs, and all major web browsers support AV1 playback, increasingly with dedicated hardware decoding that uses little battery. Older devices may decode AV1 in software at lower resolutions or fall back to another codec such as VP9, HEVC, or H.264. Streaming services handle this automatically by offering multiple codec ladders and letting each device pick the best it supports.
+
+### Should I encode my own videos in AV1?
+
+If you publish to a large platform, upload the highest-quality master you can and let the platform transcode; it will produce AV1 renditions where worthwhile. For files you distribute yourself, AV1 makes sense when the audience's devices support it and the content will be watched enough to justify slower encoding — for example, a downloadable course or a frequently streamed catalog. For quick sharing or maximum compatibility, H.264 remains the safest single choice.
+
+## Free tools to try
+
+- [Video Resizer](https://meridianparagon.com/video-resizer) — Resize a video to the exact dimensions your platform or device needs.
+- [Video Compressor](https://meridianparagon.com/video-compressor) — Shrink a video file while keeping it looking sharp.
+- [Video Converter](https://meridianparagon.com/video-converter) — Convert video between common formats for playback anywhere.
+- [Video Info](https://meridianparagon.com/video-info) — Inspect a video's codec, resolution, bitrate, and duration.
+- [Video Metadata](https://meridianparagon.com/video-metadata) — View and check the metadata stored inside a video file.
