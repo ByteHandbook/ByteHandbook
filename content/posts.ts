@@ -1,3 +1,13 @@
+import HowErrorCorrectingCodesWork from './posts/how-error-correcting-codes-work.mdx';
+import HowMessageQueuesWork from './posts/how-message-queues-work.mdx';
+import HowGenerativeAdversarialNetworksWork from './posts/how-generative-adversarial-networks-work.mdx';
+import HowOledDisplaysWork from './posts/how-oled-displays-work.mdx';
+import HowServerlessComputingWorks from './posts/how-serverless-computing-works.mdx';
+import HowRansomwareWorks from './posts/how-ransomware-works.mdx';
+import HowGraphDatabasesWork from './posts/how-graph-databases-work.mdx';
+import HowDigitalTwinsWork from './posts/how-digital-twins-work.mdx';
+import HowTypeSystemsWork from './posts/how-type-systems-work.mdx';
+import HowBrainComputerInterfacesWork from './posts/how-brain-computer-interfaces-work.mdx';
 import HowCpuCacheMemoryWorks from './posts/how-cpu-cache-memory-works.mdx';
 import HowFirewallsWork from './posts/how-firewalls-work.mdx';
 import HowTransformersAttentionWork from './posts/how-transformers-attention-work.mdx';
@@ -119,6 +129,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-error-correcting-codes-work',
+    tags: ['error correction','hamming code','reed-solomon','ldpc','information theory'],
+    title: 'How Error-Correcting Codes Work: Hamming, Reed-Solomon, and Data That Heals Itself',
+    description: 'Parity, Hamming codes, Reed-Solomon, interleaving, turbo, LDPC, and polar codes: how redundant bits let data survive noise and damage.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-error-correcting-codes-work.jpg', popular: 79, Content: HowErrorCorrectingCodesWork,
+  },
+  {
+    slug: 'how-message-queues-work',
+    tags: ['message queues','kafka','rabbitmq','distributed systems','event streaming'],
+    title: 'How Message Queues Work: Kafka, RabbitMQ, and Decoupling Systems That Scale',
+    description: 'Producers, brokers, and consumers explained: delivery guarantees, ordering, backpressure, dead-letter queues, and Kafka versus RabbitMQ.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-message-queues-work.jpg', popular: 78, Content: HowMessageQueuesWork,
+  },
+  {
+    slug: 'how-generative-adversarial-networks-work',
+    tags: ['gan','generative ai','deep learning','stylegan','mode collapse'],
+    title: 'How Generative Adversarial Networks Work: The Forger, the Detective, and the Training Game',
+    description: 'Generator versus discriminator: latent space, the minimax training game, mode collapse, StyleGAN, evaluation, and GANs versus diffusion.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-generative-adversarial-networks-work.jpg', popular: 77, Content: HowGenerativeAdversarialNetworksWork,
+  },
+  {
+    slug: 'how-oled-displays-work',
+    tags: ['oled','displays','qd-oled','burn-in','microled'],
+    title: 'How OLED Displays Work: Self-Lit Pixels, Perfect Blacks, and the Burn-In Trade-Off',
+    description: 'Self-lit pixels explained: electroluminescence, RGB versus WOLED versus QD-OLED, perfect blacks, brightness limits, and burn-in physics.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-oled-displays-work.jpg', popular: 76, Content: HowOledDisplaysWork,
+  },
+  {
+    slug: 'how-serverless-computing-works',
+    tags: ['serverless','faas','cold starts','cloud','aws lambda'],
+    title: 'How Serverless Computing Works: Functions, Cold Starts, and Paying Only for Execution',
+    description: 'Functions as a service explained: invocation anatomy, sandbox isolation, cold starts, scaling, pay-per-execution economics, and limits.',
+    category: 'Web Development', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-serverless-computing-works.jpg', popular: 75, Content: HowServerlessComputingWorks,
+  },
+  {
+    slug: 'how-ransomware-works',
+    tags: ['ransomware','cybersecurity','backups','incident response','extortion'],
+    title: 'How Ransomware Works: Encryption as Extortion and the Defenses That Actually Hold',
+    description: 'Ransomware-as-a-service and double extortion explained defensively: immutable backups, MFA, segmentation, EDR, and incident response.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ransomware-works.jpg', popular: 74, Content: HowRansomwareWorks,
+  },
+  {
+    slug: 'how-graph-databases-work',
+    tags: ['graph databases','cypher','traversal','property graph','rdf'],
+    title: 'How Graph Databases Work: Nodes, Edges, and Queries That Follow Relationships',
+    description: 'Nodes, edges, and index-free adjacency: property graphs versus RDF, Cypher and Gremlin, supernodes, scaling, and honest limits.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-graph-databases-work.jpg', popular: 73, Content: HowGraphDatabasesWork,
+  },
+  {
+    slug: 'how-digital-twins-work',
+    tags: ['digital twins','iot','simulation','industry 4.0','edge computing'],
+    title: 'How Digital Twins Work: Live Virtual Copies of Machines, Buildings, and Cities',
+    description: 'Live virtual copies explained: sensing, connectivity, state, hybrid models, synchronization, applications, security, and failure modes.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-digital-twins-work.jpg', popular: 72, Content: HowDigitalTwinsWork,
+  },
+  {
+    slug: 'how-type-systems-work',
+    tags: ['type systems','static typing','typescript','generics','programming languages'],
+    title: 'How Type Systems Work: Static, Dynamic, and the Errors Caught Before Runtime',
+    description: 'Static versus dynamic typing, inference, generics, soundness, gradual typing, and which errors types catch before your code runs.',
+    category: 'Programming', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-type-systems-work.jpg', popular: 71, Content: HowTypeSystemsWork,
+  },
+  {
+    slug: 'how-brain-computer-interfaces-work',
+    tags: ['brain-computer interface','bci','neuralink','eeg','neurotechnology'],
+    title: 'How Brain-Computer Interfaces Work: Reading Neural Signals and Turning Thought Into Action',
+    description: 'EEG to implanted arrays: neural signal decoding, motor cortex prosthetics, speech BCIs, bandwidth limits, safety, and ethics.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-brain-computer-interfaces-work.jpg', popular: 70, Content: HowBrainComputerInterfacesWork,
+  },
   {
     slug: 'how-cpu-cache-memory-works',
     tags: ['cpu cache','memory hierarchy','l1 l2 l3','locality','performance'],
