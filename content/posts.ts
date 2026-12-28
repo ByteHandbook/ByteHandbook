@@ -1,3 +1,13 @@
+import HowGpusScheduleWarps from './posts/how-gpus-schedule-warps.mdx';
+import HowNfcAndContactlessPaymentsWork from './posts/how-nfc-and-contactless-payments-work.mdx';
+import HowSpeculativeDecodingWorks from './posts/how-speculative-decoding-works.mdx';
+import HowLaserEyeSurgeryLasikWorks from './posts/how-laser-eye-surgery-lasik-works.mdx';
+import HowWebgpuWorks from './posts/how-webgpu-works.mdx';
+import HowPasswordSprayingWorks from './posts/how-password-spraying-works.mdx';
+import HowHyperloglogWorks from './posts/how-hyperloglog-works.mdx';
+import HowContainerShipsAreLoaded from './posts/how-container-ships-are-loaded.mdx';
+import HowHaskellLazyEvaluationWorks from './posts/how-haskell-lazy-evaluation-works.mdx';
+import HowEmbodiedAiLearns from './posts/how-embodied-ai-learns.mdx';
 import HowNvmeAndPcieLanesWork from './posts/how-nvme-and-pcie-lanes-work.mdx';
 import HowLoraAndLorawanWork from './posts/how-lora-and-lorawan-work.mdx';
 import HowChainOfThoughtReasoningModelsWork from './posts/how-chain-of-thought-reasoning-models-work.mdx';
@@ -219,6 +229,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-gpus-schedule-warps',
+    tags: ['gpu architecture', 'parallel computing', 'cuda', 'computer architecture'],
+    title: 'How GPUs Schedule Warps: SIMT, Divergence, and Latency Hiding',
+    description: 'How GPUs group threads into warps and schedule them cycle by cycle to hide memory latency, and why divergence, occupancy, and coalescing decide real performance.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-gpus-schedule-warps.jpg', popular: 92, Content: HowGpusScheduleWarps,
+  },
+  {
+    slug: 'how-nfc-and-contactless-payments-work',
+    tags: ['nfc', 'contactless payments', 'tokenization', 'mobile wallets'],
+    title: 'How NFC and Contactless Payments Work: Tap, Tokenize, and Pay',
+    description: 'Inside the half-second tap: NFC physics, the EMV contactless conversation, tokenization, secure elements, and how authorization and settlement move money after the beep.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-nfc-and-contactless-payments-work.jpg', popular: 90, Content: HowNfcAndContactlessPaymentsWork,
+  },
+  {
+    slug: 'how-speculative-decoding-works',
+    tags: ['speculative decoding', 'llm inference', 'draft models', 'transformers'],
+    title: 'How Speculative Decoding Works: Draft Models and Faster LLM Inference',
+    description: 'Draft models, rejection sampling and tree attention: how speculative decoding speeds up LLM inference without changing the output distribution.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-speculative-decoding-works.jpg', popular: 91, Content: HowSpeculativeDecodingWorks,
+  },
+  {
+    slug: 'how-laser-eye-surgery-lasik-works',
+    tags: ['lasik', 'laser eye surgery', 'excimer laser', 'ophthalmology'],
+    title: 'How Laser Eye Surgery (LASIK) Works: Reshaping the Cornea with Light',
+    description: 'Excimer photoablation, femtosecond flaps and wavefront mapping: how LASIK reshapes the cornea to correct refractive errors.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-laser-eye-surgery-lasik-works.jpg', popular: 89, Content: HowLaserEyeSurgeryLasikWorks,
+  },
+  {
+    slug: 'how-webgpu-works',
+    tags: ['webgpu', 'gpu', 'web development', 'compute shaders'],
+    title: 'How WebGPU Works: Modern Graphics and Compute in the Browser',
+    description: 'Adapters, devices, WGSL shaders, explicit pipelines and compute passes: how WebGPU brings modern Vulkan, Metal and Direct3D 12 style GPU programming to the browser.',
+    category: 'Web Development', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-webgpu-works.jpg', popular: 93, Content: HowWebgpuWorks,
+  },
+  {
+    slug: 'how-password-spraying-works',
+    tags: ['password spraying', 'passwords', 'account security', 'cybersecurity'],
+    title: 'How Password Spraying Works: Low-and-Slow Attacks and How to Stop Them',
+    description: 'Why trying a few common passwords slowly across many accounts defeats lockouts, how defenders detect the pattern, and which controls actually stop it.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-password-spraying-works.jpg', popular: 91, Content: HowPasswordSprayingWorks,
+  },
+  {
+    slug: 'how-hyperloglog-works',
+    tags: ['hyperloglog', 'cardinality estimation', 'probabilistic data structures', 'data engineering'],
+    title: 'How HyperLogLog Works: Counting Billions of Distinct Items in Kilobytes',
+    description: 'How HyperLogLog estimates billions of distinct items in about 12 KB of memory using hash leading zeros, stochastic averaging, and a harmonic-mean estimator.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-hyperloglog-works.jpg', popular: 88, Content: HowHyperloglogWorks,
+  },
+  {
+    slug: 'how-container-ships-are-loaded',
+    tags: ['container ships', 'maritime logistics', 'ports', 'supply chain'],
+    title: 'How Container Ships Are Loaded: Stowage Plans, Cranes, and Stability',
+    description: 'How stowage plans, gantry cranes, ballast, and stability calculations load a 24,000 TEU container ship safely in about a day.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-container-ships-are-loaded.jpg', popular: 91, Content: HowContainerShipsAreLoaded,
+  },
+  {
+    slug: 'how-haskell-lazy-evaluation-works',
+    tags: ['haskell', 'lazy evaluation', 'functional programming', 'programming languages'],
+    title: 'How Haskell Lazy Evaluation Works: Thunks, Sharing, and Infinite Lists',
+    description: 'How Haskell delays computation with thunks, shares results so work happens at most once, and uses demand to power infinite lists and user-defined control flow.',
+    category: 'Programming', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-haskell-lazy-evaluation-works.jpg', popular: 90, Content: HowHaskellLazyEvaluationWorks,
+  },
+  {
+    slug: 'how-embodied-ai-learns',
+    tags: ['embodied ai', 'robotics', 'reinforcement learning', 'simulation'],
+    title: 'How Embodied AI Learns: Robots, Simulation, and Learning by Doing',
+    description: 'How embodied AI agents learn through the perception-action loop, combining imitation, reinforcement learning, simulation with domain randomization, and vision-language-action models.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-embodied-ai-learns.jpg', popular: 92, Content: HowEmbodiedAiLearns,
+  },
   {
     slug: 'how-nvme-and-pcie-lanes-work',
     tags: ['nvme', 'pcie', 'ssd', 'storage'],

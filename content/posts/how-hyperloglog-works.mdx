@@ -1,0 +1,175 @@
+import { Callout } from '@/components/Callout';
+
+## Counting the distinct without remembering them
+
+How many different people visited a website yesterday? How many unique IP addresses hit an API this week? How many distinct search terms, device IDs, or product SKUs appeared in a stream of a billion events? Questions like these, all variants of "how many distinct items were there," are among the most common in modern data engineering, and they hide a nasty trap. The obvious way to answer is to remember every item you have seen, in a hash set, and count the set at the end. That works beautifully until the number of distinct items reaches tens or hundreds of millions, at which point the set itself becomes the problem: gigabytes of memory, slow merges between machines, and painful storage for what is, in the end, a single number.
+
+HyperLogLog is the algorithm that escapes this trap. It estimates the number of distinct items in a stream using a fixed, tiny amount of memory, typically around 12 kilobytes, no matter whether the true answer is a thousand or a hundred billion. The price is a small, predictable error: with that 12 KB structure, the estimate is typically within about one percent of the truth. In exchange, the structure can be updated in nanoseconds, merged across machines by a trivial operation, and stored for every hour, every campaign, and every user segment without anyone worrying about the bill. This article explains how HyperLogLog works from first principles: the coin-flip intuition behind it, the register array and harmonic mean that turn that intuition into an accurate estimator, the corrections that fix its behavior at small and large cardinalities, its error guarantees, and where it runs in production systems you probably already use.
+
+![Illustration of a vast stream of glowing data points flowing into a compact grid of register buckets that fits inside a small memory chip, representing HyperLogLog cardinality estimation](/images/how-hyperloglog-works.jpg)
+
+## Why counting distinct items is hard
+
+Counting distinct items, a problem computer scientists call cardinality estimation, is deceptively different from counting items. Counting total events is trivial: keep one counter and increment it. Counting distinct events requires distinguishing "have I seen this before" from "this is new," and that distinction seems to demand memory proportional to the number of distinct values. An exact hash set storing a billion 64-bit hashes needs at least eight gigabytes before overhead, and real implementations need far more. Sorting the stream and counting runs avoids the hash set but requires storing and sorting the whole stream, which is worse.
+
+The pressure is not only memory. Modern analytics are distributed and continuous. Events arrive on many machines, and the distinct count must combine partial results from all of them. Exact sets merge by union, which means shipping gigabytes across the network. Worse, analysts rarely want just one count; they want distinct visitors per page, per hour, per country, per experiment variant, which multiplies the storage by thousands of groupings. At some point the organization faces a choice: pay enormous infrastructure costs for exact answers, sample the data and accept large errors for small groups, or find a data structure that answers approximately but cheaply and mergeably.
+
+That third option is the domain of probabilistic data structures, sometimes called sketches. A sketch summarizes a stream in a small fixed space and answers queries with bounded error. Bloom filters answer membership questions. Count-Min Sketch estimates frequencies. HyperLogLog, published by Philippe Flajolet and co-authors in 2007 and building on earlier work such as LogLog and the probabilistic counting of Morris and Flajolet-Martin, answers the distinct-count question. Its combination of tiny memory, small error, fast updates, and effortless merging made it the industry standard: it sits inside Redis, BigQuery, Presto and Trino, Apache Druid, ClickHouse, and many other systems, usually behind a function named something like `APPROX_COUNT_DISTINCT`.
+
+<Callout title="The one-sentence version" tone="green">
+HyperLogLog hashes every item, splits the hash into a bucket index and a value, records in each bucket the longest run of leading zeros ever seen, and converts the pattern of those maxima across thousands of buckets into an estimate of how many distinct items produced them.
+</Callout>
+
+## The coin-flip intuition: rare patterns reveal volume
+
+The core idea is easiest to see with coins. Suppose a friend claims to have flipped a fair coin many times and tells you only one fact: the longest run of heads they saw in a row, where each "run" is measured from the start of a fresh sequence of flips. If the longest run was 3, they probably flipped on the order of 2 to the power of 3, that is about 8, sequences. If the longest run was 20, they must have flipped on the order of a million sequences, because a run of 20 heads has probability about one in a million per attempt. The maximum observed rarity tells you the scale of the number of attempts, on a logarithmic scale. You learn almost nothing about any individual flip, yet you learn the order of magnitude of the total.
+
+HyperLogLog applies exactly this reasoning to hash values. Hash each distinct item to a uniformly random bit string, say 64 bits. Look at the position of the first 1 bit, equivalently the number of leading zeros. Half of all hashes start with a 1, so zero leading zeros. A quarter start with exactly one zero. One in eight starts with exactly two zeros. In general, the probability of seeing at least k leading zeros is 2 raised to the power of negative k. If you hash n distinct items and the maximum number of leading zeros you ever observe is R, then n is probably around 2 to the power of R. Seeing a hash with 30 leading zeros is strong evidence that you have hashed on the order of a billion distinct items, because such a hash appears only once per billion tries on average.
+
+This single-register version is the ancestor algorithm, Flajolet-Martin probabilistic counting, and it has a fatal flaw: variance. The maximum is a very noisy statistic. With n distinct items, the observed maximum leading-zero count fluctuates by several units from run to run, and because the estimate exponentiates that maximum, an error of plus or minus 3 in R means the estimate is off by a factor of eight. An order-of-magnitude guess is useful for capacity planning, but nobody wants a dashboard that reports somewhere between 100 million and 800 million unique visitors. The genius of HyperLogLog is in taming that variance without giving up the tiny memory footprint.
+
+## Many registers: stochastic averaging
+
+The fix is to run many copies of the experiment in parallel and average them, a technique called stochastic averaging. Instead of one maximum, HyperLogLog keeps an array of m registers. Each incoming item is hashed, and the hash is split into two parts. The first p bits choose which register the item goes to, so m equals 2 to the power of p; with p equal to 14, there are 16,384 registers. The remaining bits are examined for their leading-zero count, and the chosen register stores the maximum leading-zero count (plus one, by convention) ever assigned to it. Each register therefore summarizes the roughly n divided by m distinct items that landed in its bucket, and each register value individually suggests that its bucket saw about 2 to the power of that value items.
+
+Averaging thousands of these noisy per-bucket estimates cancels most of the randomness. If one bucket got unlucky and saw an unusually long zero run early, another bucket probably got unlucky in the opposite direction. The law of large numbers does the heavy lifting: the relative error of the combined estimate shrinks like one over the square root of m. With 16,384 registers, the standard error is about 0.81 percent. That is the central bargain of the algorithm: memory grows linearly in m, error falls with the square root of m, and the count being estimated can grow without bound at no extra cost.
+
+Crucially, each register only needs to store a small integer. With a 64-bit hash and 14 index bits, the remaining 50 bits can produce at most 51 distinct leading-zero values, which fit in 6 bits. So 16,384 registers at 6 bits each is about 12 kilobytes. That is the entire data structure. It does not grow when the stream grows. It does not care whether items arrive once or a million times, because re-adding the same item reproduces the same hash, the same bucket, and the same leading-zero count, leaving the registers unchanged. Duplicates are automatically ignored, which is precisely the semantics distinct counting needs.
+
+## The estimator: why a harmonic mean
+
+Turning register values into a number requires care, because the naive approach, averaging 2 to the power of each register, is dominated by the largest registers. A single bucket that happened to see a freakishly long zero run would drag the average up enormously, reintroducing exactly the variance stochastic averaging was meant to remove. Flajolet and his co-authors showed that the right combination is a harmonic mean. In the standard formulation, the raw estimate E is computed as alpha_m times m squared, divided by the sum over all registers of 2 raised to the power of negative register value. Here alpha_m is a constant that depends only on m and corrects for systematic bias in the estimator; for large m it approaches about 0.7213 divided by (1 plus 1.079 over m).
+
+The harmonic mean has the right personality for this job. Because it averages the reciprocals, small register values, which correspond to buckets that saw few items, pull the estimate down strongly, while a single huge register contributes a reciprocal near zero and barely moves the result. In effect, the estimator listens most to the buckets that are lagging, and a bucket lags precisely when the total count is not yet large enough to have filled it with a rare hash. The mathematics, which involves analyzing the distribution of register values under a Poisson model of the stream, shows this estimator is nearly unbiased for large cardinalities and achieves a relative standard error of about 1.04 divided by the square root of m. That constant, 1.04, is close to the theoretical optimum for this kind of sketch, which is part of why the algorithm displaced its predecessors.
+
+A concrete example helps. Suppose p equals 14, so m is 16,384, and we add 100 million distinct items. Each bucket receives about 6,100 items on average. A bucket that sees 6,100 hashes will typically record a maximum leading-zero count around 12 or 13, since 2 to the power of 12 is 4,096 and 2 to the power of 13 is 8,192. The register values across the array will form a bell-shaped distribution centered near 12 to 13, and the harmonic-mean formula converts that distribution back into an estimate near 100 million, typically within a percent. Nothing in the structure records which items arrived, their order, or their frequency. Only the shape of the maxima distribution survives, and that shape is enough.
+
+
+## Corrections at the extremes
+
+The raw estimator behaves beautifully in the middle range, when the cardinality is large compared with m but small compared with the hash space. At both extremes it needs help, and the published algorithm includes corrections for each.
+
+### Small cardinalities and LinearCounting
+
+When the number of distinct items is small relative to the number of registers, most registers are still zero, and the harmonic-mean estimator is biased upward. Intuitively, with 100 distinct items scattered into 16,384 buckets, almost every occupied bucket holds exactly one item, and the register values say more about luck than about volume. The standard fix switches to a different estimator in this regime: LinearCounting, which uses only the fraction of registers that remain zero. If V of the m registers are still zero, the estimate is m times the natural logarithm of m divided by V. This is the classic occupancy argument, the same mathematics behind estimating a population from empty boxes, and it is extremely accurate when the count is below roughly 2.5 times m. The algorithm computes the raw estimate, and if it falls in the small range and some registers are still zero, it reports the LinearCounting estimate instead. A pleasant side effect is that very small cardinalities come out nearly exact: with a handful of items, the count of occupied buckets is almost the answer.
+
+### Large cardinalities and hash collisions
+
+At the other extreme, the original 32-bit formulation of HyperLogLog runs into the finiteness of the hash space. With 32-bit hashes, once the cardinality approaches a few billion, hash collisions stop being negligible: two different items hash to the same value and are counted once, and the supply of hashes with very long leading-zero runs is exhausted, biasing the estimate downward. The original paper includes a correction for this saturation. Modern implementations sidestep the issue by using 64-bit hashes, which pushes the ceiling to around 10 to the power of 19 distinct items, far beyond any real dataset. Redis, for example, uses a 64-bit hash internally. When you read that HyperLogLog counts billions in kilobytes, the 64-bit hash is what makes the billions, and far beyond, safe.
+
+### HyperLogLog++ and bias correction
+
+Google's HyperLogLog++ paper from 2013 refined the algorithm for production use in systems like BigQuery. It made three practical improvements. First, it replaced the piecewise small-range correction with empirically measured bias corrections, derived from simulations, that smooth out the estimator's behavior across the transition region where neither the raw estimator nor LinearCounting is ideal. Second, it introduced a sparse representation: when few registers are non-zero, store only the non-zero registers in a compressed list, so a sketch counting twelve distinct items takes a few dozen bytes instead of the full 12 KB, converting to the dense form only as the count grows. Third, it standardized on 64-bit hashes. Most modern implementations, including those in major databases, are HyperLogLog++ in spirit even when they keep the shorter name.
+
+<Callout title="Why the sparse form matters" tone="blue">
+Analytics systems often create one sketch per group: per user, per campaign, per hour. Most groups are small. A sparse representation means thousands of tiny sketches stay tiny, and memory is spent only where cardinality actually grows. It is the difference between a feature that is cheap to enable everywhere and one that needs capacity planning.
+</Callout>
+
+## Error, memory, and choosing the precision
+
+The parameter p, the number of index bits, is the single knob that trades memory against accuracy. Each increment of p doubles the number of registers, doubles the memory, and reduces the standard error by a factor of the square root of two, about 29 percent. The table below shows representative settings, assuming 6 bits per register.
+
+| Precision p | Registers m | Memory | Standard error |
+| --- | --- | --- | --- |
+| 10 | 1,024 | about 0.75 KB | about 3.25 percent |
+| 12 | 4,096 | about 3 KB | about 1.63 percent |
+| 14 | 16,384 | about 12 KB | about 0.81 percent |
+| 16 | 65,536 | about 48 KB | about 0.41 percent |
+| 18 | 262,144 | about 192 KB | about 0.20 percent |
+
+Two things are worth internalizing from these numbers. First, the error is a standard error, not a hard bound. Roughly two thirds of estimates fall within one standard error of the truth, and about 95 percent fall within two. An estimate of 100 million at p equal to 14 usually means the truth is between about 98.4 and 101.6 million. Second, the error is relative, not absolute. The sketch is just as accurate, proportionally, at a billion as at a million, which is exactly the property you want when the same dashboard must serve a niche segment and the whole platform. Contrast this with sampling, where relative error explodes for small groups, or with exact counting, where cost explodes for large ones.
+
+Choosing p is therefore a product decision disguised as a technical one. If the number feeds a billing system or a regulatory report, approximate counting of any kind is probably inappropriate. If it feeds a product dashboard, a funnel analysis, or an abuse-detection threshold, an error under one percent is invisible next to the natural noise in the underlying behavior. Many systems default to p equal to 14 or 15 as a sweet spot. Redis uses 16,384 registers. BigQuery's `APPROX_COUNT_DISTINCT` targets roughly one percent error. Presto and Trino expose the precision as a parameter of their HyperLogLog functions, letting query authors pay for accuracy only when they need it.
+
+## Merging: the property that makes it distributed
+
+Perhaps the most consequential property of HyperLogLog is how sketches combine. The union of two sketches, representing the union of the two underlying sets, is computed register by register: each register of the merged sketch is the maximum of the corresponding registers in the inputs. That is all. No rehashing, no access to the original data, no coordination. The merged sketch is bit-for-bit identical to the sketch you would have built by feeding every item from both sets into one structure, provided both sketches used the same hash function and precision.
+
+This makes HyperLogLog naturally suited to distributed and incremental computation. Each server builds a sketch of the visitors it saw; a central job merges thousands of sketches by taking maxima and reports the global distinct count. Each hour produces a sketch; the daily distinct count is the merge of 24 hourly sketches, and the monthly count is the merge of the dailies, with no double counting of people who visited on multiple days. Pre-aggregation becomes safe: you can roll sketches up along time and geography freely, and every rollup is as accurate as a sketch built from raw data. This is why data warehouse designers love the structure. A table of hourly sketches per dimension value can answer distinct-count questions over arbitrary time ranges in milliseconds, where the exact query would scan billions of rows.
+
+Intersection is harder. There is no direct register operation for the set of items common to two sketches, but inclusion-exclusion gives an estimate: the size of the intersection equals the size of A plus the size of B minus the size of the union, and all three terms can be estimated from sketches. The catch is error amplification. When the intersection is small compared with the sets themselves, subtracting two large approximate numbers to get a small one destroys relative accuracy. Estimating how many of yesterday's million visitors also visited today works when overlap is substantial; estimating the overlap between two huge audiences that share only a few hundred people does not. Newer sketch families, such as Theta sketches and HyperLogLog variants designed for set operations, address this, at the cost of larger structures. Knowing this limitation matters, because "how many users did both X and Y" is exactly the kind of question teams reach for after discovering how easy union is.
+
+## Where HyperLogLog runs in production
+
+The algorithm's footprint is broad enough that most engineers have used it without knowing. In Redis, the `PFADD`, `PFCOUNT`, and `PFMERGE` commands implement HyperLogLog with a maximum of about 12 KB per key, and the documentation famously notes that the standard error is 0.81 percent. It is a common pattern for counting unique visitors, unique IPs per endpoint, or distinct error signatures per service, with one key per day and merges for weekly rollups. In Google BigQuery, `APPROX_COUNT_DISTINCT` uses HyperLogLog++ and is dramatically cheaper than exact `COUNT(DISTINCT ...)` on large tables, and BigQuery also exposes sketch creation and merging functions so pipelines can store sketches as bytes and combine them later. Apache Druid, ClickHouse, and Pinot use HyperLogLog-family sketches for approximate distinct counts in real-time analytics, where exact counting at ingestion speed is infeasible. Presto and Trino provide `approx_distinct` plus explicit sketch functions for merging across queries.
+
+The pattern in all these systems is the same: the sketch is created where the data is, stored compactly, merged where the question is asked, and converted to a number at the last moment. Understanding that lifecycle explains several design rules. Sketches must share a hash function and precision to merge, so those parameters are part of the data format, not an implementation detail. A sketch cannot answer questions it was not built for: a sketch of visitors per day cannot later tell you distinct visitors per browser unless browser was part of the grouping when the sketch was made. And a sketch is not a substitute for the raw data when exactness, auditability, or per-item questions matter. It is a one-way summary, deliberately forgetful.
+
+
+## Implementation details that make or break it
+
+A correct HyperLogLog is short, a few dozen lines, but the details decide whether the error guarantees hold in practice.
+
+### Hash quality is everything
+
+The entire analysis assumes hash values behave like uniform random bit strings. A weak hash, one whose high bits are correlated with the input or with each other, silently breaks the estimator. This is especially dangerous because the failure is invisible: the sketch still returns a plausible number, just a biased one. Production implementations use strong 64-bit hashes such as MurmurHash3, xxHash, CityHash, or SpookyHash, often with a fixed seed so sketches merge across machines and restarts. If inputs are already random-looking, such as UUIDs or cryptographic hashes, they can sometimes be used directly, but sequential integer IDs cannot: their high bits are mostly zeros, which would flood the registers with absurd leading-zero counts. When in doubt, hash. The cost is a few nanoseconds per item.
+
+### Update and estimate procedures
+
+The update procedure is minimal. Hash the item to 64 bits. Take the first p bits as the register index. Count the leading zeros in the remaining bits, add one, and store the maximum of that value and the register's current value. That is the whole write path: one hash, one array access, one comparison. It is branch-light, cache-friendly when sketches are hot, and fast enough to run inline in ingestion pipelines processing millions of events per second per core. The estimate procedure reads all m registers, computes the harmonic-mean formula, applies the small-range or bias correction, and returns a floating-point number that callers typically round. Estimation is O(m), trivially cheap at these sizes, and is usually done only when someone asks for the number.
+
+### Packing and storage
+
+Storing one byte per register wastes two bits per register; packing 6-bit registers into a byte array saves 25 percent of the memory at the cost of slightly more complex access. Redis packs registers and also uses a sparse encoding for small sketches, switching representations as the sketch fills. Libraries differ in these choices, and the differences matter for compatibility: two sketches can only merge if their register arrays mean the same thing, so serialized formats typically record the precision and hash version alongside the bytes. When adopting a library, check whether its format is stable across versions and whether other systems in your stack can read it. A sketch you cannot merge with next year's sketches has lost much of its value.
+
+<Callout title="A common production pitfall" tone="amber">
+Merging sketches built with different precisions or different hash seeds produces a confident, wrong number with no error raised. Treat precision and hash configuration as part of the schema of any stored sketch, and version them explicitly when they change.
+</Callout>
+
+## Alternatives and when not to use HyperLogLog
+
+HyperLogLog is the default answer for approximate distinct counting, but it is not the only sketch, and approximation is not always acceptable. The table below compares the main options.
+
+| Approach | Memory | Error behavior | Mergeable | Notes |
+| --- | --- | --- | --- | --- |
+| Exact hash set | Grows with cardinality | Exact | Yes, by union | Needed for billing, auditing, small sets |
+| HyperLogLog | Fixed, about 12 KB at p = 14 | About 0.81 percent standard error | Yes, register-wise maximum | Best general-purpose distinct counter |
+| KMV / bottom-k | Fixed, proportional to k | Error about 1 over square root of k | Yes | Keeps actual hash values, supports some set operations |
+| Theta sketch | Fixed, larger | Similar to KMV | Yes, plus intersection and difference | Built for set algebra in analytics |
+| Sampling | Proportional to sample | Poor for small groups | Awkward | Simple, but biased against rare segments |
+
+Choose exact counting when the cardinality is known to be modest, when the number has financial or legal consequences, or when you need to enumerate the items later. Choose a Theta or KMV sketch when set intersections and differences are first-class questions. Choose HyperLogLog when you need the smallest structure, the fastest updates, and clean union semantics, which describes most dashboard, monitoring, and product-analytics workloads. And whatever you choose, label approximate numbers as approximate in user interfaces. A tilde or an "approx." prefix prevents a great deal of confusion when two systems disagree in the third significant digit.
+
+There are also questions HyperLogLog simply cannot answer. It cannot tell you whether a specific item was seen; that is a Bloom filter's job. It cannot estimate frequencies or find heavy hitters; that is Count-Min Sketch territory. It cannot recover the items, list examples, or support deletion of individual elements, because the registers remember only maxima. If items must expire, the standard trick is to build sketches over time windows, one per hour or day, and merge the windows still inside the retention period, letting old sketches fall away whole. Deletion inside a single sketch is fundamentally at odds with remembering only maxima, and designs that need it should use a different structure.
+
+## A brief history
+
+The intellectual lineage is a nice example of theory maturing into infrastructure. Morris proposed probabilistic counting in 1978 for a machine with tiny registers. Flajolet and Martin turned the leading-zero idea into a cardinality estimator in the 1980s. Durand and Flajolet refined it into LogLog in 2003, introducing stochastic averaging with many registers. Flajolet, Fusy, Gandouet, and Meunier published HyperLogLog in 2007, replacing the arithmetic mean with the harmonic mean and pushing the error constant close to optimal; the "hyper" in the name reflects that improvement. Google's HyperLogLog++ followed in 2013 with bias correction and sparse representation, driven by the needs of large-scale analytics at Google. Since then the algorithm has been absorbed into databases, stream processors, and standard libraries, to the point where `APPROX_COUNT_DISTINCT` is a routine SQL function and the sketch behind it is rarely mentioned. Few algorithms have traveled so completely from a theory paper into everyday infrastructure.
+
+## Frequently asked questions
+
+### How accurate is HyperLogLog in practice?
+
+With the common setting of 16,384 registers, the standard error is about 0.81 percent, so roughly 95 percent of estimates land within about 1.6 percent of the true count. Smaller cardinalities are often more accurate than that because the LinearCounting correction takes over, and very small counts are nearly exact. Accuracy depends on hash quality; a good 64-bit hash is essential.
+
+### Can HyperLogLog count distinct items across multiple machines?
+
+Yes, and this is one of its strongest properties. Each machine builds its own sketch with the same precision and hash function, and the sketches merge by taking the register-wise maximum. The merged sketch equals the one built from all items centrally, so distributed counting loses no accuracy.
+
+### What is the difference between HyperLogLog and HyperLogLog++?
+
+HyperLogLog++ is Google's production refinement. It adds empirically derived bias correction for small and medium cardinalities, a sparse representation that keeps small sketches tiny, and standardized 64-bit hashing to support enormous cardinalities. Most modern database implementations follow the ++ design.
+
+### Can I get the intersection of two HyperLogLog sketches?
+
+Only indirectly, through inclusion-exclusion: estimate both sets and their union, then subtract. This works when the overlap is a substantial fraction of the sets, but the relative error grows badly when the intersection is small compared with the sets. If intersections are central to your workload, consider Theta sketches instead.
+
+### Does adding the same item many times change the estimate?
+
+No. The same item always hashes to the same register with the same leading-zero count, so repeat additions leave the sketch unchanged. That idempotence is exactly what distinct counting requires, and it also makes retries and duplicate deliveries in streaming pipelines harmless.
+
+## Conclusion
+
+HyperLogLog turns a coin-flip observation, that rare hash patterns reveal the scale of a stream, into a precise instrument through stochastic averaging and a harmonic-mean estimator. A few kilobytes of registers, each holding a small maximum, suffice to estimate cardinalities from dozens to billions with about one percent error, to merge across machines and time windows by taking maxima, and to update at stream speed without ever storing an item. The corrections for small cardinalities, the sparse representation, and 64-bit hashing round it into a production-grade structure, which is why it quietly powers approximate distinct counts in Redis, BigQuery, Presto, Druid, and much of the modern data stack.
+
+The deeper lesson is about matching the data structure to the question. When the question is "how many distinct," remembering everything is usually overkill, and a sketch that remembers only the shape of the evidence is faster, cheaper, and easier to distribute. Reach for exact counting when exactness is the requirement, and for HyperLogLog when a fast, mergeable, one-percent answer is worth more than a slow perfect one. Most of the time, it is.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the data-engineering ideas in this article:
+
+- [JSON Schema Generator](https://meridianparagon.com/json-schema-generator) — infer a JSON Schema from sample event payloads before sketching them.
+- [JSONPath Tester](https://meridianparagon.com/jsonpath-tester) — test expressions that extract IDs and keys from nested JSON events.
+- [CSV to JSON](https://meridianparagon.com/csv-to-json) — convert tabular exports into JSON for pipeline prototyping.
+- [JSON to CSV](https://meridianparagon.com/json-to-csv) — flatten JSON results back into spreadsheets for sharing.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — tidy up the approximate-count queries you run against your warehouse.

@@ -1,0 +1,209 @@
+import { Callout } from '@/components/Callout';
+
+## A language that refuses to compute too soon
+
+Most programming languages are eager. When you call a function, the arguments are evaluated first, and only then does the function body run. When you build a list, every element is computed before the list exists. Haskell, a purely functional language first standardized in 1990 and named after the logician Haskell Curry, made the opposite choice. In Haskell, an expression is evaluated only when its value is actually needed, and only as far as it is needed. This strategy is called lazy evaluation, or more precisely call-by-need, and it is not a minor optimization tucked inside the compiler. It shapes how Haskell programmers write code, how data structures behave, how control flow is expressed, and even how input and output are modeled.
+
+Lazy evaluation sounds simple, almost like procrastination as a language feature. The reality is a carefully engineered runtime mechanism built on three ideas: thunks, which package up unevaluated computations; sharing, which guarantees each packaged computation runs at most once; and demand, which propagates from the outside of a program inward, deciding what gets computed and when. Once you understand those three ideas, famous Haskell party tricks stop looking like magic. Infinite lists become ordinary data structures. A function can take an argument that would crash the program and never touch it. Whole programs can be structured as pipelines where the consumer, not the producer, decides how much work happens.
+
+This article explains how Haskell lazy evaluation works from the ground up. We will look at evaluation strategies in general, see what a thunk is inside the Glasgow Haskell Compiler runtime, trace exactly how sharing updates a thunk in place, explore infinite data structures and the fusion of producers with consumers, and then confront the costs: space leaks, unpredictable performance, and the strictness tools Haskell gives you to take control back. By the end, laziness should look less like a quirk and more like what it is, a deliberate design decision with deep consequences, both wonderful and dangerous.
+
+![Illustration of an infinite glowing ribbon of list nodes and lambda symbols, with some nodes brightly evaluated and others waiting as translucent thunk capsules connected by sharing lines](/images/how-haskell-lazy-evaluation-works.jpg)
+
+## Evaluation strategies: eager, lazy, and everything between
+
+Every language must decide when to evaluate the arguments of a function call. In call-by-value, used by C, Java, Python, and most mainstream languages, arguments are evaluated before the call, whether or not the function uses them. In call-by-name, described in the Algol 60 report and revived in various forms since, arguments are substituted unevaluated into the function body, so an argument that is never used is never computed, but an argument used twice is computed twice. Call-by-need, Haskell's strategy, is call-by-name plus memoization: the first use computes the value and remembers it, so later uses are free.
+
+A tiny example shows the difference. Consider a function that ignores its second argument:
+
+```haskell
+const42 :: Int -> Int -> Int
+const42 x _ = 42
+
+main :: IO ()
+main = print (const42 1 (1 `div` 0))
+```
+
+In an eager language, evaluating the second argument would raise a division-by-zero error before the function ever ran. In Haskell, the program prints 42. The dangerous expression is packaged up, handed to the function, ignored, and eventually garbage collected without ever being evaluated. The same logic applies to non-terminating computations: `const42 1 (let loop = loop in loop)` also prints 42, because the infinite loop is never demanded. Laziness changes the meaning of programs, not just their speed. Expressions that would diverge or fail in a strict language can be perfectly harmless in Haskell if nothing ever asks for their values.
+
+This has a profound effect on how libraries are designed. In a strict language, control structures such as short-circuiting boolean operators, conditional expressions, and loops must be built into the language, because an ordinary function would evaluate all its arguments first. In Haskell, `if` could in principle be an ordinary function, since the unchosen branch is never evaluated. Programmers define their own control structures routinely: custom loops, retry combinators, parser alternatives that try one branch and fall back to another, and data structures that describe computations far larger than memory. Laziness turns evaluation order from a fixed rule into a design tool.
+
+<Callout title="The one-sentence version" tone="green">
+Haskell evaluates an expression only when some part of the program demands its value, computes it at most once by sharing the result, and evaluates it only as far as the demand requires, which makes infinite data structures and user-defined control flow ordinary programming tools.
+</Callout>
+
+## Thunks: computations packaged as data
+
+How does a runtime implement call-by-need? The central mechanism is the thunk. A thunk is a heap object that represents a suspended computation: a pointer to the code that will compute a value, plus pointers to the values that code needs, its free variables. When Haskell code binds a variable to an expression whose value is not yet demanded, the runtime does not evaluate the expression. It allocates a thunk on the heap and binds the variable to a pointer to that thunk. The expression has become data, a little parcel of future work.
+
+When something finally needs the actual value, for example to print it, to compare it, or to decide which branch of a pattern match to take, the runtime enters the thunk: it jumps to the code the thunk points to, with the captured variables available. That code computes the value, typically producing a constructor such as a list node, a tuple, or a number. Crucially, it then overwrites the thunk in place with the result, or with an indirection pointing to the result. Every other reference to that thunk now sees the computed value. This update is what turns call-by-name into call-by-need, and it is called sharing, because all users of a variable share one computation.
+
+Sharing is easy to see in action:
+
+```haskell
+expensive :: Int
+expensive = sum [1 .. 1000000]
+
+pair :: (Int, Int)
+pair = (expensive, expensive)
+```
+
+The name `expensive` is bound to a single thunk. The tuple holds two pointers to that same thunk. When the first component is demanded, the thunk runs, computes the sum, and updates itself with the answer. When the second component is demanded, no recomputation happens; the value is already there. Contrast this with writing `(sum [1..1000000], sum [1..1000000])` inline, where two separate thunks exist and the work may be done twice, unless the compiler's common subexpression elimination merges them. In Haskell, naming an expression with a `let` or `where` binding is therefore not just a readability device. It is a sharing device, and experienced programmers use it deliberately to control how much work is shared.
+
+The Glasgow Haskell Compiler, GHC, compiles Haskell to a low-level intermediate language and then to native code built around this heap model, formalized in the Spineless Tagless G-machine, or STG machine, described by Simon Peyton Jones in 1992. In the STG model, every heap object is a closure: either a constructor with fields, a function with captured variables, or a thunk. Evaluation means entering a closure and reducing it to weak head normal form, which means exposing its outermost constructor or lambda without necessarily evaluating anything inside it. A list, for example, is in weak head normal form as soon as we know whether it is empty or a head element attached to a tail, even if the head and tail are still unevaluated thunks.
+
+That last point, evaluating only as far as needed, is where laziness gets its power. Demand is shallow by default. Pattern matching on a list forces just enough evaluation to reveal the first constructor. Printing a list forces the whole spine and every element. Taking the length of a list forces the spine but not the elements. Each consumer pulls exactly as much evaluation through the program as it requires, and no more.
+
+## Demand, weak head normal form, and the shape of evaluation
+
+It helps to think of a Haskell program as a graph of thunks connected by pointers, with demand flowing backward from the final result. The runtime starts by demanding the value of `main`. That demand enters a thunk, whose code demands other thunks, whose code demands still others, until constructors start appearing and the computation unwinds, updating thunks along the way. Nothing runs speculatively. If a branch of the graph is never reached by demand, it is never evaluated, and the garbage collector eventually reclaims it.
+
+Different operations create different amounts of demand. Arithmetic is strict: to add two numbers, both must be evaluated to actual numeric values, because there is no meaningful partial answer. Pattern matching is shallow: matching a pair `(a, b)` reveals the tuple constructor but leaves `a` and `b` as thunks. The built-in function `seq` evaluates its first argument to weak head normal form and then returns its second, giving programmers a primitive way to add demand where the default is too lazy. The function `deepseq`, from a widely used library, goes further and evaluates a structure completely, every nested thunk inside it.
+
+Consider how demand flows through a familiar pipeline:
+
+```haskell
+firstSquares :: [Int]
+firstSquares = take 5 (map (\n -> n * n) [1 ..])
+```
+
+The list `[1 ..]` is the infinite list of positive integers, defined recursively as a head and a tail that is itself a thunk. The `map` function wraps that list in another layer of thunks, each promising to square an element when asked. The `take 5` function demands the first five constructors of the mapped list, which demands the first five elements of the original list, which are computed one at a time. The sixth element onward is never demanded and never computed. The program terminates quickly, even though it conceptually describes squaring infinitely many numbers. The producer wrote code as if the list were infinite; the consumer decided how much of it would ever exist.
+
+This producer-consumer decoupling is the everyday payoff of laziness. In a strict language, a function that generates candidates and a function that filters them must be fused by hand, or must materialize intermediate collections, or must be rewritten with iterators and callbacks. In Haskell, you write the generator as an infinite list, the filter as a list transformation, and the consumer as `take` or `head`, and the runtime interleaves them element by element, driven by demand. The classic example is generating prime numbers with a sieve over an infinite list and taking as many as you need, a program that is short, declarative, and efficient enough because only the demanded prefix is ever built.
+
+<Callout title="Weak head normal form is the unit of laziness" tone="blue">
+Evaluation in Haskell stops at weak head normal form: the outermost constructor or function is known, but everything inside may still be an unevaluated thunk. Pattern matching demands exactly this much, arithmetic demands a full number, and printing demands everything. Knowing how much demand each operation creates is the key to predicting Haskell performance.
+</Callout>
+
+## Infinite lists and corecursion
+
+Infinite data structures deserve a closer look, because they are where newcomers either fall in love with Haskell or decide it is showing off. A list in Haskell is defined by two constructors: the empty list, and a cons cell holding a head and a tail. Because the tail is a thunk, a list can be defined recursively without end:
+
+```haskell
+ones :: [Int]
+ones = 1 : ones
+
+fibs :: [Integer]
+fibs = 0 : 1 : zipWith (+) fibs (tail fibs)
+```
+
+The definition of `ones` says the list is a 1 followed by itself. Thanks to sharing, this is a single cons cell whose tail pointer points back to itself, a cyclic structure in the heap that represents infinitely many ones in constant space. The Fibonacci definition is more interesting: the list of Fibonacci numbers is 0, then 1, then the element-wise sum of the list with its own tail. Each element, once computed, is shared, so computing the nth Fibonacci number takes linear time rather than the exponential time of the naive recursive function. Laziness plus sharing quietly performs memoization that a strict language programmer would have to arrange explicitly with an array or a cache.
+
+This style of definition is called corecursion: instead of consuming a structure down to a base case, you produce a structure outward, one constructor at a time, with the promise that each step can be produced on demand. Corecursion is productive when each demanded constructor appears after finite work. It fails when a definition demands itself before producing anything, as in `bad = tail bad`, which loops forever when evaluated because no constructor is ever exposed. Learning to write productive corecursive definitions is a core Haskell skill, and it generalizes far beyond lists: infinite trees, streams of events, lazily generated search spaces, and game trees that are explored only as deep as the search algorithm demands.
+
+The practical consequence is a style of programming sometimes called wholemeal programming, a term popularized by Ralf Hinze: write programs that operate on entire structures, even infinite ones, and let demand carve out the part that matters. A chess program can define the full game tree and prune it with a search that demands only promising branches. A parser can generate all possible parses and take the first. A numerical method can generate successive approximations as an infinite list and stop when two consecutive values are close enough. In each case, generation and selection are separate, composable pieces, and laziness is the glue that makes the composition efficient.
+
+## How laziness interacts with purity
+
+Lazy evaluation is only practical because Haskell is pure: expressions have no side effects, so evaluating them later, or never, or in a different order, cannot change the program's meaning, only its performance and termination. In a language with side effects, delaying evaluation would delay the effects, making program behavior depend on when demand happened to arrive, which is why strict languages with effects cannot simply adopt call-by-need everywhere. Purity and laziness are a matched pair. Purity makes laziness safe; laziness makes purity expressive, because data structures can encode control flow that effects would otherwise provide.
+
+The classic illustration is input and output. Early lazy languages struggled with interactive I/O, because reading input lazily meant the program's behavior depended on how much of the input list was demanded. Haskell's answer was the IO monad, which represents an effectful action as a pure value, a description of what to do, sequenced explicitly by the programmer. Laziness still applies to the descriptions, but the sequencing of effects is under explicit control. The same pattern, describing computations as data and interpreting them later, appears throughout Haskell libraries, from parser combinators to embedded domain-specific languages.
+
+There is a subtlety worth naming: laziness makes reasoning about space and time harder even as it makes reasoning about correctness easier. Two programs that compute the same answer can differ wildly in memory use because of when thunks are forced and how long they are retained. Equational reasoning tells you what a program means; it does not tell you whether it will run in constant space or exhaust memory. That gap is the source of Haskell's most famous performance pitfalls, which we will examine shortly.
+
+## Strictness analysis: the compiler fights back
+
+A naive lazy implementation would allocate a thunk for every expression and pay for it in time and memory. Real Haskell is fast because GHC works hard to prove where laziness is unnecessary and remove it. The key technique is strictness analysis, which determines whether a function always demands a particular argument. If a function is strict in an argument, meaning evaluating the function necessarily evaluates that argument, then the caller can evaluate the argument before the call and pass the value directly, avoiding a thunk entirely. GHC's demand analyzer goes further, tracking not just whether an argument is evaluated but how deeply, whether it is used once or many times, and whether its constructor fields are demanded.
+
+This analysis, combined with inlining, specialization, and unboxing of primitive values, is why idiomatic Haskell can approach the performance of strict functional languages on many workloads. Arithmetic on machine integers, tight loops over arrays, and well-structured folds often compile to code with no thunks at all in the inner loop. The programmer writes lazy, compositional code; the compiler proves that in this particular composition, everything is demanded anyway, and generates strict code. When the proof fails, thunks remain, and the programmer can help with strictness annotations: bang patterns that force evaluation in a pattern match, strict data fields marked with an exclamation mark, and the `StrictData` language extension that makes fields strict by default in a module.
+
+The trade-off is predictability. Whether a thunk exists at runtime depends on analyses that can succeed or fail based on small changes to the code, inlining decisions, and optimization levels. Haskell programmers learn to read GHC's intermediate output, the Core language, when performance matters, and to use profiling tools that attribute time and allocation to cost centers. Laziness moves some performance reasoning from the source text to the compiler's proof obligations, which is powerful when it works and mysterious when it does not.
+
+## Space leaks: when laziness bites
+
+The most notorious consequence of lazy evaluation is the space leak: a program that should run in constant memory instead accumulates a giant chain of unevaluated thunks. The textbook example is a left fold that sums a list:
+
+```haskell
+sumList :: [Int] -> Int
+sumList = foldl (+) 0
+```
+
+Applied to a long list, `foldl` builds up a nested expression: zero plus the first element, plus the second, and so on, but because the accumulator is lazy, none of the additions happen until the very end. The runtime constructs a thunk chain as long as the list, consuming memory proportional to the input, and then evaluates it in one deep recursion. The fix is the strict left fold `foldl'`, which forces the accumulator at each step, keeping memory constant. Generations of Haskell programmers have met this bug, and the standard library now steers people toward the strict version.
+
+Space leaks come in other shapes. Holding a reference to the head of a lazily produced list keeps the entire evaluated prefix alive, because sharing means the list cells cannot be collected while reachable; a program that computes an average by traversing a list twice, once for the sum and once for the count, may retain the whole list in memory between traversals. Lazy I/O, reading a file as a lazy string, famously interacts badly with file handles, since the handle stays open until the string is fully demanded, and errors surface far from their cause. Modern Haskell practice favors strict data types for accumulators and records, streaming libraries for I/O, and explicit evaluation where retention is a risk.
+
+<Callout title="The classic space leak and its fix" tone="amber">
+A lazy accumulator in a left fold builds a chain of unevaluated additions as long as the input list, turning a constant-memory sum into a memory-hungry one. Using the strict fold foldl prime, bang patterns, or strict fields forces each step as it happens. In Haskell, knowing where to be strict is as important as enjoying where you can be lazy.
+</Callout>
+
+## Laziness compared with other evaluation models
+
+Haskell is not the only language with lazy features, and comparing models clarifies what call-by-need buys. The table below summarizes the main strategies.
+
+| Strategy | When arguments evaluate | Repeated use | Typical languages |
+| --- | --- | --- | --- |
+| Call-by-value | Before the call, always | Value already computed | C, Java, Python, Rust |
+| Call-by-name | At each use, if used | Recomputed every time | Algol 60, some macro systems |
+| Call-by-need | At first use, if used | Computed once, then shared | Haskell, Miranda, Clean |
+| Call-by-push-value | Programmer chooses per type | Depends on the choice | ML variants, research languages |
+| Lazy by annotation | Only where marked lazy | Shared once forced | Scala lazy val, C# Lazy, Rust closures |
+
+Mainstream languages increasingly borrow pieces of laziness. Scala has `lazy val`, which delays initialization until first access and shares the result, exactly a manually placed thunk. C# offers `Lazy<T>` for deferred initialization. Python generators, Java streams, and Rust iterators are lazy pipelines: they describe a computation over a sequence and pull elements on demand, capturing much of the producer-consumer benefit for the specific case of iteration. What these borrowings do not provide is uniformity. In Haskell, every data structure, every function argument, and every field is lazy by default, so laziness composes through arbitrary abstractions rather than stopping at the boundary of a generator or a special type. That uniformity is both the power and the peril: you never write boilerplate to defer a computation, and you must occasionally write annotations to stop deferring one.
+
+There is also a spectrum within functional languages. OCaml and Standard ML are strict but offer lazy modules and explicit delay-and-force constructs. F# has lazy values and sequences. Elm and PureScript, which borrow heavily from Haskell's type system, chose strict evaluation for predictability in user interfaces and JavaScript interop. The Haskell community itself debates the default: the `Strict` and `StrictData` extensions let a module opt into strictness while keeping lazy data structures available through explicit types, and many production codebases enable them for data-heavy modules. Laziness is a default, not a dogma, and modern Haskell treats it as a knob.
+
+## A worked example: demand flowing through a pipeline
+
+To make all of this concrete, trace a small program step by step:
+
+```haskell
+squares :: [Int]
+squares = map (\n -> n * n) [1 ..]
+
+answer :: Int
+answer = sum (takeWhile (< 100) squares)
+```
+
+Nothing happens when these definitions are loaded; they are thunks. When `answer` is demanded, say by printing it, `sum` demands the list produced by `takeWhile`. `takeWhile` demands the head of `squares`, which demands the head of the mapped list, which demands the first element of `[1..]`, computes 1, squares it to 1, and checks that 1 is less than 100. The element flows back to `sum`, which adds it to its accumulator. Then demand repeats: 4, 9, 16, and so on. When the element 100 arrives, `takeWhile` stops, returns the empty list, and `sum` finishes. The infinite list beyond 10 is never touched. Each intermediate list cell, once consumed and no longer referenced, is garbage collected, so the pipeline runs in roughly constant space even though it conceptually maps over infinitely many numbers.
+
+Notice what the programmer did not write: no loop counters, no termination condition wired into the generator, no intermediate arrays, no callback plumbing. The generator `squares` is a reusable, potentially infinite value. The consumer decides the stopping rule. Sharing means that if another part of the program also demands `squares`, the already-computed prefix is reused rather than recomputed, which can be a blessing for performance and, if the prefix is long and retained, a curse for memory. This single example contains the whole philosophy: describe the computation as data, let demand drive execution, share what has been computed, and annotate strictness where accumulation would hurt.
+
+## Debugging and reasoning about lazy programs
+
+Laziness changes debugging. A stack trace in a strict language shows the chain of calls that led to an error. In Haskell, an error surfaces when a thunk is forced, which may be far from where the thunk was created, and the evaluation stack reflects demand rather than the original construction. GHC provides tools to help: cost-center profiling to find where time and allocation go, heap profiling to find what is retaining memory, and the `:sprint` command in the interactive interpreter, which prints a value showing which parts are evaluated and which are still thunks, a wonderful tool for building intuition.
+
+Reasoning about termination also changes. In a strict language, an infinite loop anywhere on the execution path hangs the program. In Haskell, a non-terminating expression only hangs the program if its value is demanded. This makes some programs more robust and others harder to analyze: a function can appear to work in tests because the problematic branch was never demanded, then hang in production when a new consumer demands more. The discipline Haskell programmers develop is to think in terms of demand: for each definition, ask who will demand it, how much they will demand, and what will be retained afterward.
+
+## Where laziness is used in real systems
+
+Lazy evaluation is not confined to textbook examples. The Glasgow Haskell Compiler itself is written in Haskell and uses laziness in its intermediate representations. Financial modeling systems have used lazy, infinite structures to represent streams of market data and time. The Pandoc document converter, XMonad window manager, and various compilers and parsers exploit lazy pipelines and corecursive structures. In data processing, lazy streaming libraries let programmers process files larger than memory with compositional code, provided they respect strictness where accumulation occurs. Even outside Haskell, the influence is visible: lazy iterators, deferred query execution in database libraries, and reactive streams all descend, conceptually, from the call-by-need idea that the consumer should drive computation.
+
+The honest summary is that laziness is a trade. You gain compositionality, infinite structures, user-defined control flow, and automatic memoization through sharing. You pay with harder performance reasoning, space leaks when accumulators are lazy, and a runtime that allocates thunks the compiler must work to eliminate. Haskell's bet, made in 1990 and refined for over three decades, is that the gains are worth it, especially paired with purity and a strong type system. Whether or not you ever write Haskell professionally, understanding thunks, sharing, and demand will sharpen how you think about evaluation in every language, because every language is making these choices, whether it admits it or not.
+
+## Frequently asked questions
+
+### Is lazy evaluation the same as call-by-name?
+
+Not quite. Call-by-name re-evaluates an argument at every use, while Haskell uses call-by-need: the argument is packaged in a thunk, evaluated on first demand, and the thunk is updated with the result so later uses share the computed value. The sharing step is what makes laziness practical, because it prevents exponential blowups in programs that use a value many times.
+
+### Why does Haskell allow infinite lists?
+
+Because list tails are thunks. Defining a list as a head attached to a suspended tail means the tail is only computed when demanded, so a recursive definition can describe infinitely many elements while only the demanded prefix is ever built. Consumers such as take, head, and takeWhile decide how much of the infinite structure becomes real.
+
+### Does laziness make Haskell slow?
+
+Not inherently. GHC performs strictness and demand analysis to remove thunks where evaluation is inevitable, inlines aggressively, and unboxes primitive values, so many programs run at speeds comparable to strict functional languages. The performance risks are specific: lazy accumulators causing space leaks, retained list prefixes, and thunk allocation where analysis fails. Strictness annotations and profiling address these cases.
+
+### What is weak head normal form?
+
+Weak head normal form, or WHNF, is the state of an expression evaluated just enough to expose its outermost constructor or lambda, with everything inside still possibly unevaluated. Pattern matching demands WHNF, arithmetic demands a full number, and printing demands complete evaluation. The seq function forces WHNF explicitly when a programmer wants to add demand.
+
+### Can I make Haskell strict when I need to?
+
+Yes. Bang patterns force evaluation during pattern matching, strict fields force values when a constructor is built, the StrictData extension makes fields strict by default in a module, and functions such as foldl prime and deepseq control evaluation precisely. Modern Haskell practice mixes lazy structures for composition with strict data for accumulation and records.
+
+## Conclusion
+
+Haskell lazy evaluation rests on a simple, radical idea: do not compute anything until someone demands it, compute it at most once, and compute only as much as the demand requires. Thunks package suspended computations as heap objects, sharing updates those thunks in place so every user sees the same result, and demand flows backward from the final answer through the program, deciding what becomes real. From those mechanics flow infinite lists, corecursive definitions, producer-consumer pipelines that fuse automatically, user-defined control structures, and automatic memoization.
+
+The costs are real and worth respecting. Lazy accumulators leak space, retained prefixes hold memory, and performance depends on compiler analyses that usually succeed and occasionally need help. Haskell answers with strictness annotations, strict folds, profiling tools, and a culture of thinking about demand explicitly. That combination, a lazy default with strict tools where they matter, is why a design decision from 1990 still feels modern: every lazy iterator, deferred query, and reactive stream in mainstream programming is borrowing a piece of what Haskell made uniform. Understand thunks, sharing, and demand, and you understand not just Haskell, but a fundamental choice every language makes about when computation happens.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the programming ideas in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code so its structure is easy to read.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON data into typed code definitions for your projects.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text with instant feedback.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — shrink JavaScript files by removing unnecessary whitespace and comments.
+- [Code Diff Checker](https://meridianparagon.com/code-diff-checker) — compare two versions of code and highlight exactly what changed.
