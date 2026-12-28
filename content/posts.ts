@@ -1,3 +1,13 @@
+import HowTcpCongestionControlWorks from './posts/how-tcp-congestion-control-works.mdx';
+import HowVirtualMemoryPagingWorks from './posts/how-virtual-memory-paging-works.mdx';
+import HowTouchscreensWork from './posts/how-touchscreens-work.mdx';
+import HowNoiseCancellingHeadphonesWork from './posts/how-noise-cancelling-headphones-work.mdx';
+import HowDatabaseTransactionsAcidWork from './posts/how-database-transactions-acid-work.mdx';
+import HowCryptographicHashFunctionsWork from './posts/how-cryptographic-hash-functions-work.mdx';
+import HowOperatingSystemKernelsWork from './posts/how-operating-system-kernels-work.mdx';
+import HowFiberOpticsWork from './posts/how-fiber-optics-work.mdx';
+import HowReinforcementLearningWorks from './posts/how-reinforcement-learning-works.mdx';
+import HowWebTrackingCookiesWork from './posts/how-web-tracking-cookies-work.mdx';
 import HowCpusPredictBranches from './posts/how-cpus-predict-branches.mdx';
 import HowVpnTunnelsWork from './posts/how-vpn-tunnels-work.mdx';
 import HowSortingAlgorithmsWork from './posts/how-sorting-algorithms-work.mdx';
@@ -89,6 +99,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-tcp-congestion-control-works',
+    tags: ['tcp', 'congestion control', 'networking', 'cubic', 'bbr'],
+    title: 'How TCP Congestion Control Works: Windows, Loss, and the Algorithms That Pace the Internet',
+    description: 'How TCP paces itself: congestion windows, slow start, AIMD, CUBIC and BBR, loss and ECN signals, bufferbloat, and why congestion control decides how fast the internet feels.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-tcp-congestion-control-works.jpg', popular: 89, Content: HowTcpCongestionControlWorks,
+  },
+  {
+    slug: 'how-virtual-memory-paging-works',
+    tags: ['virtual memory', 'paging', 'page tables', 'tlb', 'operating systems'],
+    title: 'How Virtual Memory and Paging Work: Page Tables, TLBs, and the Illusion of Infinite RAM',
+    description: 'Virtual memory explained: address spaces, page tables and walks, TLB hits and misses, page faults, replacement algorithms, swap, and why every process believes it owns all of RAM.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-virtual-memory-paging-works.jpg', popular: 88, Content: HowVirtualMemoryPagingWorks,
+  },
+  {
+    slug: 'how-touchscreens-work',
+    tags: ['touchscreens', 'capacitive sensing', 'multi-touch', 'hardware', 'displays'],
+    title: 'How Touchscreens Work: Capacitive Sensing, Multi-Touch, and the Grid Under the Glass',
+    description: 'Inside capacitive touchscreens: mutual and self capacitance, electrode grids, touch controllers, palm rejection, styluses, and how your phone tracks ten fingers at once.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-touchscreens-work.jpg', popular: 87, Content: HowTouchscreensWork,
+  },
+  {
+    slug: 'how-noise-cancelling-headphones-work',
+    tags: ['noise cancelling', 'anc', 'audio', 'dsp', 'headphones'],
+    title: 'How Noise-Cancelling Headphones Work: Anti-Phase Sound and Adaptive Filters',
+    description: 'How active noise cancellation works: feedforward and feedback microphones, anti-phase waves, adaptive DSP filters, why it erases engine drone but not voices, and transparency mode.',
+    category: 'Technology', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-noise-cancelling-headphones-work.jpg', popular: 86, Content: HowNoiseCancellingHeadphonesWork,
+  },
+  {
+    slug: 'how-database-transactions-acid-work',
+    tags: ['databases', 'acid', 'transactions', 'isolation', 'wal'],
+    title: 'How Database Transactions Work: ACID, Isolation Levels, and Write-Ahead Logging',
+    description: 'Database transactions from first principles: ACID guarantees, isolation anomalies, locking versus MVCC, write-ahead logging, ARIES recovery, two-phase commit, and sagas.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-database-transactions-acid-work.jpg', popular: 85, Content: HowDatabaseTransactionsAcidWork,
+  },
+  {
+    slug: 'how-cryptographic-hash-functions-work',
+    tags: ['hash functions', 'sha-256', 'merkle trees', 'cryptography', 'security'],
+    title: 'How Cryptographic Hash Functions Work Inside: SHA-256, Merkle Trees, and Collision Resistance',
+    description: 'Inside SHA-256: Merkle-Damgard construction, 64 rounds of mixing, preimage and collision resistance, the birthday bound, Merkle trees, and why MD5 and SHA-1 fell.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cryptographic-hash-functions-work.jpg', popular: 84, Content: HowCryptographicHashFunctionsWork,
+  },
+  {
+    slug: 'how-operating-system-kernels-work',
+    tags: ['kernels', 'operating systems', 'system calls', 'scheduling', 'linux'],
+    title: 'How Operating System Kernels Work: System Calls, Scheduling, and the Ring of Trust',
+    description: 'What a kernel actually does: privilege rings, system calls, process scheduling, memory management, drivers, interrupts, and monolithic versus microkernel designs.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-operating-system-kernels-work.jpg', popular: 83, Content: HowOperatingSystemKernelsWork,
+  },
+  {
+    slug: 'how-fiber-optics-work',
+    tags: ['fiber optics', 'internet', 'total internal reflection', 'undersea cables', 'networking'],
+    title: 'How Fiber Optics Work: Total Internal Reflection and the Glass Threads Carrying the Internet',
+    description: 'How light carries the internet through glass: total internal reflection, single-mode versus multimode fiber, wavelength multiplexing, amplifiers, and undersea cable systems.',
+    category: 'Technology', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-fiber-optics-work.jpg', popular: 82, Content: HowFiberOpticsWork,
+  },
+  {
+    slug: 'how-reinforcement-learning-works',
+    tags: ['reinforcement learning', 'ai', 'agents', 'q-learning', 'policy gradient'],
+    title: 'How Reinforcement Learning Works: Rewards, Policies, and Learning by Trial and Error',
+    description: 'Reinforcement learning explained: agents and environments, rewards and discounting, Q-learning, policy gradients, exploration versus exploitation, and RLHF in modern AI.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-reinforcement-learning-works.jpg', popular: 81, Content: HowReinforcementLearningWorks,
+  },
+  {
+    slug: 'how-web-tracking-cookies-work',
+    tags: ['cookies', 'web tracking', 'privacy', 'fingerprinting', 'advertising'],
+    title: 'How Web Tracking and Cookies Work: Fingerprinting, Pixels, and the Privacy Countermoves',
+    description: 'How websites track you: first and third-party cookies, tracking pixels, browser fingerprinting, supercookies, consent banners, and the browser defenses fighting back.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-web-tracking-cookies-work.jpg', popular: 80, Content: HowWebTrackingCookiesWork,
+  },
   {
     slug: 'how-cpus-predict-branches',
     tags: ['branch prediction', 'cpu', 'pipelines', 'speculative execution', 'hardware'],

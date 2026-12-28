@@ -1,0 +1,195 @@
+import { Callout } from '@/components/Callout';
+
+## The promise hiding inside every database
+
+Every time you book the last seat on a flight, reserve a hotel room, place an order for the final item in stock, or save a document that several people are editing at once, a database is making you a quiet promise. The promise is not merely that your data will be stored. Storage is easy. The promise is that a group of related changes will happen together or not at all, that other users will not see your half-finished work, that the rules you declared about your data will still hold when thousands of requests arrive in the same second, and that once the system tells you "done," the result will survive a power cut, a crashed process, or a server that simply stops answering.
+
+That bundle of promises has a name: a **transaction**. And the classic description of what a transaction guarantees is the acronym **ACID** — Atomicity, Consistency, Isolation, and Durability. The term was popularized in the early 1980s by researchers Andreas Reuter and Theo Härder, building on earlier work by Jim Gray, who had spent the 1970s formalizing how systems should behave when things go wrong halfway through an operation. Four decades later, ACID remains the vocabulary engineers use to reason about correctness, even in systems that deliberately relax parts of it.
+
+This article explains how those guarantees are actually implemented. We will look at what each letter of ACID really means (and what it does not mean), how databases let many transactions run at the same time without corrupting each other, what the standard isolation levels protect you from and what anomalies they still allow, and how the write-ahead log — a deceptively simple idea — makes it possible to recover a consistent database after a crash. Along the way we will meet locking, multiversion concurrency control, two-phase commit, checkpoints, and the trade-offs that every real system, from PostgreSQL to SQLite to globally distributed databases, has to make.
+
+<Callout title="The one-sentence version" tone="green">
+A transaction groups several reads and writes into one unit that either commits completely or rolls back completely; the database enforces this with concurrency control (locks or multiple versions of each row) while transactions run, and with a write-ahead log written to durable storage before any change is acknowledged, so a crash can always be recovered to a consistent state.
+</Callout>
+
+## Why single statements are not enough
+
+Consider an online store. A customer buys the last copy of a book. The application must decrement the inventory count, create an order record, record a shipment, and update the customer's order history. If the server crashes after decrementing inventory but before creating the order, the book vanishes from stock without anyone buying it. If two customers buy the last copy simultaneously and both read "one remaining" before either writes, the store sells one book twice. If the order is created but the shipment record is not, the warehouse never sends anything and the customer waits forever.
+
+None of these failures involves a broken disk or a buggy query. Each individual statement can be perfectly correct while the overall result is nonsense, because correctness here is a property of the *group* of statements and of how groups interleave. That is exactly the gap transactions fill. By wrapping the four statements in a transaction, the application tells the database: treat this as one indivisible step, keep other transactions from interfering with it in harmful ways, and do not tell me it succeeded until it can survive a crash.
+
+It is worth pausing on how unusual this is. Most of computing offers no such guarantee. If a program updates three files and crashes in the middle, you get whatever partial state happened to reach disk. Databases are special because they were designed, from the beginning, around the assumption that crashes and concurrency are normal events, not exceptional ones. The machinery described in this article — logs, locks, versions, recovery procedures — exists because database researchers took failure seriously as a first-class design constraint.
+
+## Atomicity: all or nothing
+
+**Atomicity** means a transaction is indivisible: either all of its changes take effect, or none of them do. If any part fails — a constraint violation, a deadlock victim chosen for rollback, a crash, an explicit `ROLLBACK` from the application — the database undoes every change the transaction made, as if it had never run.
+
+Notice what atomicity does not say. It does not say the transaction succeeds. It says the outcome is binary. The application still has to handle the failure case, usually by retrying. What atomicity removes is the third, dreaded outcome: *partially* applied, with no clear record of which parts landed.
+
+Implementing atomicity requires the ability to undo. Databases achieve this in one of two broad ways. The first is to record enough information to reverse each change: before modifying a row, write its old value (or a description of how to restore it) into a log. Rollback then replays those undo records in reverse order. The second is to never modify the original data in place at all: write new versions of changed rows elsewhere, and make them visible with a single atomic flip at commit time. If the transaction aborts, its versions are simply discarded and nobody ever saw them. Real systems blend these ideas, but the principle is constant — there is always a way back to the state before the transaction began.
+
+Atomicity also has a subtle boundary: it covers the database, not the outside world. If your transaction sends an email, calls a payment API, or writes a file, rolling back the transaction will not unsend the email. Experienced engineers therefore keep external side effects out of transactions, or record an intention to perform them inside the transaction (a pattern called the transactional outbox) and act on it only after commit. The database can only make its own state atomic.
+
+## Consistency: the rules still hold
+
+**Consistency** is the most misunderstood letter of ACID. It means that a transaction moves the database from one valid state to another valid state, where "valid" is defined by the constraints declared in the schema: primary keys are unique, foreign keys point at rows that exist, a column declared `NOT NULL` is never null, a check constraint such as "quantity is never negative" always holds.
+
+Two clarifications matter. First, consistency is partly the application's responsibility. The database enforces the rules you declared; it cannot enforce rules you never wrote down. If your business logic says an order total must equal the sum of its line items but you never express that as a constraint or maintain it correctly in code, no transaction machinery will save you. ACID consistency guarantees that declared invariants survive transactions, not that your data is meaningful.
+
+Second, this "C" is a completely different concept from the "C" in the CAP theorem, which concerns whether all replicas of a distributed system agree on the latest value. The collision of terminology has confused generations of engineers. ACID consistency is about validity with respect to constraints; CAP consistency is about recency across replicas. A system can have either, both, or neither.
+
+In practice, consistency is enforced at statement time and at commit time. Some constraints are checked immediately as each row changes; others, such as certain foreign keys, can be deferred until commit, which lets a transaction pass through temporarily invalid states — for example, inserting a parent and child row in either order — as long as everything is valid by the end. If a check fails, the transaction (or the offending statement) is rolled back, preserving atomicity.
+
+## Isolation: concurrent, but not interfering
+
+**Isolation** addresses the second great hazard: many transactions running at once. The strongest form, called **serializability**, means the result of running transactions concurrently is the same as if they had run one at a time in some order. They do not literally run one at a time — that would destroy performance — but the database guarantees an outcome *equivalent* to some serial execution. Each transaction behaves as if it had the database to itself.
+
+Full serializability is expensive, so the SQL standard defines weaker **isolation levels** that permit specific anomalies in exchange for speed and fewer aborts. Understanding these levels is essential, because most production databases default to something weaker than serializable, and the anomalies are not theoretical — they are the source of real bugs in real applications.
+
+The classic anomalies, from mildest to most severe, are:
+
+- **Dirty read.** A transaction reads data written by another transaction that has not committed yet. If that other transaction rolls back, the first one has based its decisions on data that never officially existed.
+- **Non-repeatable read.** A transaction reads the same row twice and gets different values, because another transaction committed an update in between. Decisions made from the first read may no longer match the second.
+- **Phantom read.** A transaction runs the same query twice and the *set* of matching rows changes, because another transaction inserted or deleted rows that satisfy the condition. The rows it read did not change; new rows appeared out of nowhere, like phantoms.
+- **Write skew.** Two transactions each read a set of rows, make a decision that is valid based on what they read, and write to *different* rows — yet the combined result violates a rule. The classic example is an on-call rota where at least one doctor must remain on duty: two doctors each check that two people are on call, each concludes it is safe to leave, and both leave. Neither overwrote the other's write, so simple row locking does not prevent it.
+- **Lost update.** Two transactions read the same value, both compute a new value from it, and both write; the second write silently overwrites the first, losing one of the updates. Incrementing a counter by reading it into application code and writing back the result is the usual culprit.
+
+The four standard isolation levels map onto these anomalies as follows:
+
+| Isolation level | Dirty reads | Non-repeatable reads | Phantom reads | Write skew | Typical cost |
+| --- | --- | --- | --- | --- | --- |
+| Read Uncommitted | Possible | Possible | Possible | Possible | Lowest; rarely used |
+| Read Committed | Prevented | Possible | Possible | Possible | Default in PostgreSQL, Oracle, SQL Server |
+| Repeatable Read | Prevented | Prevented | Possible in the standard; prevented by some engines | Possible | Default in MySQL InnoDB |
+| Serializable | Prevented | Prevented | Prevented | Prevented | Highest; more aborts and retries |
+
+A few practical notes hide inside that table. Read Committed, the most common default, guarantees only that you never see uncommitted data and that each *statement* sees a consistent snapshot as of the moment the statement started. Within one transaction, two statements can see different worlds. That is fine for many workloads and treacherous for others, particularly read-modify-write patterns spread across several statements. Repeatable Read gives the whole transaction one stable snapshot, which feels much more like running alone, but write skew can still slip through in engines that implement it with snapshots. Serializable closes every hole, at the price of occasionally aborting a transaction that would have broken the illusion, forcing the application to retry.
+
+<Callout title="The default is a decision, not a detail" tone="blue">
+Most applications run at Read Committed because it is the default, not because anyone chose it. That level prevents dirty reads but allows lost updates and write skew. If your code reads a value, decides something, and writes based on that decision, either raise the isolation level, lock the rows explicitly with SELECT ... FOR UPDATE, or make the update atomic in a single statement. Choosing deliberately is the difference between a system that is correct and one that is usually correct.
+</Callout>
+
+## How isolation is implemented: locks
+
+The oldest mechanism for isolation is **locking**. Before reading or writing a row, a transaction acquires a lock on it. Shared locks allow many readers at once; exclusive locks allow one writer and block everyone else. A widely used protocol, **two-phase locking**, says a transaction first acquires all the locks it needs (the growing phase) and then releases them (the shrinking phase), never acquiring a new lock after releasing one. Strict variants hold write locks until commit. Followed correctly, two-phase locking guarantees serializability, because conflicting transactions are forced into an order consistent with who locked what first.
+
+Locking is conceptually simple and works well when transactions are short and contention is low. Its weaknesses appear under load. Readers block writers and writers block readers, so a long-running reporting query can stall updates, or be stalled by them. Worse, transactions can **deadlock**: transaction A holds a lock on row 1 and waits for row 2, while transaction B holds row 2 and waits for row 1. Neither can proceed. Databases detect deadlocks by looking for cycles in the wait-for graph and abort one victim, which the application must retry. Careful lock ordering — always acquiring locks in the same global order — reduces deadlocks but cannot eliminate them in complex applications.
+
+There is also a granularity problem. Locking individual rows is precise but does not stop phantoms: if you query "all orders over 100 dollars" and lock the rows you found, another transaction can still insert a new qualifying order. Preventing that requires predicate locks or index-range locks, which lock the *condition* rather than the rows. Engines that rely purely on locking must implement some version of this to offer the higher isolation levels, and it is one reason pure locking fell out of favor for read-heavy workloads.
+
+## How isolation is implemented: multiple versions
+
+The alternative, now dominant in systems such as PostgreSQL, Oracle, and MySQL's InnoDB engine, is **multiversion concurrency control**, or MVCC. Instead of overwriting a row when it is updated, the database keeps the old version and writes a new one, each stamped with the transaction that created it and, when superseded, the transaction that ended its life. A reading transaction sees the version that was current as of its snapshot — typically the moment the transaction or statement began — and simply ignores newer versions. Writers create new versions without disturbing readers.
+
+The slogan of MVCC is that readers do not block writers and writers do not block readers. A long analytical query can read a stable snapshot of the database as it was an hour ago while updates stream in, each creating fresh versions alongside the old. This is a profound operational advantage, and it is why MVCC won.
+
+The costs are real but different. Old versions accumulate and must be garbage-collected once no active transaction can still see them; PostgreSQL calls this process VACUUM, and neglecting it leads to table bloat. Write-write conflicts still need resolution: if two transactions try to update the same row, one must wait or abort, because both cannot create the next version. And snapshot isolation, the natural isolation level of MVCC, still permits write skew, since two transactions reading the same snapshot and writing disjoint rows never technically conflict. Closing that final gap requires extra machinery — PostgreSQL's Serializable Snapshot Isolation, for example, tracks read-write dependencies between transactions and aborts one when a dangerous pattern forms, delivering true serializability with far less blocking than locking, at the cost of occasional serialization failures that applications must retry.
+
+![Illustration of a database cylinder surrounded by four interlocking rings, with concurrent transaction streams entering in order and a glowing write-ahead log feeding into storage below](/images/how-database-transactions-acid-work.jpg)
+
+## Durability: committed means committed
+
+**Durability** is the promise that once a transaction commits, its effects survive failures — process crashes, operating system crashes, and power loss. Note the precise boundary: durability applies after the database has acknowledged the commit. If the connection drops at exactly the wrong moment, the application may not know whether the commit succeeded, and must check. But if the database said "committed," the data must be there after recovery, no matter what.
+
+Durability sounds simple and is anything but, because of how storage actually works. Writing data to a file does not mean it is on disk; the operating system buffers writes in memory and flushes them lazily for performance, and the disk itself has a volatile write cache. A power failure can discard everything still in those buffers. To make a commit durable, the database must force the relevant bytes all the way to persistent media — typically with an `fsync` call or direct I/O with cache flushing — and only then acknowledge the commit. That forced flush is often the single most expensive operation in the whole transaction, because it waits on physical storage while everything else happens at memory speed.
+
+This cost shapes database design. If every commit required writing every changed page of the database to disk, throughput would collapse: a transaction touching rows scattered across fifty pages would need fifty random writes flushed before it could return. The solution is the subject of the next section, and it is one of the most elegant ideas in all of systems engineering.
+
+## The write-ahead log
+
+The **write-ahead log**, or WAL, rests on one rule, stated in its name: before any change is written to the main database files, a description of that change must first be written to a sequential log on durable storage. "Write ahead" means the log goes first, always. If the system crashes, the log contains a complete recipe for reconstructing every committed change, whether or not the main files were ever updated.
+
+Why does this help? Because appending to a log is a *sequential* write, and sequential writes are dramatically cheaper than random writes, especially on spinning disks but also on flash storage. A commit needs to flush only the log records for its changes — often a few hundred bytes appended at the end of one file — rather than every page it touched. The actual data pages can be written later, lazily, in batches, in whatever order is efficient, because the log already guarantees the information is safe. This decoupling of *durability* (the log flush at commit) from *data placement* (page writes whenever convenient) is the central trick of modern database storage.
+
+Each log record is identified by a **log sequence number**, or LSN, a monotonically increasing address that gives every change a position in the total order of history. Pages in the database carry the LSN of the last change applied to them. During recovery, the database can therefore tell, for each page, whether a given log record is already reflected in it or still needs to be applied. Records typically describe changes at the page level — "on page 412, at offset 96, these bytes changed from X to Y" — which makes replay fast and mechanical, requiring no query execution and no interpretation of application logic.
+
+The commit protocol then looks like this. A transaction makes its changes in memory, generating log records as it goes. At commit, it appends a commit record and flushes the log up to and including that record to durable storage. Only when the flush completes does the database tell the application the transaction committed. If the system crashes before the flush, the transaction is treated as never having happened; if it crashes after, recovery will find the commit record and ensure the changes are applied. The flush is the precise instant at which a transaction becomes real.
+
+<Callout title="Why the log must go first" tone="green">
+Imagine the opposite order: update the data page on disk, then write the log. A crash between the two leaves a changed page with no record of which transaction changed it or whether that transaction committed. Recovery cannot tell whether to keep the change or undo it. Writing the log first inverts the problem into a safe one: the log may describe changes that never reached the data files, but replaying them is always possible. Every crash state is recoverable because the information needed for recovery is guaranteed to be durable before the state it describes can exist.
+</Callout>
+
+## Recovery: redo, undo, and checkpoints
+
+When a database restarts after a crash, its data files are in an unknown, possibly inconsistent state: some pages reflect committed transactions, some reflect uncommitted ones, some writes were torn in half by the power failure. Recovery, classically described by the ARIES algorithm developed at IBM in the early 1990s, restores consistency in three phases.
+
+First, **analysis**: scan the log from the last checkpoint to determine which transactions were active at the crash and which pages might be dirty. Second, **redo**: replay history, reapplying every logged change from the appropriate point onward, bringing the database to exactly the state it was in at the moment of the crash — including changes from transactions that never committed. This "repeat history" approach sounds counterintuitive but simplifies everything: after redo, the database is a faithful image of the crash moment. Third, **undo**: roll back every transaction that was active and uncommitted at the crash, using the undo information in the log, in reverse order. When undo finishes, the database reflects exactly the set of committed transactions. Atomicity and durability are both restored.
+
+Replaying the entire log from the beginning of time would make recovery slower every day, so databases take periodic **checkpoints**. A checkpoint flushes dirty pages to the data files and records a position in the log before which everything is guaranteed to be reflected on disk. Recovery only needs to start from the latest checkpoint, bounding restart time. Checkpoints also allow old log segments to be archived or deleted — although keeping them enables **point-in-time recovery**, where a backup plus the archived log can reconstruct the database as of any chosen moment, such as the second before an accidental `DELETE` without a `WHERE` clause.
+
+One more detail deserves mention because it bites real systems: **torn pages**. Storage hardware writes in sectors, but database pages are larger, so a crash mid-write can leave a page that is half old and half new — neither version, and unreadable. Databases defend against this with checksums to detect torn pages and with full-page images in the log: the first time a page is modified after a checkpoint, the entire page image is logged, so recovery can restore a clean copy before replaying smaller changes. This is why the WAL grows faster right after a checkpoint, a rhythm every database administrator learns to recognize.
+
+## Transactions across machines
+
+Everything so far assumed one database on one machine. The moment a transaction spans multiple machines — shards of a distributed database, or several services each with its own store — atomicity becomes a coordination problem. How do you guarantee that either every participant commits or none does, when any participant, or the network between them, can fail at any moment?
+
+The classic answer is **two-phase commit**. A coordinator asks every participant to *prepare*: write the transaction's changes to its local log, lock the affected data, and vote yes or no on whether it can commit. If all vote yes, the coordinator records the decision to commit in its own log and tells everyone to commit; if anyone votes no, or times out, everyone aborts. The prepare phase is the key insight: once a participant has voted yes, it has promised it *can* commit, so the coordinator's decision, whichever way it goes, can always be carried out eventually.
+
+The weakness is equally classic. If the coordinator crashes after participants have prepared but before they learn the decision, those participants are stuck: they hold locks, they cannot commit on their own (the decision might have been abort), and they cannot abort (it might have been commit). They must wait for the coordinator to recover. Two-phase commit is therefore a blocking protocol, and its availability cost is why many distributed systems avoid cross-shard transactions, restrict them, or replace the single coordinator with a consensus protocol such as Paxos or Raft so the decision itself is replicated and survives failures. Modern distributed databases — systems in the family of Google's Spanner and its open-source relatives — combine consensus-replicated logs with careful clock synchronization to offer serializable transactions across continents, at latencies that would have seemed absurd a generation ago.
+
+At the application level, the same problem appears as the microservices dilemma. A workflow spanning an orders service, an inventory service, and a shipping service cannot use one database transaction. The common patterns are **sagas**, where each step is a local transaction with a compensating action to undo it if a later step fails, and the transactional outbox mentioned earlier, which at least guarantees that messages about a committed change are eventually published. These patterns trade the clean guarantees of ACID for availability and autonomy, and they demand that application code handle intermediate states that a single database would have hidden. Knowing exactly which guarantee you are giving up — usually isolation, since other services can see half-finished sagas — is what separates a deliberate design from an accident.
+
+## The performance side of correctness
+
+Transactions are not free, and understanding where the time goes helps you design systems that are both correct and fast. The dominant costs are usually the log flush at commit, lock or version contention on hot rows, and the sheer volume of log generated by large transactions.
+
+**Group commit** attacks the first cost: instead of flushing the log for each transaction separately, the database briefly batches several committing transactions and flushes once for all of them, amortizing the storage latency across the group. A single flush that takes a millisecond can acknowledge dozens of transactions that arrived during that millisecond. This is why databases often achieve higher commit throughput under load than in single-threaded benchmarks — concurrency, usually the enemy, becomes an ally.
+
+Contention is the second cost. A single row updated by every transaction — a global counter, a popular product's inventory — serializes all of them, because each must wait for the previous version to commit. Techniques include sharding the counter into many rows summed at read time, using atomic in-place increments that hold the lock briefly, or moving the hot operation out of the transactional path entirely. The general lesson is that transaction duration matters enormously: a transaction that stays open while waiting for user input or a network call holds locks or pins old versions the whole time. Keep transactions short, do not do network I/O inside them, and fetch what you need before you begin.
+
+Finally, some systems deliberately relax durability for speed, offering settings that acknowledge commits before the log flush completes. This can multiply throughput, at the price of losing the most recent transactions in a crash — while still preserving atomicity and consistency of whatever survives. It is a legitimate choice for data that can be reconstructed, such as caches, sessions, or telemetry, and a dangerous one for anything else. The important thing is that it be a choice, made with open eyes, rather than a default nobody examined.
+
+| Mechanism | What it guarantees | Main cost | Where you meet it |
+| --- | --- | --- | --- |
+| Two-phase locking | Serializability | Blocking, deadlocks | Older engines, strict workloads |
+| MVCC snapshots | Readers never block writers | Version storage, garbage collection | PostgreSQL, Oracle, InnoDB |
+| Serializable snapshot isolation | Serializability without read locks | Occasional aborts, retries | PostgreSQL serializable level |
+| Write-ahead log | Durability and crash recovery | Flush latency at commit | Nearly every database |
+| Two-phase commit | Atomicity across machines | Blocking if coordinator fails | Distributed transactions, XA |
+| Sagas | Eventual completion across services | Visible intermediate states, compensation logic | Microservice workflows |
+
+## Choosing guarantees in practice
+
+For most applications, a sensible default posture looks like this. Use transactions around every multi-statement unit of work that must succeed or fail together — which is most writes that touch more than one row. Keep them short. Prefer single-statement atomic updates (`UPDATE counters SET n = n + 1 WHERE id = ?`) over read-modify-write cycles in application code, because the database can execute the former without any window for interference. Declare constraints in the schema for every invariant you care about, so consistency is enforced even when application code has a bug. Handle serialization failures and deadlocks with automatic retries, since both are normal events at higher isolation levels, not signs of corruption.
+
+Raise the isolation level selectively, where the anomalies actually threaten correctness: financial-style invariants, inventory that must never go negative, scheduling rules like the on-call rota. Serializable transactions with retry logic are often simpler to reason about than hand-placed locks, and modern engines make them fast enough for a surprising share of workloads. Where you stay at Read Committed, audit the read-decide-write patterns and protect them with explicit row locks or atomic updates.
+
+And respect the log. Monitor checkpoint frequency, WAL volume, and replication lag if you run replicas — the same log that enables recovery is what streams to replicas to keep them current, which is why a replica is, at heart, a machine replaying someone else's history. Backups plus archived logs give you point-in-time recovery; test that recovery actually works, because an untested backup is a hope, not a plan.
+
+## What to remember
+
+A transaction is a promise that a group of changes behaves as one indivisible, interference-free, crash-proof step. Atomicity makes the outcome binary, consistency preserves the rules you declared, isolation controls how concurrent transactions may affect each other, and durability ensures that "committed" means forever. Underneath, the implementation rests on two great ideas: concurrency control — locks or multiple versions — to keep transactions from corrupting each other while they run, and the write-ahead log, which records every change durably before it is applied anywhere else, so that any crash can be recovered by replaying history and undoing whatever never committed.
+
+Once you see those two ideas clearly, much of database behavior stops being mysterious. Isolation levels are dials on the first idea. Checkpoints, replication, and point-in-time recovery are consequences of the second. And the distributed systems debates of the last two decades are, at bottom, arguments about how much of this beautiful single-machine promise can be preserved when the machine becomes a planet full of them. The promise itself, though, has not changed since Jim Gray formalized it: all or nothing, as if alone, forever. Everything else is engineering in service of those few words.
+
+## Frequently asked questions
+
+### What does ACID stand for, and why does it matter?
+
+ACID stands for Atomicity, Consistency, Isolation, and Durability. Together they describe the guarantees a database transaction provides: all of its changes apply or none do, declared constraints such as uniqueness and foreign keys always hold, concurrent transactions do not interfere with each other beyond what the chosen isolation level permits, and once a commit is acknowledged the result survives crashes and power loss. These guarantees let application code reason about multi-step updates as single indivisible operations instead of manually handling every possible crash and interleaving.
+
+### What is the difference between Read Committed and Serializable isolation?
+
+Read Committed, the default in PostgreSQL and several other databases, guarantees that a transaction never reads uncommitted data and that each statement sees a consistent snapshot. However, different statements in the same transaction can see different data, and anomalies such as lost updates and write skew remain possible. Serializable is the strongest level: the outcome is guaranteed to equal some one-at-a-time execution of the transactions, eliminating all of those anomalies. The price is that the database may abort some transactions with serialization errors, so applications using it should retry automatically.
+
+### How does a write-ahead log make commits durable?
+
+Before any change is applied to the main database files, a description of the change is appended to a sequential log and flushed to durable storage. A transaction is acknowledged as committed only after its commit record is safely in the log. If the system crashes, recovery replays the log to reapply committed changes that had not yet reached the data files and undoes changes from transactions that never committed. Because appending to a log is a fast sequential write, this is far cheaper than flushing every modified data page at commit time.
+
+### What is write skew, and how do you prevent it?
+
+Write skew occurs when two transactions each read the same data, make a decision that is valid based on what they read, and write to different rows, yet the combined result breaks a rule. A classic case is two on-call doctors each seeing that two people are on duty and both deciding to leave. Snapshot-based isolation levels such as Repeatable Read do not prevent it, because the writes do not conflict directly. Prevention options include using Serializable isolation, locking the rows the decision depends on with SELECT ... FOR UPDATE, or expressing the rule as a database constraint.
+
+### Do distributed databases still provide ACID transactions?
+
+Many do, but it costs more. Atomicity across machines requires a coordination protocol such as two-phase commit, often combined with consensus algorithms like Paxos or Raft so the commit decision survives failures. Systems in the Spanner family provide serializable transactions across data centers with careful clock synchronization. Other distributed systems deliberately relax isolation or atomicity for availability and lower latency, offering eventual consistency instead. The right choice depends on whether your application values strict correctness or uninterrupted availability more when the network fails.
+
+## Free tools to try
+
+Working with documents alongside your database exports and reports is easier with the right utilities. These free tools handle common PDF jobs right in your browser:
+
+- [Compare PDF](https://meridianparagon.com/compare-pdf) — compare two PDF files side by side to spot differences between versions.
+- [Remove PDF Pages](https://meridianparagon.com/remove-pdf-pages) — delete unwanted pages from a PDF document in a few clicks.
+- [Rotate PDF](https://meridianparagon.com/rotate-pdf) — rotate individual pages or the whole document to the correct orientation.
+- [Watermark PDF](https://meridianparagon.com/watermark-pdf) — add a text or image watermark to protect and label your documents.
+- [PDF Form Filler](https://meridianparagon.com/pdf-form-filler) — fill in PDF form fields online without installing any software.

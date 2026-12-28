@@ -1,0 +1,170 @@
+import { Callout } from '@/components/Callout';
+
+## The internet has no traffic lights, so every sender has to guess
+
+Imagine thousands of cars merging onto a highway with no traffic lights, no speed limits posted, and no central controller. Each driver can only watch one thing: whether the cars they sent ahead seem to arrive smoothly or start disappearing. Drive too slowly and the road sits empty while everyone waits. Drive too fast and the merge point jams, cars pile up, and throughput collapses for everybody. That is, almost exactly, the problem TCP congestion control solves every millisecond on the internet.
+
+TCP, the Transmission Control Protocol, carries the bulk of the web, email, file transfers, and most application traffic. The network underneath it — routers, switches, Wi-Fi access points, undersea cables — offers no guarantees. Routers have finite buffers. When packets arrive faster than a link can forward them, the buffers fill, queues grow, delay balloons, and eventually packets are dropped. Nobody sends the sender a polite message saying "please slow down to 43 megabits per second." The sender has to infer the capacity of a path it cannot see, shared with strangers it cannot count, and adjust its speed continuously as conditions change.
+
+This article explains how that inference works. We will look at the congestion window that limits how much data a sender may have in flight, the slow start and congestion avoidance phases that probe for bandwidth, the loss signals that force a retreat, and the modern algorithms — CUBIC, BBR, and their relatives — that decide how aggressively to push. Along the way we will cover bufferbloat, explicit congestion notification, pacing, and why a video call can stutter while a file download on the same connection looks perfectly fast.
+
+<Callout title="The one-sentence version" tone="green">
+TCP congestion control is a feedback loop: the sender keeps a congestion window limiting unacknowledged data in flight, grows that window while acknowledgments return smoothly, and cuts it — sometimes in half, sometimes to almost nothing — when packets are lost or delayed, so that millions of independent senders share bottleneck links without any central coordination.
+</Callout>
+
+## Why congestion is different from flow control
+
+Two different limits govern how fast a TCP sender may transmit, and confusing them is the most common misunderstanding in networking courses.
+
+**Flow control** protects the receiver. Every TCP acknowledgment carries a receive window, often written rwnd, advertising how much buffer space the receiving application has free. If a phone is slow to read data from its socket, it shrinks the advertised window, and the sender must stop even if the network is idle. Flow control is a private agreement between the two endpoints.
+
+**Congestion control** protects the network itself — the routers and links in between. The sender maintains a second limit, the congestion window or cwnd, which represents its current estimate of how much data the path can hold in flight without causing queues and loss. The actual amount of unacknowledged data allowed at any moment is the smaller of the two windows. In most bulk transfers over healthy receivers, cwnd is the binding constraint, which is why congestion control, not flow control, determines your download speed.
+
+The distinction matters because the signals differ. Flow control is explicit: the receiver tells you its window in every acknowledgment. Congestion control has no such channel. The sender must deduce congestion from side effects — acknowledgments arriving late, acknowledgments not arriving at all, or, in networks that support it, explicit marks placed on packets by routers. Everything clever about congestion control comes from squeezing a reliable speed estimate out of those indirect signals.
+
+## The congestion window and the bandwidth-delay product
+
+The congestion window is measured in bytes (or, in textbooks, in segments). If cwnd is 64 kilobytes and the round-trip time to the server is 50 milliseconds, the sender can have at most 64 kilobytes unacknowledged at once, which caps throughput at roughly 64 kilobytes per 50 milliseconds — about 10 megabits per second — no matter how fast the physical links are. Throughput, in other words, is window divided by round-trip time. To fill a fast, long path, the window must be large.
+
+How large? The key quantity is the **bandwidth-delay product**, or BDP: bottleneck bandwidth multiplied by round-trip time. A 1 gigabit per second path with a 100 millisecond round trip has a BDP of 100 megabits, or 12.5 megabytes. That is the amount of data that must be in flight — spread across the cable, in transit — to keep the bottleneck link busy every instant. If cwnd is smaller than the BDP, the link idles part of each round trip and throughput suffers. If cwnd is much larger than the BDP, the excess data has nowhere to go except into router queues, adding delay and eventually loss. The entire game of congestion control is keeping cwnd near the BDP of a path whose bandwidth and delay keep changing.
+
+This is also why window scaling mattered historically. The original TCP header allowed a maximum window of 64 kilobytes, which on a transatlantic path capped a single connection at a few megabits per second regardless of the hardware. The window scale option, negotiated during the handshake, lets modern TCP advertise windows of up to about a gigabyte, removing that artificial ceiling. Today the limits are almost always the congestion algorithm and the path itself, not the header format.
+
+### ACK clocking: the heartbeat of the sender
+
+TCP is self-clocking. The sender does not transmit on a timer; it transmits when acknowledgments come back. Each ACK confirms that data left the network at the far end, which roughly means room has opened up for new data to enter. On a stable path, ACKs return spaced out by the bottleneck link's transmission rate, so new packets are injected at exactly the rate the bottleneck can handle. This elegant mechanism, called **ACK clocking**, means a well-behaved TCP flow naturally matches its sending rate to the bottleneck once it is running steadily.
+
+ACK clocking breaks down at the edges, though. If the sender dumps a whole window of packets at once — after an idle period, for example — they arrive at the bottleneck as a burst, overflowing buffers even if the average rate is fine. Modern stacks therefore add **pacing**: spreading packets evenly over the round-trip time rather than releasing them in clumps whenever ACKs arrive. We will return to pacing later, because it quietly transformed how well modern algorithms behave.
+
+## Slow start: probing with exponential growth
+
+A new connection knows nothing about the path. It could be a phone on congested hotel Wi-Fi or a server in the same datacenter rack. Sending a megabyte immediately would be reckless; sending one packet per round trip would take forever to reach full speed. TCP's answer is **slow start**, which despite its name is aggressively exponential.
+
+The sender begins with a small initial window — historically one or two segments, today typically ten segments, about 14.6 kilobytes with standard Ethernet-sized packets. For every acknowledgment that returns, cwnd grows by roughly one segment. Because a full window of ACKs returns each round trip, the window doubles every round-trip time: 10, 20, 40, 80, 160 segments, and so on. Within a handful of round trips the sender can go from a trickle to filling a serious broadband link. A web page fetch on a fresh connection spends much of its life in slow start, which is why the initial window size and the number of round trips to first byte matter so much for web performance.
+
+Exponential growth cannot continue forever; it would overshoot the BDP and slam into loss. Slow start ends when one of three things happens: a packet is lost, the window reaches a threshold called ssthresh (the slow start threshold), or a heuristic such as HyStart notices round-trip times inflating — an early sign that queues are building — and exits gracefully before loss occurs. At that point the connection moves into the steadier phase.
+
+<Callout title="Slow start is not slow" tone="blue">
+The name is a historical artifact. The original alternative was sending a full window immediately, which caused collapse. Slow start begins cautiously but doubles every round trip, so it reaches high speed in a few hundred milliseconds on most paths. The genuinely slow phase, by design, is the one that follows.
+</Callout>
+
+## Congestion avoidance and the famous sawtooth
+
+After slow start, classic TCP enters **congestion avoidance**, governed by a rule called AIMD: additive increase, multiplicative decrease. For each round trip without loss, cwnd grows by about one segment — a gentle linear probe for more bandwidth. When loss is detected, cwnd is cut multiplicatively, traditionally in half. Plot the window over time and you get the famous sawtooth: a slow ramp up, a sudden drop, a slow ramp up again.
+
+AIMD is not an arbitrary choice; it has a beautiful fairness property. Suppose two flows share a bottleneck, one sending fast and one slowly. Additive increase gives both the same absolute growth, while multiplicative decrease takes more from the flow that has more. Over repeated cycles, the two windows converge toward equality. This is how the internet achieves a rough fairness between competing connections without any router keeping score. The convergence is slow and imperfect — flows with shorter round-trip times ramp faster and grab more than their share, a known bias — but the mechanism is remarkably robust for something so simple.
+
+The sawtooth also reveals the deep assumption of classic TCP: loss is the signal that the limit has been reached, so a well-tuned flow must periodically cause a small amount of loss to discover that it is going as fast as possible. On a path with huge buffers, the window keeps growing, queues keep lengthening, and latency climbs long before any packet drops. The flow gets its throughput, but everything else sharing that queue — your video call, your game, your DNS lookup — waits behind a mountain of buffered data. That pathology has a name, bufferbloat, and fixing it drove much of the last fifteen years of congestion control research.
+
+## How loss is detected: duplicate ACKs and timeouts
+
+The sender learns about loss through two very different channels, and its reaction depends on which one fires.
+
+The gentler channel is the **duplicate acknowledgment**. TCP receivers acknowledge the highest in-order byte they have seen. If a packet goes missing but later packets keep arriving, the receiver keeps re-acknowledging the same point, generating duplicate ACKs. Three duplicate ACKs in a row are taken as strong evidence that a specific packet was lost while the path itself still works — later packets are clearly getting through. The sender then performs **fast retransmit**, resending the missing segment immediately without waiting for a timer, and enters **fast recovery**, cutting cwnd (by half in classic Reno) but continuing to send new data as ACKs arrive. The connection stumbles but does not stop.
+
+The harsher channel is the **retransmission timeout**, or RTO. If no acknowledgment arrives for an extended period — the sender estimates round-trip time and its variance, then sets a timer comfortably above both — the sender assumes something is badly wrong: perhaps the path collapsed, or a burst of loss wiped out a whole window. It retransmits the oldest unacknowledged segment, slashes cwnd back to a minimal value, and re-enters slow start. Timeouts are devastating for throughput, which is why modern TCP works hard to avoid them: selective acknowledgments (SACK) let the receiver report exactly which blocks arrived, so the sender can repair multiple losses in one round trip, and tail loss probes send a quick extra segment to trigger duplicate ACKs when the end of a transfer is lost, converting a would-be timeout into a fast recovery.
+
+There is a subtlety that matters on real networks, especially Wi-Fi and mobile links: not all loss means congestion. A packet can be corrupted by radio interference or dropped during a handoff on a link that is nowhere near full. Classic TCP cannot tell the difference and slows down anyway, which is one reason throughput on lossy wireless links historically disappointed. Modern algorithms use additional signals — delay, delivery rate, loss patterns — to avoid overreacting to random loss.
+
+![Illustration of a glowing stream of data packets flowing through routers toward a narrow bottleneck, with queued packets and a rising and falling sawtooth graph of light above the stream](/images/how-tcp-congestion-control-works.jpg)
+
+## Bufferbloat, AQM, and explicit congestion notification
+
+For years, the industry's answer to loss was bigger buffers. Memory got cheap, so routers and modems shipped with enormous queues, reasoning that buffering more packets meant dropping fewer. The unintended consequence was **bufferbloat**: standing queues that added hundreds of milliseconds — sometimes seconds — of delay under load. A file download filled the modem's buffer, and every interactive packet behind it waited. Web pages felt sluggish, calls broke up, and games lagged, all while speed tests reported excellent bandwidth. Throughput was fine; latency under load was terrible.
+
+Two families of fixes emerged. The first lives in routers: **active queue management**, or AQM. Instead of waiting for a buffer to overflow, AQM algorithms like CoDel and fq_codel monitor how long packets spend in the queue and drop or mark a small fraction early, signaling senders to slow down before delay builds up. Fair queueing variants also isolate flows from each other, so one bulk transfer cannot impose its queue on everyone else. AQM is now standard in many home routers and is a major reason modern connections feel responsive under load.
+
+The second fix is **explicit congestion notification**, ECN. With ECN, a router whose queue is growing can set a mark in the IP header of passing packets instead of dropping them. The receiver echoes that mark back to the sender in its acknowledgments, and the sender reduces its window as if a loss had occurred — but no packet was actually lost, so nothing needs retransmitting. ECN gives senders an early, precise congestion signal, and newer variants such as L4S (Low Latency, Low Loss, and Scalable throughput) aim to make that signal fine-grained enough that delay-sensitive traffic can share links with bulk transfers at near-zero queueing. ECN only works when both endpoints and the path support it, which long limited deployment, but support in operating systems, CDNs, and datacenters has grown steadily.
+
+<Callout title="Why your call stutters during a big download" tone="green">
+The download is not stealing all the bandwidth; it is filling a queue. Interactive packets wait behind bulk data in an oversized buffer, so their delay spikes even though average throughput looks healthy. Algorithms that react to delay or pacing that spreads packets out, plus AQM in the router, all attack this same problem from different sides.
+</Callout>
+
+## The algorithm zoo: Reno, CUBIC, BBR, and friends
+
+Everything described so far is a framework; the specific rules for growing and shrinking the window define a congestion control algorithm, and the choice has outsized effects. Linux alone ships more than a dozen. The important ones:
+
+| Algorithm | Primary signal | Window behavior | Where you meet it |
+| --- | --- | --- | --- |
+| Reno / NewReno | Packet loss | Halve window on loss, grow one segment per round trip | The classic textbook algorithm, still a fallback |
+| CUBIC | Packet loss, time-based | Cubic growth curve, gentle near the previous maximum, aggressive far from it | Default on Linux and many servers for years |
+| BBR | Delivery rate and round-trip time | Models bottleneck bandwidth and propagation delay, paces at the estimated rate | Google services, YouTube, many CDNs, increasingly everywhere |
+| Vegas / delay-based | Round-trip time inflation | Keeps a small standing queue, backs off as delay rises | Research, some niche and satellite uses |
+| DCTCP | ECN marks, fraction marked | Proportional reduction based on how many packets were marked | Datacenters with ECN-capable switches |
+| Copa, PCC, Vivace | Delay and throughput utility | Optimize a utility function balancing speed and latency | Research and some video conferencing stacks |
+
+**CUBIC**, the long-time Linux default, was designed for high-bandwidth, long-delay paths where Reno's one-segment-per-round-trip growth recovered far too slowly after a loss. Its window follows a cubic function of time since the last loss event: growth is cautious near the window size where loss previously occurred, then accelerates if no loss appears, probing boldly for new capacity. Because growth depends on elapsed time rather than round trips, CUBIC also reduces the unfairness between flows with different latencies. Its weakness is inherited from its loss-based design: it still fills buffers until something drops, so it can contribute to bufferbloat on paths without AQM.
+
+**BBR**, developed at Google and first deployed in 2016, takes a fundamentally different approach. Instead of treating loss as the signal, BBR continuously estimates two quantities: the bottleneck bandwidth, measured from the rate at which acknowledgments confirm delivery, and the minimum round-trip time, which approximates pure propagation delay with empty queues. Multiplying them gives an estimate of the BDP, and BBR paces packets at a rate derived from that model, periodically probing slightly faster and slightly slower to check whether its estimates are still right. Because BBR does not need to fill queues to find the limit, it typically achieves high throughput with far lower latency, and it shrugs off random wireless loss that would cripple loss-based algorithms. BBR's critics note that its probing can be unfair to loss-based flows sharing a bottleneck — BBR may hold its rate while CUBIC backs off — and later versions (BBRv2 and v3) added explicit responses to loss and ECN to coexist more politely.
+
+Delay-based algorithms like Vegas had the right instinct decades earlier — watch round-trip time, back off before queues form — but they struggled in the wild because a delay-based flow sharing a bottleneck with a loss-based flow gets bullied: Vegas politely slows down as delay rises, Reno cheerfully fills the freed space, delay stays high, and Vegas starves. That coexistence problem is the central drama of congestion control research. Any new algorithm must not only be good in isolation; it must survive sharing the road with everyone else's algorithm.
+
+## Pacing, bursts, and the modern sending path
+
+An underappreciated part of modern performance is not how much data the algorithm allows, but the shape in which it leaves the machine. Early TCP implementations released packets in bursts whenever ACKs arrived or the application wrote data. A burst of forty packets hitting a bottleneck at line rate can overflow a small buffer instantly, even when the flow's average rate is well within capacity. The result is self-inflicted loss, retransmissions, and jitter for everyone.
+
+**Pacing** fixes the shape. The sender computes a pacing rate — roughly cwnd divided by round-trip time, sometimes with a small gain factor — and uses a high-resolution timer (in Linux, the fair queueing qdisc or TCP's internal pacing) to space packets evenly. BBR is inseparable from pacing, since its whole model is a rate rather than a window, but CUBIC flows benefit too. Pacing also interacts with offload features: modern network cards can accept large chunks and segment them in hardware (TSO and GSO), which is efficient for the CPU but can recreate bursts on the wire unless pacing and segmentation are coordinated. Much of the quiet engineering in modern kernels is about keeping the CPU savings of offload while emitting a smooth packet stream.
+
+Application behavior matters as well. A sender that writes in small pieces with delays between them — a request-response protocol, a terminal session — never builds a large window and is limited by round trips, not congestion. The Nagle algorithm, which delays small segments hoping to coalesce them, famously interacts badly with delayed acknowledgments on the receiver, adding up to hundreds of milliseconds to interactive traffic; latency-sensitive applications disable it with TCP_NODELAY. Congestion control sets the ceiling, but how the application feeds the socket decides how close to that ceiling you get.
+
+## Special environments: datacenters, Wi-Fi, and satellites
+
+The algorithms above were tuned for the public internet. Other environments stress different assumptions.
+
+In **datacenters**, round-trip times are tens of microseconds and links run at 100 gigabits per second or more, so the BDP can still be substantial while feedback arrives almost instantly. The enemy is incast: many servers replying to one request at once, overwhelming a single switch buffer in microseconds. Datacenter algorithms like DCTCP use ECN marks from switches to react proportionally and early, keeping queues tiny and tail latency predictable, because in a datacenter a single slow response can stall a request that fanned out to hundreds of machines.
+
+On **Wi-Fi**, the link layer retransmits corrupted frames, turning loss into delay and jitter. Rate adaptation, aggregation, and contention with neighboring networks make capacity vary wildly from millisecond to millisecond. Loss-based algorithms misread the environment; BBR's delivery-rate model and pacing generally fare better, and Wi-Fi drivers themselves now implement AQM and airtime fairness to stop one slow client from monopolizing the channel.
+
+On **satellite and long-haul paths**, the round-trip time may be 500 milliseconds or more, so even modest bandwidth implies a huge BDP and slow start takes many seconds to converge. Performance-enhancing proxies, larger initial windows, and algorithms that probe faster all exist because classic AIMD recovery — one segment per round trip — is hopeless when a round trip is half a second. Starlink-style low-earth-orbit links cut the delay dramatically but introduce handoffs and variable capacity, which model-based algorithms handle more gracefully than loss-based ones.
+
+## QUIC and the move to user space
+
+TCP's successor for much web traffic, **QUIC** — the transport under HTTP/3 — runs over UDP and implements reliability and congestion control in user space, inside the application or its library. The algorithms are recognizably the same family (CUBIC and BBR variants dominate), but the move matters for evolution: a browser or CDN can deploy an improved algorithm to billions of endpoints with a software update, rather than waiting for operating system kernels and middleboxes to change. QUIC also encrypts its headers, so middleboxes cannot interfere with acknowledgment behavior, and it provides richer acknowledgment information, including precise ranges and timestamps that make delivery-rate estimation cleaner.
+
+The lesson generalizes. Congestion control is no longer a fixed property of the network stack; it is a piece of software that large operators tune continuously, A/B test against real traffic, and specialize per service. A video platform optimizes for smooth playback and low rebuffering; a cloud storage service optimizes for bulk throughput; a conferencing app may abandon reliability altogether for late packets and run a delay-based controller over UDP. The right algorithm depends on what the application values.
+
+## How to see congestion control at work
+
+You do not need a lab to observe these mechanisms. On Linux, the ss command with the -i flag shows per-connection details: the algorithm in use, cwnd, round-trip time estimates, retransmissions, pacing rate, and delivery rate. Watching a large download while running a continuous ping to the same host shows bufferbloat directly: if ping latency jumps from 20 milliseconds to 300 under load, a queue somewhere is standing full. Tools like iperf3 measure achievable throughput between two machines and can select different congestion algorithms for comparison, and services that report latency under load — the responsiveness metric now built into some speed tests — capture what users actually feel far better than idle ping does.
+
+If you operate servers, the practical checklist is short. Use a modern kernel with BBR or CUBIC and pacing enabled. Ensure window scaling and SACK are on (they are by default everywhere modern). Size socket buffers so they do not cap the window below the BDP of your fastest paths. Prefer ECN where your infrastructure supports it. And measure latency under load, not just peak throughput, because that is where users live.
+
+<Callout title="Faster is not always better" tone="blue">
+An algorithm that grabs maximum throughput by keeping queues full can make the overall experience worse: pages load with high latency, calls glitch, and competing flows starve. The modern goal is high throughput with low queueing delay — filling the pipe, not the buffer.
+</Callout>
+
+## What to remember
+
+TCP congestion control is a distributed control system with no controller. Each sender maintains a congestion window as its estimate of how much data the path can hold in flight, grows it while acknowledgments confirm smooth delivery — exponentially in slow start, gently in congestion avoidance — and cuts it when loss, delay, or explicit marks say the path is full. AIMD's additive increase and multiplicative decrease give rough fairness for free. Loss-based algorithms like CUBIC fill buffers to find the limit; model-based algorithms like BBR estimate bandwidth and propagation delay directly and pace packets to match, achieving similar throughput with far less queueing. AQM and ECN let routers signal early instead of dropping late. Underneath all of it sits one equation — throughput is window over round-trip time, and the ideal window is the bandwidth-delay product — and one enduring tension: every sender wants to go faster, and the network works only because each one agrees, algorithmically, to back off.
+
+## Frequently asked questions
+
+### What is the difference between the congestion window and the receive window?
+
+The receive window is flow control: the receiver advertises how much buffer space it has, protecting it from being overwhelmed. The congestion window is the sender's own estimate of how much data the network path can hold in flight, protecting routers and links from overload. The sender may have at most the smaller of the two amounts of unacknowledged data outstanding at any time.
+
+### Why does my download speed ramp up gradually instead of starting at full speed?
+
+Because a new connection does not know the path capacity, it begins with a small initial window and uses slow start, roughly doubling the amount of data in flight each round-trip time until it approaches the bottleneck limit or sees loss or rising delay. On long-distance paths this ramp takes several round trips, which is why short transfers and fresh connections rarely reach the link's peak rate.
+
+### What causes bufferbloat, and how is it fixed?
+
+Bufferbloat is excessive queueing delay caused by oversized buffers in modems, routers, and access equipment. A bulk sender using a loss-based algorithm fills the buffer before any packet drops, so interactive traffic waits behind hundreds of milliseconds of queued data. Fixes include active queue management such as fq_codel in the router, pacing and model-based algorithms like BBR at the sender, and ECN marking so routers can signal congestion before queues grow.
+
+### Is BBR always better than CUBIC?
+
+Not always. BBR usually delivers high throughput with much lower latency and handles random wireless loss well, which is why large CDNs and Google services use it. But on some paths, especially with shallow buffers shared with loss-based flows, early BBR versions could be unfair or oscillate, and CUBIC remains a solid, predictable default. Newer BBR versions respond to loss and ECN to coexist better, and the right choice depends on your traffic mix and path characteristics.
+
+### Does congestion control still matter with fiber and 5G?
+
+Yes — arguably more. Faster links raise the bandwidth-delay product, so windows must grow larger and algorithms must probe more carefully; a single flow filling a gigabit link with a full buffer can still impose severe latency on everything sharing it. Wireless capacity also varies constantly, so the estimation problem never goes away. Higher bandwidth changes the numbers, not the fundamental need for feedback.
+
+## Free tools to try
+
+Moving video around the network is exactly where congestion control earns its keep, and converting files to widely supported formats makes sharing smoother. These free tools handle common video jobs right in your browser:
+
+- [MKV to MP4 Converter](https://meridianparagon.com/mkv-to-mp4) — convert MKV videos to MP4 for easy playback and sharing.
+- [MOV to MP4 Converter](https://meridianparagon.com/mov-to-mp4) — turn MOV recordings into compact, compatible MP4 files.
+- [AVI to MP4 Converter](https://meridianparagon.com/avi-to-mp4) — modernize older AVI videos into MP4 format.
+- [WebM to MP4 Converter](https://meridianparagon.com/webm-to-mp4) — convert WebM clips to MP4 for wider device support.
+- [Video to MP3 Converter](https://meridianparagon.com/video-to-mp3) — extract the audio track from a video as an MP3 file.
