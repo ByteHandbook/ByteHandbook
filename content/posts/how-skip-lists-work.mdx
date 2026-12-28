@@ -1,0 +1,157 @@
+import { Callout } from '@/components/Callout';
+
+## A linked list that learned to take shortcuts
+
+Imagine a sorted list of a million names stored as a plain linked list. Finding one name means walking node by node from the front, and on average you will inspect half a million nodes before you arrive. An array would let you binary-search in about twenty steps, but inserting a new name into the middle of an array means shifting half a million elements to make room. For decades this tradeoff looked fundamental: arrays search fast and insert slowly, linked lists insert fast and search slowly, and balanced search trees were the complicated compromise that did both reasonably well.
+
+Then in 1989 William Pugh published a paper with a disarmingly simple idea. Keep the linked list, but add express lanes above it. A few randomly chosen nodes get extra forward pointers that skip over many elements at once, the way an express train skips local stops. Searching starts on the topmost, sparsest lane, races forward until the next stop would overshoot the target, drops down one lane, and repeats. Because the lanes thin out geometrically, the search takes logarithmic time on average — the same speed class as a balanced tree — yet the structure is built from nothing but linked lists and coin flips. Pugh called it a skip list, and it has quietly become one of the most successful data structures in production software, powering sorted sets in Redis, the in-memory tables of LevelDB and RocksDB, concurrent maps in Java, and countless internal indexes that never make the headlines.
+
+This guide explains how skip lists work from first principles. We will build the structure lane by lane, see how search, insertion, and deletion operate, and then do the part most tutorials skip: an honest intuition for why the expected cost really is O(log n), including what expected means and how unlucky you would have to be for the structure to misbehave. We will compare skip lists with B-trees and balanced binary trees, look at how Redis and LevelDB actually use them, and finish with the practical tuning knobs — the promotion probability, the maximum level, memory overhead, and concurrency — that decide whether a skip list is the right tool for your problem.
+
+![Layered express lanes of a skip list with a glowing search path dropping from sparse top levels to the dense bottom list](/images/how-skip-lists-work.jpg)
+
+## The problem: ordered data that keeps changing
+
+Many systems need more than lookup by exact key. A leaderboard needs the top hundred scores and the rank of a particular player. A time-series store needs every event between two timestamps. A database index needs the next key after a given value, a scan over a range, and a merge of two sorted streams. Hash tables, for all their speed, answer none of these questions because they deliberately destroy order. The moment order matters, you need an ordered structure, and the classic candidates each pay a price.
+
+A sorted array gives binary search and excellent cache behavior, but insertion and deletion cost O(n) because elements must shift. A balanced binary search tree such as a red-black tree or an AVL tree gives O(log n) everything, but the balancing machinery — rotations, color flips, height bookkeeping, and the case analysis that comes with them — is notoriously fiddly to implement correctly, and even harder to make concurrent. A B-tree is superb on disk, where each node is a page, but in memory its node splitting and merging logic is a lot of machinery for what might be a simple in-process index. The skip list enters this contest with a radical offer: give up guaranteed balance, replace it with randomness, and in exchange get a structure a competent programmer can implement correctly in an afternoon and that many threads can share with far less pain.
+
+That trade — deterministic guarantees exchanged for probabilistic ones — is the heart of the design, so it is worth stating plainly. A skip list does not promise that every search is fast. It promises that searches are fast with overwhelming probability, that the expected cost is logarithmic, and that the probability of a bad structure shrinks exponentially as the badness grows. For the overwhelming majority of systems, that is a bargain worth taking, and the rest of this article is about understanding exactly what you are getting.
+
+## Anatomy: towers, levels, and express lanes
+
+Start with an ordinary sorted linked list. Every element lives in a node, every node points to the next element, and a special header node at the front points to the first element. This bottom lane is called level 0, and it contains every element in sorted order. So far, nothing new.
+
+Now promote some nodes. Flip a coin for each node: heads, and the node also appears in level 1, where it links only to other promoted nodes, skipping over the unpromoted ones in between. Flip again for the survivors: heads again, and the node also appears in level 2, linking to the still rarer nodes that reached that height. Continue until the coin comes up tails. A node therefore has a height — the number of levels it participates in — and you can picture it as a tower rising from the bottom list, with one forward pointer per floor. The header node is the tallest tower of all, with a pointer into every level, and a tail sentinel or null pointer marks the end of each lane.
+
+The crucial detail is how heights are assigned. In a classic skip list with promotion probability p equal to one half, each node independently has probability one half of reaching level 1, one quarter of reaching level 2, one eighth of reaching level 3, and in general probability p raised to the k of reaching level k. Heights are decided by coin flips at insertion time, not by the key value, not by insertion order, and not by any global rebalancing. That independence is what makes the mathematics clean and the implementation simple: no node ever needs to move because a neighbor arrived, and no rotation ever ripples across the structure.
+
+With p equal to one half, roughly half the nodes appear in level 1, a quarter in level 2, and so on, so the total number of pointers across all levels is about twice the number of elements. The topmost populated level of a list with n elements sits around log base 2 of n, because that is the height at which the expected number of survivors drops below one. A million elements give about twenty levels. A billion give about thirty. The structure grows taller only logarithmically, exactly like a balanced tree, but it does so by statistics rather than by enforcement.
+
+<Callout title="The one idea behind the whole design" tone="green">
+  A skip list is a sorted linked list with randomly chosen express lanes stacked on top. Each higher lane contains a geometrically smaller random sample of the elements, so a search can take long jumps at the top and short steps at the bottom, covering a million elements in about twenty hops.
+</Callout>
+
+## Searching: long jumps, then short steps
+
+Search is where the express lanes pay off, and the algorithm is short enough to memorize. Start at the header node on the highest level. Look at the node your current pointer would take you to: if that node exists and its key is still less than your target, move forward to it and repeat. If the next node would overshoot the target, or there is no next node, drop down one level and continue from the same tower. When you reach level 0 and can no longer move forward, the next node is either your target or the first key greater than it, which settles both exact lookup and the find-the-successor question in one walk.
+
+Consider searching for 71 in a list whose level 3 contains 10, 40, and 90. From the header you jump to 10, then to 40; the next jump would land on 90, which overshoots, so you drop to level 2 at the tower for 40. Level 2 might contain 55 and 80 between 40 and 90, so you advance to 55, see that 80 overshoots, and drop again. Level 1 takes you to 63 and then 68, level 0 walks 69, 70, 71, and you are done. Notice the rhythm: at each level you make only a few forward moves, because the lane above already carried you most of the way, and the gaps in the current lane are short compared with the distance remaining. That rhythm, formalized, is the whole proof of logarithmic expected time.
+
+The search also naturally answers the ordered questions hash tables cannot. To find the first key at or after a value, run the same walk and take the next node at level 0. To scan a range, find the start and then follow level 0 pointers, which visit elements in order with no further searching. To find a predecessor, remember the last node you stood on at level 0. Range scans are a genuine strength: once positioned, iteration is a simple linked-list walk, which is why skip lists suit workloads that mix point lookups with ordered scans, such as sorted sets and log-structured storage engines.
+
+## Insertion and deletion: local surgery only
+
+Insertion begins with a search, but a search that takes notes. As the walk drops from level to level, record for each level the last node visited — the predecessor at that height. These recorded predecessors are exactly the nodes whose forward pointers will need to change. Then flip coins to choose the new node's height. If the height exceeds the current maximum level of the list, extend the header and treat the new levels as empty. Finally, splice the new tower into each level it participates in: at every level up to its height, point the new node at the predecessor's old successor, and point the predecessor at the new node. That is the entire operation. No rotations, no recoloring, no splitting, no cascading fix-ups — just a bounded number of pointer writes, one per level of the new tower.
+
+Deletion is the mirror image. Search while recording predecessors, confirm the target node exists, then at each level where the target appears, point its predecessor past it to its successor. If the topmost levels become empty, shrink the recorded maximum level. The node can then be freed, subject to the memory-reclamation care that concurrent implementations require. As with insertion, the work is local: only the towers adjacent to the victim change, and the rest of the structure is untouched.
+
+This locality is more than an implementation convenience. It is the reason skip lists are comparatively easy to make concurrent and lock-free. A balanced tree rotation rewires a neighborhood in ways that are painful to coordinate between threads, and a single update can trigger rebalancing far from the insertion point. A skip list update touches a known, small set of pointers, each of which can be swung with an atomic compare-and-swap. Java's ConcurrentSkipListMap, the ordered concurrent map in the standard library, exists precisely because this structure admits a practical lock-free algorithm while a lock-free red-black tree remains a research-grade undertaking.
+
+<Callout title="Why updates never cascade" tone="orange">
+  In a balanced tree, one insertion can force rotations and recoloring that ripple toward the root. In a skip list, heights are chosen by coin flips and never revised, so an update rewires only the immediate predecessors of the changed node. Nothing else in the structure moves, ever.
+</Callout>
+
+## Why the expected cost is O(log n)
+
+Now for the mathematics, kept at the level of intuition but with the real argument intact. The claim has two parts: the expected number of levels is logarithmic, and the expected number of steps taken at each level is a small constant. Multiply them and the expected search cost is O(log n). Both parts follow from the coin-flip construction.
+
+First, the height. A given node reaches level k with probability p to the k. With p equal to one half and a million nodes, the expected number of nodes at level 20 is a million divided by about a million — roughly one. At level 30 the expected count is about a thousandth of a node, so the list almost certainly has no level that high. More precisely, the probability that any node reaches level c times log n falls off polynomially in n, so choosing a maximum level of, say, 32 for any realistic in-memory list is not a hope but a near-certainty. The tower heights behave like the maximum of n geometric random variables, and that maximum concentrates tightly around log base 1/p of n.
+
+Second, the steps per level. Here is the elegant trick Pugh used: run the search path backwards. A forward search moves right along a level, then drops down, then moves right again. Reversed, the path starts at the target's predecessor on level 0 and moves left and up. Now ask, at each step of the reversed walk, what is the probability that the next move is up rather than left? Moving up happens exactly when the tower you are standing on was promoted to the next level, which is an independent coin flip with probability p. So the reversed path is a sequence of coin flips: with probability p you climb, with probability 1 minus p you step left. To climb through L levels you need L successful flips, and the expected number of flips to get L successes is L divided by p. With p equal to one half, the expected total path length is about 2L, where L is about log base 2 of n. For a million elements, that is roughly forty pointer hops — and the constant is small enough that real implementations feel fast, not merely asymptotically respectable.
+
+The same argument covers insertion and deletion, since both are a search plus a constant amount of splicing per level. It also explains the role of p. A smaller p, such as one quarter, makes lanes sparser: fewer pointers, less memory, taller effective jumps, but more horizontal steps at each level because gaps are wider. The expected path length becomes about log base 1/p of n divided by p, and minimizing the real cost involves cache behavior as much as hop counts, which is why production systems often choose p equal to one quarter. Redis uses exactly that value, trading a few extra comparisons for a meaningful memory saving across millions of sorted-set members.
+
+What about bad luck? Expected time is not worst-case time, and honesty requires looking at the tail. Could the coin flips produce a degenerate list where almost no node is promoted, reducing search to a linear walk? In principle yes; in practice the probability is astronomically small, because degeneracy requires a long run of independent flips to all come up tails. The probability that a search takes more than, say, ten times its expected length decays exponentially in that multiplier. This is the same species of guarantee that randomized quicksort and hash tables rely on, and the industry has long since accepted it: a failure probability far below the probability of hardware error during the same operation is, for engineering purposes, no failure at all. The one caveat is adversarial input. If an attacker can observe or control the random choices — for example, if heights were derived from a hash of the key with a known seed — they could craft keys that all land at height one. Real implementations draw heights from a proper random source independent of the keys, which closes that hole.
+
+<Callout title="Expected does not mean hopeful" tone="green">
+  Expected O(log n) is a statement about averages over the coin flips, and the distribution is tightly concentrated. The chance of a search costing many times its expected length shrinks exponentially, so a degenerate skip list is not a realistic operational risk when heights come from a genuine random source.
+</Callout>
+
+## Memory overhead and the shape of a node
+
+Randomness is not free; it is paid for in pointers. With p equal to one half, the expected number of forward pointers per node is 1 divided by (1 minus p), which equals 2. Each element therefore carries, on average, one extra pointer beyond the single next pointer a plain linked list would need. With p equal to one quarter, the expected pointer count per node falls to about 1.33, at the cost of somewhat longer searches. For comparison, a red-black tree node typically carries left, right, and parent pointers plus color information, and a hash table carries load-factor slack. A skip list at p equal to one quarter is genuinely frugal, which matters when the structure holds tens of millions of entries in RAM.
+
+Implementations differ in how they lay out the tower. The straightforward approach allocates each node with a variable-length array of forward pointers sized to its height, so short nodes stay small. Some implementations allocate a fixed maximum height for simplicity and accept the waste. Others, notably in storage engines, allocate nodes from an arena — a large preallocated block carved up sequentially — because skip list nodes are never moved and, in an append-only memtable, never individually freed. Arena allocation removes per-node allocator overhead and improves locality for freshly inserted data, though the pointer-chasing nature of search means cache misses remain the dominant cost at scale. A skip list search over a huge structure is a chain of dependent memory accesses, each potentially a cache miss, and that physical reality, not the hop count, is what engineers optimize when they tune p and node layout.
+
+There is also a subtle point about the bottom level. Because level 0 is a plain sorted linked list, scanning is sequential pointer chasing, which is slower per element than scanning a packed array or a B-tree leaf page. Systems that scan heavily sometimes add backward pointers, as Redis does, to support reverse iteration, or choose a different structure altogether. The skip list shines when the workload mixes search, insert, delete, and modest range scans; pure bulk scanning belongs to arrays and B-trees.
+
+## Skip lists versus B-trees and balanced trees
+
+The comparison with B-trees is really a comparison of habitats. A B-tree node is a storage page holding hundreds of keys, designed so that one disk read eliminates most of the search space. Its height over a billion keys is about four, and its leaves chain together for range scans. On disk or on flash, nothing beats it, which is why database indexes are B+ trees. A skip list, by contrast, is an in-memory structure: its nodes are small, its pointers are memory addresses, and persisting it to disk would scatter towers across pages and destroy its economics. If your data lives on storage and must survive restarts in place, use a B-tree. If your data lives in RAM and changes constantly, the skip list becomes attractive.
+
+Against balanced binary search trees, the contest is closer. Both give logarithmic search, insert, and delete, and both support ordered iteration. The tree offers deterministic worst-case bounds and somewhat better cache behavior in some layouts, while the skip list offers simpler implementation, easier concurrency, and updates that never cascade. There is also an augmentation story: skip lists can be extended with span counts on each pointer — the number of level-0 steps the pointer skips — which turns the structure into an order-statistics tree that can answer rank and select queries in logarithmic time. Redis uses exactly this trick to implement ZRANK and to fetch members by rank range. Augmenting a red-black tree with subtree sizes is possible too, but every rotation must maintain the sizes, whereas skip list spans are updated only along the search path during insertion and deletion.
+
+The table below summarizes the practical tradeoffs among the main ordered structures.
+
+| Property | Skip list | Balanced BST | B+ tree | Sorted array |
+| --- | --- | --- | --- | --- |
+| Search | Expected O(log n) | Worst-case O(log n) | O(log n), few page reads | O(log n) binary search |
+| Insert and delete | Expected O(log n), local | O(log n), rotations may cascade | O(log n), page splits and merges | O(n) shifting |
+| Range scan | Linked-list walk at level 0 | In-order traversal | Sequential leaf pages | Sequential memory, fastest |
+| Implementation effort | Low | High | High | Trivial |
+| Concurrency | Lock-free designs are practical | Very difficult | Latch coupling, well understood | Copying or locking |
+| Best habitat | In-memory ordered indexes | In-memory ordered maps | Disk and flash storage | Static or append-mostly data |
+| Memory overhead | About 1.33 to 2 pointers per node | 3 pointers plus color | Page fill factor slack | None |
+
+## Where skip lists run in production
+
+Redis sorted sets are the most famous deployment. A sorted set maps members to scores and must support adding and updating scores, fetching ranges by score or by rank, and reporting a member rank, all fast, over potentially millions of members. Redis implements this with a hash table for member-to-score lookup plus a skip list ordered by score, with span counts for rank queries and a backward pointer for reverse scans. The promotion probability is one quarter and the maximum level is 32, choices that keep memory lean while keeping searches short. Every leaderboard, rate limiter, and priority queue built on Redis sorted sets is, under the hood, riding on coin flips.
+
+LevelDB and RocksDB use skip lists in a different role: the memtable. In a log-structured merge tree, writes land first in an in-memory sorted structure, and when it fills, it is flushed to disk as an immutable sorted file. The memtable must accept concurrent inserts and support ordered iteration for the flush, and it never needs deletions of individual keys because overwrites and tombstones are just newer entries. A skip list with arena allocation fits perfectly: inserts are local splices, iteration is a level-0 walk, and when the memtable is retired the whole arena is freed at once. RocksDB in particular has invested heavily in concurrent skip list variants, including ones optimized for many writer threads.
+
+Beyond those headline cases, skip lists appear in Java's ConcurrentSkipListMap and ConcurrentSkipListSet, in various time-series and metrics systems that need ordered in-memory buffers, in Lucene-style posting list intersection where skip pointers accelerate merging sorted document lists, and in countless internal services where an engineer needed an ordered concurrent structure and chose the one they could implement and reason about. The pattern is consistent: in-memory, ordered, update-heavy, and often concurrent. When those four adjectives describe your problem, a skip list deserves to be on the short list.
+
+## Concurrency: why threads love this structure
+
+Making an ordered structure safe for many threads is where skip lists pull decisively ahead of balanced trees. The problem with trees is structural surgery: a rotation rewires several pointers at once, and a concurrent reader halfway through the neighborhood can observe a torn intermediate state. Lock-free balanced trees exist in the research literature, but they are complex enough that mainstream libraries avoid them. Java's standard library offers ConcurrentSkipListMap but no concurrent tree map, and that absence tells the story.
+
+A skip list update, by contrast, changes one pointer at a time in a predictable order. Insertion links the new tower at level 0 first, then progressively higher levels, so a concurrent search either sees the node or does not, and never sees a broken lane. Deletion marks the node as logically removed before unlinking it level by level from the top down, so searches that encounter it can step past it safely. With atomic compare-and-swap on each forward pointer and a safe memory-reclamation scheme such as hazard pointers or epoch-based reclamation, the result is a genuinely lock-free ordered map. Simpler designs use fine-grained locks per node or a single read-write lock, and even those perform respectably because the critical sections are short and local.
+
+There are still sharp edges. A search that races with deletions must be prepared to traverse nodes that are being removed, which is safe only if freed memory is not reused prematurely. Heights must be chosen before linking begins, and the recorded predecessor array from the search phase may be stale by the time splicing starts, so concurrent algorithms revalidate or retry. None of this is trivial, but it is tractable in a way that concurrent tree balancing is not, and decades of production use have mapped the pitfalls thoroughly.
+
+## Tuning and common mistakes
+
+A few decisions determine whether a skip list implementation performs well or disappoints. The promotion probability p is the first. One half minimizes expected hops; one quarter saves memory and often wins on real hardware because smaller nodes mean better cache density, even with slightly more steps. Values below one quarter make gaps at each level long enough that horizontal walking dominates. The maximum level is the second decision: cap it at 32 for p equal to one half or higher for smaller p, sized so that the probability of any node wanting more height is negligible for your largest expected n. A cap that is too low silently degrades the top lanes into crowded lists.
+
+The random source is the third decision, and the one most often botched. Heights must be independent of keys and insertion order. Deriving height from a hash of the key is tempting because it makes the structure deterministic and rebuildable, but if the hash is weak or the seed is known, correlated heights can degrade performance, and an adversary who knows the scheme can craft worst-case keys. A fast per-thread random generator seeded from operating system entropy is the standard answer. Relatedly, do not reuse the same random stream in a way that synchronizes heights across replicas in a distributed system unless you have thought through the consequences.
+
+Finally, respect the habitat. A skip list is not a disk structure, not a substitute for a hash table when order does not matter, and not the fastest scanner. If your workload is pure point lookup, a hash table will beat it. If your data must persist on flash with point lookups and range scans, a B+ tree or an LSM tree with sorted files will beat it. If your data is static, sort an array. The skip list wins its specific niche — dynamic, ordered, in-memory, often concurrent — and wins it convincingly, but no structure wins everywhere.
+
+## Frequently asked questions
+
+### Are skip lists really as fast as balanced search trees?
+
+In expected terms, yes: both search, insert, and delete in O(log n), and the constants for skip lists are small — roughly two hops per level at p equal to one half. In practice, cache behavior often matters more than hop counts, and a well-tuned skip list is competitive with tree implementations for in-memory workloads, while being simpler and far easier to make concurrent. The tree retains an edge when a hard worst-case guarantee is required.
+
+### What happens if the coin flips produce a bad structure?
+
+The probability of serious degeneracy is exponentially small. A bad structure requires long runs of independent flips to all come up tails in the same region, and the chance of a search costing many times its expected length shrinks exponentially in that multiplier. With heights drawn from a genuine random source independent of the keys, operational risk is negligible — far below the risk of hardware faults during the same period.
+
+### Why does Redis use a promotion probability of one quarter?
+
+Because memory matters at Redis scale. At p equal to one quarter, the expected number of forward pointers per node drops from 2 to about 1.33, saving significant RAM across millions of sorted-set members. Searches take somewhat more horizontal steps, but the smaller nodes improve cache density, so the real-world tradeoff favors the leaner structure. Redis also caps the maximum level at 32.
+
+### Can a skip list answer rank queries, like the position of an element?
+
+Yes, with augmentation. If each forward pointer stores a span — the number of level-0 elements it skips — then a search can accumulate spans along its path to compute the rank of any element in expected O(log n) time, and a similar walk can find the element at a given rank. Redis sorted sets use exactly this technique to implement rank and rank-range operations.
+
+### When should I choose a B-tree instead of a skip list?
+
+Choose a B-tree when data lives on disk or flash, must persist in place, or is scanned in bulk, because its page-sized nodes minimize storage reads. Choose a skip list when data lives in memory, changes constantly, needs ordered operations such as range scans and successor queries, and especially when many threads must share the structure concurrently.
+
+## Conclusion
+
+The skip list is a reminder that randomness, used deliberately, can replace a great deal of machinery. Instead of enforcing balance with rotations and invariants, it lets coin flips build express lanes whose density thins geometrically, and the mathematics of those flips delivers logarithmic expected search, insertion, and deletion with updates that touch only a node's immediate neighbors. That locality is why the structure is easy to implement correctly, why lock-free concurrent versions are practical, and why systems as different as Redis sorted sets and the LevelDB memtable settled on it.
+
+Understanding skip lists also sharpens judgment about their neighbors. B-trees remain the right answer on storage, hash tables remain unbeatable for unordered lookup, and sorted arrays remain perfect for static data. But for dynamic ordered data in memory — leaderboards, priority queues, concurrent maps, memtables, and ordered buffers of every kind — few structures offer so much for so little complexity. The next time a sorted set returns a rank in microseconds or a storage engine absorbs a million writes into its memtable, there is a good chance that a tower of coin flips did the work.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with the data-structure and randomness ideas in this guide:
+
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes to see how hash values distribute keys, a useful contrast with ordered structures.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — create random UUIDs and think about how random keys interact with ordered indexes.
+- [Random String Generator](https://meridianparagon.com/random-string-generator) — produce random strings for testing insertions into ordered structures.
+- [JSON Schema Generator](https://meridianparagon.com/json-schema-generator) — infer a JSON Schema from sample data when designing records to store in an index.
+- [JSONPath Tester](https://meridianparagon.com/jsonpath-tester) — test JSONPath expressions against sample JSON before wiring them into your application.

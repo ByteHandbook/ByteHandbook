@@ -1,0 +1,160 @@
+import { Callout } from '@/components/Callout';
+
+## The program behind your Python program
+
+When you run a Python script, your code is not what the processor executes. Between your source file and the silicon sits another program, written mostly in C, that reads your instructions, translates them into a compact internal form, and then carries them out one step at a time. That program is CPython, the reference implementation of Python, and understanding how it works explains a surprising amount of everyday Python behavior: why some operations are fast and others slow, why threads help in one situation and not another, why objects sometimes seem to vanish the instant you stop using them, and why recent Python versions keep getting faster without you changing a line of code.
+
+This guide goes inside CPython specifically. General articles about interpreters explain the broad idea of executing code without a separate compilation step, and articles about the Java Virtual Machine describe a runtime built around just-in-time compilation to native machine code. CPython made different choices. It compiles your source to bytecode, executes that bytecode in a large evaluation loop, manages memory primarily by counting references, and for most of its history protected its internals with a single global lock. Each of those choices has visible consequences, and each is currently evolving — most dramatically with the specializing adaptive interpreter introduced in Python 3.11 and the free-threaded build that arrived experimentally in Python 3.13.
+
+We will follow a program from source text to execution: parsing, compiling to bytecode, running the eval loop, allocating and reclaiming objects, and coordinating threads. Along the way we will look at the tools CPython itself gives you to observe these layers, because the best way to build intuition for an interpreter is to watch it work.
+
+![Illustration of a python coiled around a processor core with bytecode streams flowing through an evaluation loop](/images/how-cpython-interpreter-works.jpg)
+
+## Step one: from source text to an abstract syntax tree
+
+CPython begins by reading your source file as text and breaking it into tokens: names, numbers, strings, operators, keywords, and the indentation changes that define blocks. A parser then assembles those tokens into an abstract syntax tree, or AST, a nested structure that captures what the program means rather than how it was typed. Parentheses, comments, and blank lines disappear. A function definition becomes a node holding a name, a parameter list, and a body; an addition becomes a node with a left operand, a right operand, and an operator.
+
+You can see this stage yourself with the built-in `ast` module. Parsing a small expression and printing the tree shows exactly how CPython understood it, which is genuinely useful when operator precedence or a tricky comprehension surprises you. The AST is also where a whole ecosystem of tools plugs in: linters, formatters, type checkers, and refactoring tools all work on this representation or something close to it, because it is the first form of your program that is unambiguous.
+
+Before execution, CPython also performs symbol table analysis, deciding for every name whether it is local to a function, captured from an enclosing scope, global, or a built-in. This decision is made once, at compile time, which is why Python can complain about a local variable being referenced before assignment even though a global with the same name exists. The name was classified as local because it is assigned somewhere in the function, and that classification never changes at runtime.
+
+## Step two: compiling the tree to bytecode
+
+The AST is then compiled into bytecode, a sequence of compact instructions for a stack-based virtual machine. Each instruction is an opcode, sometimes with an argument, and conceptually each one pops values from an operand stack, does something, and pushes results back. Adding two numbers, for example, compiles to instructions that load both values onto the stack and then an instruction that adds the top two and pushes the sum.
+
+The `dis` module disassembles any function so you can read its bytecode directly:
+
+```python
+import dis
+
+def total(price, tax):
+    return price + tax
+
+dis.dis(total)
+```
+
+The output shows instructions such as loading the two fast local variables, a binary operation, and a return. Names and constants the code needs are stored in tuples attached to a code object, and instructions refer to them by index, which keeps bytecode small. Every function, module, class body, and comprehension gets its own code object, and code objects nest: a function defined inside another appears as a constant inside the outer code object.
+
+Bytecode is also what gets cached in `__pycache__` directories as `.pyc` files. When you import a module, CPython checks whether a cached bytecode file matches the source file's timestamp and size; if it does, parsing and compiling are skipped entirely. This is purely a startup optimization. The cache is never required, it is invalidated automatically when the source changes, and it is tied to the exact CPython version, because the bytecode format is an implementation detail that changes between releases. Unlike Java class files, Python bytecode was never designed as a stable distribution format, and treating it as one leads to breakage.
+
+<Callout title="Bytecode is an implementation detail" tone="orange">
+  CPython does not promise that bytecode stays the same between versions, and it changes often as the interpreter improves. Tools that inspect bytecode, such as disassemblers and coverage tools, must be updated for each release. Your source code is the stable interface; everything below it is free to move.
+</Callout>
+
+## Step three: the evaluation loop
+
+Execution happens in the evaluation loop, historically a very large C function often called the eval loop. It maintains a frame for each active call — holding local variables, the operand stack, and a pointer to the next instruction — and it repeatedly fetches the next bytecode instruction, decodes it, and jumps to the C code that implements it. Loading a local variable copies a pointer. Calling a function builds a new frame. A binary operation looks up the types of its operands and dispatches to the appropriate method, which is how the same addition instruction works for integers, strings, lists, and your own classes.
+
+This design explains Python's characteristic performance profile. Every operation carries interpreter overhead: fetching, decoding, dispatching, checking types, and managing reference counts. A loop written in pure Python pays that overhead on every iteration, which is why Python loops are slow compared with C. But when a single bytecode instruction triggers a large amount of work in compiled code — sorting a list, searching a string, multiplying arrays in a numerical library — the overhead is amortized to almost nothing. The practical rule of Python performance follows directly: minimize the number of bytecode instructions executed, and push bulk work into library calls implemented in C.
+
+Function calls deserve special attention because they are among the most expensive common operations. A call must evaluate arguments, match them to parameters, create a frame, execute the body, and tear everything down. Python 3.11 reduced much of this cost by inlining Python-to-Python calls in the interpreter and avoiding heap-allocated frames in common cases, which is one reason that release delivered broad speedups. Even so, a design that calls a tiny function millions of times will always cost more in CPython than one that inlines the logic or processes data in batches.
+
+Exceptions also run through the eval loop. When an error occurs, CPython unwinds frames looking for a matching handler, attaching traceback information as it goes. Because raising and handling exceptions involves this unwinding machinery, exceptions are relatively expensive when they happen frequently, though the modern zero-cost exception design means that merely having a try block around code that succeeds costs almost nothing.
+
+## Everything is an object, and objects are counted
+
+In CPython, every value your program manipulates — integers, strings, functions, classes, modules, even the code objects themselves — is an object living on a heap managed by CPython's own allocator. Variables do not contain values; they contain references to objects. Assignment copies a reference, never the object. This single fact explains aliasing, where two names see each other's mutations, and why passing arguments to functions behaves the way it does: the parameter is a new reference to the same object.
+
+Each object carries a reference count: the number of references currently pointing at it. When a reference is created, the count goes up; when a reference is destroyed or reassigned, the count goes down. The moment the count reaches zero, CPython immediately deallocates the object and runs its cleanup. This is reference counting, and it gives CPython deterministic destruction that many other runtimes lack. A file object that loses its last reference is closed right away, not at some unpredictable later collection. Destructors and context managers feel prompt because, most of the time, they are.
+
+Reference counting has a well-known blind spot: cycles. If two objects reference each other, their counts never reach zero even after your program can no longer reach them. CPython therefore runs a supplementary cyclic garbage collector that periodically examines container objects, finds groups that reference only each other, and reclaims them. The collector works in generations, examining young objects frequently and old objects rarely, based on the observation that most objects die young. You can inspect and tune it through the `gc` module, and occasionally disabling it is a legitimate optimization for programs that create no cycles — but it should be a measured decision, not a habit.
+
+The allocator underneath deserves a brief mention. CPython requests large arenas of memory from the operating system and subdivides them into pools and blocks sized for small objects, which makes allocating the millions of small objects a Python program creates much cheaper than calling the system allocator each time. A side effect is that memory returned to CPython's pools may not return to the operating system promptly, so a process that briefly used a lot of memory can keep a large footprint. That is usually harmless, but it surprises people watching memory graphs.
+
+<Callout title="Reference counting makes cleanup predictable" tone="green">
+  Because objects are freed the moment their last reference disappears, CPython programs can rely on prompt cleanup for files, locks, and connections. Explicit context managers with the with statement are still the clearest style, but the underlying determinism is a real CPython trait that garbage-collected runtimes generally do not offer.
+</Callout>
+
+## The global interpreter lock
+
+For most of its history, CPython has protected its internal data structures with one big lock, the global interpreter lock, or GIL. Only one thread executes Python bytecode at a time, even on a machine with many cores. The lock exists because reference counting is not thread-safe on its own: two threads incrementing and decrementing the same object's count simultaneously could corrupt it or free the object while it is still in use. A single lock made the interpreter simpler, made single-threaded code faster by avoiding fine-grained locking, and made C extension libraries far easier to write safely.
+
+The consequences are specific and often misunderstood. Threads in CPython are excellent for I/O-bound work, because the GIL is released while a thread waits on the network, disk, or a sleep, letting other threads run. Threads are poor for CPU-bound Python code, because the bytecode execution serializes anyway, and the lock switching can even add overhead. The standard escapes are multiprocessing, which runs separate interpreters in separate processes and sidesteps the lock entirely, and pushing CPU-heavy work into C libraries that release the GIL while they compute, as numerical and compression libraries routinely do.
+
+The GIL also does not make your own code automatically thread-safe in any meaningful sense. It prevents interpreter corruption, but a sequence like checking a value and then updating it can still interleave with another thread between bytecode instructions. Locks from the `threading` module remain necessary for shared mutable state.
+
+| Workload | Threads under the GIL | Better tool |
+| --- | --- | --- |
+| Downloading many URLs | Works well, waiting releases the lock | Threads or asyncio |
+| Parsing large files in pure Python | Serialized, little benefit | Multiprocessing |
+| Numerical arrays | Library code releases the lock | NumPy-style libraries |
+| Web server handling requests | Fine, mostly waiting on I/O | Threads or async frameworks |
+| Image processing in Python loops | Serialized | Multiprocessing or a C library |
+
+## The specializing adaptive interpreter
+
+Python 3.11 introduced the specializing adaptive interpreter, the core of the Faster CPython project, and it changed what the eval loop does with bytecode over time. The idea borrows from just-in-time compilers without going all the way to generating machine code. When a piece of code runs repeatedly and becomes warm, CPython rewrites its instructions in place into specialized versions tailored to the types and shapes actually observed.
+
+A generic binary addition instruction, for instance, might specialize into an integer addition that checks both operands are integers and adds them directly, skipping the full dispatch machinery. Attribute access can specialize for objects whose layout has been stable, loading a value from a known offset instead of searching dictionaries. Global variable loads can cache the value with a version check. Each specialized instruction guards its assumptions: if the types change, the guard fails, the instruction deoptimizes back to the generic form, and it may re-specialize for the new reality.
+
+This adaptivity is why modern CPython speed depends on warmup. Code that runs once gains little; code in a hot loop gains a great deal, with Python 3.11 typically delivering double-digit percentage speedups on real workloads and later versions adding more. It also means microbenchmarks that run a snippet once can mislead, and that keeping types consistent inside a loop — not mixing integers and strings in the same variable, for example — now has a concrete mechanical payoff. A copy of the original bytecode is preserved so tools like debuggers still see the canonical form, and the specialization is invisible to your program except through speed.
+
+On top of specialization, recent versions have experimented with an actual just-in-time compiler that translates hot sequences of specialized instructions into machine code. This remains an evolving area, and its benefits vary by platform and workload, but the direction is clear: CPython is gradually absorbing techniques long associated with virtual machines like the JVM, while keeping its simple bytecode model as the foundation.
+
+<Callout title="Warm code runs different instructions" tone="blue">
+  After a function has run enough times, the bytecode it executes may no longer be the bytecode the compiler produced. Specialized instructions with guards replace generic ones in place. If types stay stable, the guards keep passing and the fast paths keep running; if they change, the interpreter falls back safely.
+</Callout>
+
+## Free-threading: life without the GIL
+
+Python 3.13 introduced an experimental free-threaded build of CPython, often written as 3.13t, in which the GIL can be disabled and threads truly execute Python code in parallel on multiple cores. This was the culmination of years of work, building on the no-GIL research project, and it required deep changes: reference counts needed atomic updates and biased counting schemes to avoid contention, internal data structures gained their own locks, and the memory allocator was reworked for safe concurrent use.
+
+Free-threading is not a free lunch. Single-threaded code in the free-threaded build historically ran somewhat slower because of the extra synchronization, though the gap has narrowed with each release. C extension modules must be audited and rebuilt for thread safety; an extension that assumed the GIL could corrupt memory without it, so CPython detects extensions that have not declared free-threading support and may re-enable the GIL for safety, warning you as it does. Pure Python code that shares mutable state between threads may expose race conditions that the GIL previously masked by accident, even though such code was never actually correct.
+
+The sensible way to view free-threading today is as a rapidly maturing option rather than a default. For CPU-bound threaded workloads it removes a decades-old ceiling. For the enormous installed base of single-threaded scripts and I/O-bound services, the standard build remains the safe choice while the ecosystem catches up. Either way, the era in which the GIL defined Python concurrency is ending, and code written with proper locking and clear ownership will be ready for both worlds.
+
+## How imports and modules really load
+
+Importing a module exercises much of the machinery we have covered. CPython searches the module search path for a matching file, compiles it to bytecode or loads cached bytecode, creates a module object with its own namespace dictionary, and executes the module's code object in that namespace. The finished module is stored in the `sys.modules` dictionary, so subsequent imports return the same object instantly. That caching is why module-level code runs exactly once and why two modules importing each other can observe partially initialized state: the first module is placed in the cache before its body finishes executing, so the second one may receive it half-built.
+
+Circular imports, a common source of confusion, are a direct consequence of this design rather than a bug. The fixes — restructuring code, moving imports inside functions, or importing the module rather than names from it — all work by deferring access until initialization completes. Understanding that import is execution, not mere declaration, also explains why heavy work at module top level slows every program that imports the module, and why lazy loading patterns exist.
+
+## Watching the interpreter work
+
+CPython ships with tools that make its internals observable, and using them turns abstract knowledge into intuition. The `dis` module shows bytecode. The `sys` module exposes the recursion limit, reference counts through `sys.getrefcount`, and the list of loaded modules. The `gc` module reports collection statistics and can list objects the collector is tracking. Profilers such as `cProfile` show where time goes at function granularity, and sampling profilers can attach to a running process.
+
+A particularly instructive experiment is to disassemble two versions of the same logic — a loop with an explicit counter versus a comprehension, or attribute access inside a loop versus a local variable holding the method — and count the instructions. The version with fewer, simpler instructions almost always wins, and seeing why removes the mystery from optimization advice. Another is to check reference counts as you assign and delete names, watching objects persist exactly as long as some structure still references them. These small experiments teach more about CPython than any amount of reading, including this article.
+
+## Why CPython is built this way
+
+It is fair to ask why CPython did not simply adopt a tracing just-in-time compiler years ago, as JavaScript engines did. The answers are historical and practical. Python's dynamism — monkey patching, runtime-generated classes, mutable everything — makes aggressive optimization harder to keep correct. The C extension ecosystem, on which scientific computing and much of the web stack depend, assumed a stable, simple interpreter core. And for a long time, the community valued clarity and portability over raw speed, because Python was already fast enough when the heavy lifting happened in libraries.
+
+The Faster CPython effort changed the calculus by showing that large speedups were available through specialization and careful engineering without breaking the ecosystem. The result is an interpreter that keeps its understandable bytecode model while quietly adapting to each program's actual behavior. That combination — a simple, inspectable core with adaptive optimization layered on top — is arguably the defining engineering character of modern CPython.
+
+## Frequently asked questions
+
+### Is Python compiled or interpreted?
+
+Both, in sequence. CPython compiles source code to bytecode, then interprets that bytecode in its evaluation loop. There is no separate compilation step for you to run, and no native machine code is produced in the standard configuration, which is why Python feels interpreted even though a compiler is involved.
+
+### Why is Python slower than C for loops?
+
+Each loop iteration executes several bytecode instructions, and each instruction carries interpreter overhead: fetching, decoding, type dispatch, and reference count updates. C compiles the loop to a handful of machine instructions with none of that overhead. Pushing bulk work into C-implemented library calls removes most of the gap.
+
+### Does the GIL mean Python cannot use multiple cores?
+
+No. The GIL limits threads executing Python bytecode within one process. Multiprocessing uses separate processes and scales across cores, I/O-bound threads work well because waiting releases the lock, many C libraries release the GIL during computation, and the free-threaded build removes the lock experimentally.
+
+### When exactly is an object destroyed in CPython?
+
+When its reference count reaches zero, which usually happens immediately after the last reference is removed. Objects in reference cycles are reclaimed later by the cyclic garbage collector. This determinism is a CPython implementation trait, not a language guarantee, so portable code should use context managers for cleanup.
+
+### What does the specializing adaptive interpreter actually change?
+
+It rewrites hot bytecode instructions into specialized versions based on the types and object shapes observed at runtime, with guards that fall back to generic behavior if assumptions break. Your source and semantics do not change; only the speed of repeatedly executed code improves, which is why warmup matters in benchmarks.
+
+## Conclusion
+
+CPython turns your source text into an abstract syntax tree, compiles that tree into bytecode for a stack-based virtual machine, and executes the bytecode in an evaluation loop where every value is a reference-counted object. The global interpreter lock historically serialized threads to keep that design safe and simple, while reference counting delivered prompt, deterministic cleanup supplemented by a cyclic garbage collector. On top of that foundation, the specializing adaptive interpreter now rewrites hot instructions for the types your program actually uses, and the free-threaded build is dismantling the GIL itself.
+
+None of this is trivia. Knowing that variables hold references explains aliasing. Knowing that calls and instructions cost overhead explains Python's performance rules. Knowing how the GIL and its successors behave explains which concurrency tool fits which workload. And knowing that the interpreter adapts to warm code explains why consistent types and realistic benchmarks matter. Python's surface is famously simple; the machine underneath is where its character comes from, and it rewards anyone who takes the time to look.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with the code-level ideas in this guide:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format source code cleanly before reading or sharing it.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON data into typed code structures for your programs.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions interactively while you build them.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — shrink JavaScript for faster delivery, the opposite end of the bytecode story.
+- [Code Diff Checker](https://meridianparagon.com/code-diff-checker) — compare two versions of code and see exactly what changed.

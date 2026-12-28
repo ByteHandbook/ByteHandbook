@@ -1,3 +1,13 @@
+import HowCpusSpeculativelyExecute from './posts/how-cpus-speculatively-execute.mdx';
+import HowWifi7Works from './posts/how-wifi-7-works.mdx';
+import HowMultimodalModelsWork from './posts/how-multimodal-models-work.mdx';
+import HowUltrasoundImagingWorks from './posts/how-ultrasound-imaging-works.mdx';
+import HowCssContainerQueriesWork from './posts/how-css-container-queries-work.mdx';
+import HowSideChannelAttacksWork from './posts/how-side-channel-attacks-work.mdx';
+import HowSkipListsWork from './posts/how-skip-lists-work.mdx';
+import HowTrafficLightsAreTimed from './posts/how-traffic-lights-are-timed.mdx';
+import HowCpythonInterpreterWorks from './posts/how-cpython-interpreter-works.mdx';
+import HowRlhfWorks from './posts/how-rlhf-works.mdx';
 import HowOperatingSystemsBoot from './posts/how-operating-systems-boot.mdx';
 import HowCellularNetworksHandOffCalls from './posts/how-cellular-networks-hand-off-calls.mdx';
 import HowVisionTransformersWork from './posts/how-vision-transformers-work.mdx';
@@ -189,6 +199,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-cpus-speculatively-execute',
+    tags: ['cpu','speculative execution','out of order','spectre'],
+    title: 'How CPUs Speculatively Execute: Guessing Ahead at Gigahertz Speed',
+    description: 'Out-of-order execution, register renaming, reorder buffers, memory speculation, misprediction recovery, and the Spectre and Meltdown mitigations.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cpus-speculatively-execute.jpg', popular: 91, Content: HowCpusSpeculativelyExecute,
+  },
+  {
+    slug: 'how-wifi-7-works',
+    tags: ['wifi 7','802.11be','wireless','multi-link operation'],
+    title: 'How Wi-Fi 7 Works: Wider Channels, Multi-Link, and Lower Latency',
+    description: '320 MHz channels, 4096-QAM, Multi-Link Operation, preamble puncturing, and what 802.11be really improves over Wi-Fi 6.',
+    category: 'Technology', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wifi-7-works.jpg', popular: 89, Content: HowWifi7Works,
+  },
+  {
+    slug: 'how-multimodal-models-work',
+    tags: ['multimodal','vision language models','encoders','fusion'],
+    title: 'How Multimodal Models Work: Seeing, Hearing, and Reading in One Network',
+    description: 'Vision and audio encoders, projection layers, cross-attention, early versus late fusion, and how multimodal training aligns the senses.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-multimodal-models-work.jpg', popular: 93, Content: HowMultimodalModelsWork,
+  },
+  {
+    slug: 'how-ultrasound-imaging-works',
+    tags: ['ultrasound','medical imaging','doppler','beamforming'],
+    title: 'How Ultrasound Imaging Works: Pictures Made of Echoes',
+    description: 'Piezoelectric transducers, beamforming, Doppler modes, harmonic imaging, and elastography behind real-time ultrasound scans.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ultrasound-imaging-works.jpg', popular: 86, Content: HowUltrasoundImagingWorks,
+  },
+  {
+    slug: 'how-css-container-queries-work',
+    tags: ['css','container queries','responsive design','components'],
+    title: 'How CSS Container Queries Work: Components That Respond to Their Space',
+    description: 'Container types, size and style queries, containment, container units, and fallbacks for truly component-driven responsive design.',
+    category: 'Web Development', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-container-queries-work.jpg', popular: 88, Content: HowCssContainerQueriesWork,
+  },
+  {
+    slug: 'how-side-channel-attacks-work',
+    tags: ['side channel','timing attacks','cache attacks','cryptography'],
+    title: 'How Side-Channel Attacks Work: Secrets Leaked by Physics',
+    description: 'Timing, cache, power, electromagnetic, and acoustic leakage, plus constant-time defenses that keep secrets from escaping sideways.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-side-channel-attacks-work.jpg', popular: 90, Content: HowSideChannelAttacksWork,
+  },
+  {
+    slug: 'how-skip-lists-work',
+    tags: ['skip lists','data structures','probability','redis'],
+    title: 'How Skip Lists Work: Express Lanes Over a Linked List',
+    description: 'Probabilistic levels, expected logarithmic search, comparison with B-trees, and skip lists inside Redis and LevelDB.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-skip-lists-work.jpg', popular: 87, Content: HowSkipListsWork,
+  },
+  {
+    slug: 'how-traffic-lights-are-timed',
+    tags: ['traffic signals','control systems','webster formula','smart cities'],
+    title: 'How Traffic Lights Are Timed: Phases, Green Waves, and Adaptive Control',
+    description: 'Signal phases, lost time, the Webster formula, coordinated green waves, sensors, and actuated and adaptive traffic control.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-traffic-lights-are-timed.jpg', popular: 85, Content: HowTrafficLightsAreTimed,
+  },
+  {
+    slug: 'how-cpython-interpreter-works',
+    tags: ['python','cpython','bytecode','gil'],
+    title: 'How the CPython Interpreter Works: Bytecode, the GIL, and Free-Threading',
+    description: 'The eval loop, specializing adaptive interpreter, reference counting, the GIL, and the free-threaded future of CPython.',
+    category: 'Programming', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cpython-interpreter-works.jpg', popular: 92, Content: HowCpythonInterpreterWorks,
+  },
+  {
+    slug: 'how-rlhf-works',
+    tags: ['rlhf','alignment','reward model','dpo'],
+    title: 'How RLHF Works: Teaching Language Models From Human Preferences',
+    description: 'Supervised fine-tuning, reward models, PPO, DPO, constitutional AI, and reward hacking in human-feedback training.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rlhf-works.jpg', popular: 94, Content: HowRlhfWorks,
+  },
   {
     slug: 'how-operating-systems-boot',
     tags: ['operating systems','boot process','uefi','kernel'],
