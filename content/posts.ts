@@ -1,3 +1,13 @@
+import HowSsdReadDisturbDataRetentionWork from './posts/how-ssd-read-disturb-data-retention-work.mdx';
+import HowWifiAwareNanWorks from './posts/how-wifi-aware-nan-works.mdx';
+import HowMixtureOfRecursionsModelsWork from './posts/how-mixture-of-recursions-models-work.mdx';
+import HowSmartContactLensesWork from './posts/how-smart-contact-lenses-work.mdx';
+import HowCssScrollbarStylingWorks from './posts/how-css-scrollbar-styling-works.mdx';
+import HowQuishingQrCodePhishingWorks from './posts/how-quishing-qr-code-phishing-works.mdx';
+import HowRibbonFiltersWork from './posts/how-ribbon-filters-work.mdx';
+import HowAutomatedParkingSystemsWork from './posts/how-automated-parking-systems-work.mdx';
+import HowKotlinMultiplatformWorks from './posts/how-kotlin-multiplatform-works.mdx';
+import HowAttentionSinksWork from './posts/how-attention-sinks-work.mdx';
 import HowSsdPowerLossProtectionWorks from './posts/how-ssd-power-loss-protection-works.mdx';
 import HowWifiHalowWorks from './posts/how-wifi-halow-works.mdx';
 import HowMixtureOfDepthsModelsWork from './posts/how-mixture-of-depths-models-work.mdx';
@@ -269,6 +279,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-ssd-read-disturb-data-retention-work',
+    tags: ['ssd', 'nand flash', 'data retention', 'storage'],
+    title: 'How SSD Read Disturb and Data Retention Work: Why Stored Charge Leaks Away',
+    description: 'Read disturb, charge leakage, refresh and error correction: why SSD data fades over time and how controllers keep it safe.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ssd-read-disturb-data-retention-work.jpg', popular: 94, Content: HowSsdReadDisturbDataRetentionWork,
+  },
+  {
+    slug: 'how-wifi-aware-nan-works',
+    tags: ['wi-fi aware', 'nan', 'wireless', 'discovery'],
+    title: 'How Wi-Fi Aware (NAN) Works: Devices That Discover Each Other Without a Network',
+    description: 'Discovery windows, service discovery frames and data paths: how Wi-Fi Aware lets nearby devices find and talk to each other directly.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wifi-aware-nan-works.jpg', popular: 92, Content: HowWifiAwareNanWorks,
+  },
+  {
+    slug: 'how-mixture-of-recursions-models-work',
+    tags: ['mixture of recursions', 'transformers', 'llm', 'efficiency'],
+    title: 'How Mixture-of-Recursions Models Work: Letting Tokens Choose Their Own Depth',
+    description: 'Recursive layers, per-token routing and adaptive depth: how mixture-of-recursions models spend compute where tokens need it most.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mixture-of-recursions-models-work.jpg', popular: 95, Content: HowMixtureOfRecursionsModelsWork,
+  },
+  {
+    slug: 'how-smart-contact-lenses-work',
+    tags: ['smart contact lenses', 'wearables', 'sensors', 'health tech'],
+    title: 'How Smart Contact Lenses Work: Sensors and Displays on the Surface of the Eye',
+    description: 'Glucose sensing, micro-LED displays, wireless power and safety limits: the engineering inside smart contact lenses.',
+    category: 'Technology', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-smart-contact-lenses-work.jpg', popular: 93, Content: HowSmartContactLensesWork,
+  },
+  {
+    slug: 'how-css-scrollbar-styling-works',
+    tags: ['css', 'scrollbars', 'web design', 'browsers'],
+    title: 'How CSS Scrollbar Styling Works: scrollbar-width, scrollbar-color and WebKit Pseudo-Elements',
+    description: 'Standard scrollbar properties versus WebKit pseudo-elements: how to style scrollbars accessibly across browsers.',
+    category: 'Web Development', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scrollbar-styling-works.jpg', popular: 91, Content: HowCssScrollbarStylingWorks,
+  },
+  {
+    slug: 'how-quishing-qr-code-phishing-works',
+    tags: ['quishing', 'qr codes', 'phishing', 'security'],
+    title: 'How Quishing Works: QR Code Phishing and How to Spot It',
+    description: 'Why attackers hide phishing links inside QR codes, how the scams unfold, and how people and organizations can defend against them.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-quishing-qr-code-phishing-works.jpg', popular: 96, Content: HowQuishingQrCodePhishingWorks,
+  },
+  {
+    slug: 'how-ribbon-filters-work',
+    tags: ['ribbon filters', 'data structures', 'hashing', 'databases'],
+    title: 'How Ribbon Filters Work: Solving Linear Equations to Test Set Membership',
+    description: 'Banding, Gaussian elimination and near-optimal space: how ribbon filters beat Bloom filters on memory.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ribbon-filters-work.jpg', popular: 90, Content: HowRibbonFiltersWork,
+  },
+  {
+    slug: 'how-automated-parking-systems-work',
+    tags: ['automated parking', 'robotics', 'cities', 'sensors'],
+    title: 'How Automated Parking Systems Work: Robots That Park Your Car for You',
+    description: 'Pallets, shuttles, lifts and scheduling software: how robotic garages store and retrieve cars without drivers inside.',
+    category: 'Technology', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-parking-systems-work.jpg', popular: 92, Content: HowAutomatedParkingSystemsWork,
+  },
+  {
+    slug: 'how-kotlin-multiplatform-works',
+    tags: ['kotlin', 'multiplatform', 'android', 'ios'],
+    title: 'How Kotlin Multiplatform Works: Sharing Code Across Android, iOS and the Web',
+    description: 'Expect and actual declarations, Compose Multiplatform and native interop: sharing logic without giving up native platforms.',
+    category: 'Programming', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-multiplatform-works.jpg', popular: 94, Content: HowKotlinMultiplatformWorks,
+  },
+  {
+    slug: 'how-attention-sinks-work',
+    tags: ['attention sinks', 'transformers', 'llm', 'kv cache'],
+    title: 'How Attention Sinks Work: Why Language Models Dump Attention on the First Tokens',
+    description: 'Softmax bookkeeping, StreamingLLM and register tokens: why the first tokens absorb attention and why that matters for long context.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-attention-sinks-work.jpg', popular: 95, Content: HowAttentionSinksWork,
+  },
   {
     slug: 'how-ssd-power-loss-protection-works',
     tags: ['ssd', 'power loss protection', 'nand flash', 'storage'],

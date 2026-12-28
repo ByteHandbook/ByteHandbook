@@ -1,0 +1,163 @@
+import { Callout } from '@/components/Callout';
+
+## A membership test disguised as algebra
+
+Every large storage system eventually faces a deceptively small question: is this key present, or can we skip the expensive trip to disk, to another server, or to a deeper level of a database? A Bloom filter answers that question with a bit array and a handful of hash functions, accepting a small probability of false positives in exchange for enormous savings in space and time. For decades, Bloom filters and their relatives have been the standard tool for this job. Ribbon filters, introduced by Peter Dillinger and Stefan Walzer in 2021, ask whether we can do meaningfully better: keep the same fast query, keep the same false positive guarantee, but store the set in noticeably fewer bits per key, close to the information-theoretic limit for the chosen error rate.
+
+The trick is to stop thinking of a filter as a set of bits that keys switch on, and start thinking of it as a system of equations that keys must satisfy. Each key in the set generates one linear equation over a small collection of unknown values stored in an array. Building the filter means solving all of those equations at once. Querying the filter means checking whether a candidate key satisfies its equation. Members satisfy it by construction. Non-members satisfy it only by accident, with a probability the designer controls by choosing how many bits of fingerprint each equation carries. That reframing, from marking bits to solving equations, is the whole idea, and it turns out to be powerful.
+
+This article explains how Ribbon filters work from first principles. It begins with the membership problem and why classical Bloom filters waste space, then builds the algebraic view step by step: fingerprints, coefficient rows, the ribbon-shaped band structure that gives the filter its name, and the Gaussian elimination procedure that constructs it. It explains why queries are so fast, why construction is the hard part, how variants such as HomogRibbon and bumped Ribbon filters fix the failure modes of the basic design, and how Ribbon compares with Bloom, quotient, cuckoo, xor, and binary fuse filters. It closes with applications, limitations, and practical guidance for choosing parameters.
+
+![Illustration of a Ribbon filter as a glowing band of binary cells, with hash keys mapping to positions along the band and one segment highlighted as a linear system being solved](/images/how-ribbon-filters-work.jpg)
+
+## The membership problem and the cost of certainty
+
+An approximate membership query structure stores a set of keys and answers one question: is this key in the set? The answer may be wrong in one direction only. If the structure says no, the key is definitely absent. If it says yes, the key is probably present, with a false positive probability that the designer chooses, commonly somewhere between one in a hundred and one in ten thousand depending on the application. False negatives are not allowed, because the typical use is as a gatekeeper: a definite no lets the system skip work, while a probable yes means doing the work and discovering the truth.
+
+This asymmetry is what makes the problem tractable in so little space. Storing the keys themselves costs as many bits as the keys contain. Storing a fingerprint of each key in a hash table costs the fingerprint size plus table overhead. But theory says something stronger is possible. For a false positive rate of one in 2 to the power r, roughly r bits per key are necessary, and, crucially, roughly r bits per key are also sufficient. A filter that achieves close to r bits per key is therefore essentially optimal: no structure with the same error rate can be much smaller, because a smaller structure would not have enough distinct states to encode which sets it might represent.
+
+Real systems care about those bits. In a log-structured merge tree database, every sorted run on disk carries a filter, and filters are kept in memory to avoid disk reads. A database holding billions of keys may devote gigabytes of RAM to filters. Shaving twenty or thirty percent off the bits per key either frees that memory for caching real data or allows a lower false positive rate in the same memory, which means fewer wasted disk reads. The same arithmetic applies in distributed caches, content delivery networks, deduplication systems, and network hardware. Small constant factors, multiplied by billions of keys, become infrastructure.
+
+Classical Bloom filters do not reach the theoretical limit. A Bloom filter tuned for a false positive rate of 2 to the power minus r needs about 1.44 times r bits per key, roughly forty-four percent overhead. That overhead is the price of its simple construction: hash each key to several bit positions and set those bits. The bits are shared between keys in a way that wastes information. Later designs, including quotient filters, cuckoo filters, xor filters, and binary fuse filters, each clawed back part of the overhead, typically landing somewhere between five and twenty percent above the limit, with different trade-offs in query speed, update support, and construction cost. Ribbon filters push the overhead down to a few percent, and with the right variant, to well under one percent, while keeping queries extremely fast. Understanding how requires the algebraic viewpoint.
+
+<Callout title='The one-sentence version' tone="green">
+A Ribbon filter stores an array of small values chosen so that every member key satisfies a linear equation derived from its hash, and a query simply checks that equation, which non-members pass only with the designed false positive probability.
+</Callout>
+
+## From setting bits to solving equations
+
+Start with the simplest algebraic filter. Suppose we have an array Z of slots, each holding an r-bit value, and suppose each key x hashes to a single slot position and an r-bit fingerprint. We would like the slot to equal the fingerprint for every member key. That works only if no two keys share a slot, which forces the array to be much larger than the set, like an open-addressing hash table with low load. Collisions are the enemy, and avoiding them by brute force is expensive.
+
+Now generalize. Instead of one slot, let each key hash to a small subset of slots, described by a coefficient row: a pattern of bits saying which slots participate. The equation for key x says that the XOR of the selected slot values must equal the fingerprint of x. XOR here is bitwise exclusive-or, which is addition without carry, the arithmetic of the field GF(2) applied independently to each of the r bit positions. If the subset has, say, a handful of slots, then a single key no longer dictates the value of any particular slot. It constrains a combination of them. Many keys can share slots as long as their equations are jointly satisfiable, and that sharing is exactly where the space saving comes from.
+
+Construction is then a linear algebra problem. We have m slots, hence m unknown r-bit values, and n keys, hence n equations. If m is only slightly larger than n, the system is nearly square. A random system of that shape is usually solvable, and solving it assigns values to the slots. Querying is trivial by comparison: hash the candidate key, XOR the slots its coefficient row selects, and compare with its fingerprint. A member matches because construction enforced its equation. A non-member has a random-looking fingerprint and a random-looking combination of slots, so it matches with probability about 2 to the power minus r, exactly as designed.
+
+This is the same foundational idea behind xor filters, which use equations with exactly three slots each and solve them by peeling, a graph process that repeatedly removes keys with a unique slot. Xor filters already achieve low overhead, around twenty-three percent in the original design, with very fast queries. Their limitation is the peeling construction: it needs the extra space to guarantee that peeling succeeds, and it can fail and require retries with new hash seeds. Binary fuse filters improved the geometry to reduce overhead to a few percent. Ribbon filters take a different, more general route: allow each equation to involve many slots, but constrain those slots to lie in a short consecutive window, and solve the resulting system with a specialized form of Gaussian elimination that exploits the window structure. The window is the ribbon.
+
+## Anatomy of a Ribbon filter
+
+A Ribbon filter is defined by a few parameters. The array Z has m slots, each holding an r-bit value, where r controls the false positive rate. The ribbon width w is the size of the window each key maps to, typically 32 or 64. Each key x is hashed to produce three things: a starting position s(x) in the array, a w-bit coefficient row c(x) describing which slots in the window from s(x) to s(x) plus w minus 1 participate in the equation, and an r-bit fingerprint f(x). The equation is that the XOR of Z[s(x) plus i] over all i where c(x) has a one bit must equal f(x).
+
+Two details in that definition carry the design. First, the coefficient row is forced to have its first bit set to one. That guarantees that slot s(x) always participates in the equation for x, which gives the elimination procedure a pivot to work with and prevents degenerate equations. Second, the window is consecutive. A key touches only slots within a short stretch of the array, so a query reads a compact, cache-friendly region: at most w consecutive r-bit values, which for typical parameters fit in one or two cache lines. Compare that with a Bloom filter, whose hash positions scatter across the whole array and may touch several cache lines, or a cuckoo filter, which checks two buckets. Locality is a first-class feature of the Ribbon design, not an accident.
+
+The name comes from visualizing the coefficient matrix. Rows are keys, columns are slots, and each row has nonzeros only in a window of width w starting at its hashed position. If rows are sorted by starting position, the nonzeros form a diagonal band, a ribbon running down the matrix. Everything about the construction algorithm follows from that band shape. A general system of n equations in m unknowns would be far too expensive to solve with textbook Gaussian elimination. A banded system, where each equation involves only nearby unknowns, can be solved in time roughly proportional to n times w, which is practical even for large sets.
+
+The space overhead is governed by how much larger m must be than n for the system to be solvable with high probability. Intuitively, equations whose windows overlap compete for the same slots. If too many keys hash into one region of the array, that region has more equations than unknowns and the system becomes unsatisfiable, no matter how much spare capacity exists elsewhere. This local overload problem is the central difficulty of Ribbon construction, and the variants described later exist largely to manage it. In the basic design, an overhead of a few percent, meaning m exceeds n by a few percent, makes overload rare enough that construction usually succeeds, though occasional failures require retrying with a different hash seed.
+
+| Parameter | Meaning | Typical choice | Effect of increasing it |
+| --- | --- | --- | --- |
+| r | Fingerprint bits per slot | 7 to 16 | Lower false positive rate, more space per key |
+| w | Ribbon width, window size | 32 or 64 | Easier construction, slightly slower query |
+| m | Number of slots | Slightly above n | Higher construction success, more space |
+| Overhead | (m minus n) divided by n | A few percent or less | Trades space for construction reliability |
+| n | Number of keys in the set | Application dependent | Larger sets average out local overload |
+
+## Construction: banded Gaussian elimination
+
+Building a Ribbon filter means solving the linear system, and the algorithm is Gaussian elimination adapted to the band. Keys are first sorted by starting position. Then the solver sweeps through the equations in order, maintaining the system in a form where each slot, once it becomes the pivot of an equation, is spoken for. When an equation arrives, the solver looks at its first participating slot. If that slot is not yet a pivot, the equation claims it and is stored. If the slot is already claimed by an earlier equation, the new equation is XORed with the stored one, which cancels that slot, and the process repeats with the next participating slot. This is exactly the row-reduction step from linear algebra, performed incrementally, and because each equation spans only w slots, the XOR operations are on w-bit coefficient rows and r-bit fingerprints, which fit in machine words and are very fast.
+
+At the end of the sweep, either every equation found a pivot, in which case the system is solvable, or some equation was reduced to all zeros on the left with a nonzero fingerprint on the right, which means the equations contradict each other and construction has failed. Failure is not a correctness problem; it simply means this particular hash seed produced an unsatisfiable system, and the builder retries with a different seed, or the variant designs below absorb the problematic keys elsewhere. With a few percent overhead, failures are uncommon for large sets, and the expected number of retries is close to one.
+
+Once the system is in row-echelon form, the solver assigns slot values by back substitution. Slots that never became pivots are free variables and can be set to zero, or to random values. Working backwards, each pivot equation determines its pivot slot as the fingerprint XORed with the combination of later slots it references, all of which are already known. The result is a concrete array Z satisfying every equation. Note what construction does not do: it never stores the keys, never stores fingerprints separately, and never builds a hash table. The array Z is the entire filter, plus a small header recording parameters and the hash seed.
+
+Construction cost deserves emphasis because it is Ribbon main trade-off. Sorting n keys and running elimination costs noticeably more than setting bits in a Bloom filter, where insertion is a few hash computations and memory writes. Ribbon construction is a batch process: it needs all keys up front, sorts them, and solves. That fits workloads where filters are built over immutable data, such as sorted runs in a database, segments in a search index, or shards in a distributed system, and then queried millions of times. It fits poorly where keys trickle in one at a time and must be queryable immediately. The design deliberately spends construction effort to buy space efficiency and query speed, on the theory that in the target workloads, filters are built once and read constantly.
+
+<Callout title='Why the first coefficient bit is always one' tone="amber">
+Forcing each coefficient row to start with a one guarantees that every equation includes its starting slot. That gives Gaussian elimination a predictable pivot structure and ensures the band stays narrow, which is what makes construction fast enough to be practical.
+</Callout>
+
+## Querying: one window, one XOR, one comparison
+
+A query hashes the candidate key to get its starting position, coefficient row, and fingerprint, then XORs together the slot values selected by the coefficient row and compares the result with the fingerprint. That is all. There is no probing sequence, no bucket search, no chain to follow. The work is a hash computation, a read of a short consecutive stretch of the array, and a loop over the set bits in a w-bit word. With w equal to 64 and r equal to 8, the relevant slots occupy at most 64 bytes, a single cache line in the best case and two in the worst. Modern implementations use word-level tricks to XOR selected bytes quickly, and queries run in a few nanoseconds when the filter is in cache, competitive with or faster than Bloom filters despite doing seemingly more arithmetic, because memory access patterns dominate.
+
+False positives behave as theory predicts. For a non-member, the fingerprint is effectively random and independent of the slot values its coefficient row selects, so the probability of an accidental match is about 2 to the power minus r. Choosing r equal to 7 gives roughly one false positive in 128 queries, r equal to 10 gives about one in a thousand, and r equal to 16 gives about one in 65 thousand. The space cost is r bits per slot times m slots, so bits per key is r times one plus the overhead. At r equal to 10 with two percent overhead, that is 10.2 bits per key, against about 14.4 bits per key for a Bloom filter at the same error rate. The saving is roughly thirty percent of the filter memory, which at database scale is a substantial amount of RAM returned to other uses.
+
+It is worth being precise about what a query cannot do. It cannot enumerate the set, count its size exactly, or tell which member caused a false positive. It cannot be updated in place in any simple way, because changing one slot value would break every equation that references it. Deleting a key is likewise not supported by the basic structure. These are the standard limitations of static approximate membership structures, shared with xor and binary fuse filters, and they are acceptable precisely in the immutable-segment workloads Ribbon targets. Where updates and deletions are essential, quotient and cuckoo filters remain the right tools, at some cost in space.
+
+## When construction fails: overload and the Ribbon variants
+
+The basic Ribbon filter, sometimes called standard Ribbon, has a weakness that shows up in practice. Because starting positions are hashed uniformly, some regions of the array receive more keys than they have slots, purely by chance, like balls into bins with local clustering. A region with more equations than unknowns cannot be satisfied, and the whole construction fails even if the array as a whole has spare capacity. Larger overhead makes this rarer but wastes the space the design was meant to save. Much of the Ribbon research program is about defeating local overload without giving the space back.
+
+HomogRibbon, the homogeneous variant, changes the hashing so that keys are distributed more evenly. Instead of hashing each key to a uniform starting position, it uses a hashing scheme that balances load across the array, related to balanced allocations and power-of-two-choices ideas, while keeping queries fast. With load smoothed out, the required overhead drops dramatically, to a fraction of a percent in reported configurations. The cost is a somewhat more involved hash computation on both construction and query, and extra care in implementation. For systems where filter memory is precious and queries are plentiful, that trade is attractive.
+
+Bumped Ribbon filters take the opposite approach: accept that some keys will not fit, and put them somewhere else. During construction, when a region becomes overloaded, a small number of keys are bumped out of the main Ribbon structure into a secondary, smaller filter, which is itself often a Ribbon filter built over the bumped keys, possibly recursively. Because only a tiny fraction of keys get bumped, the secondary filter is small, and the main filter can run with minimal overhead, even slightly negative in effect, since bumped keys do not occupy main-array slots. Queries check the main filter and, if needed, the secondary one, so query cost rises slightly. Bumping converts construction failure from a retry-the-whole-thing event into a routine, local event, which makes construction predictable and fast, an important property for production systems that build filters on a schedule and cannot tolerate occasional long retries.
+
+Later work has continued in this direction. Interleaved and blocked layouts rearrange slots to improve cache behavior. BuRR, a bumped Ribbon retrieval structure, generalizes the idea from membership to retrieval, storing a value associated with each key rather than just a fingerprint, with similar space efficiency. The through-line is that the algebraic core, banded equations solved by elimination, is flexible: change what the right-hand side of the equation represents and you get fingerprints, values, or other per-key data, all stored near the information-theoretic limit.
+
+| Filter family | Bits per key at error 2^-r | Query pattern | Updates | Construction |
+| --- | --- | --- | --- | --- |
+| Bloom | About 1.44 r | Several scattered bits | Insert only | Trivial, incremental |
+| Quotient | About 1.1 to 1.2 r | One cluster of slots | Insert and delete | Incremental |
+| Cuckoo | About 1.05 to 1.15 r | Two buckets | Insert and delete | Incremental, may fail |
+| Xor | About 1.23 r | Three scattered slots | None, static | Peeling, may retry |
+| Binary fuse | About 1.03 to 1.1 r | Three nearby slots | None, static | Peeling, fast |
+| Ribbon | About 1.00 to 1.05 r | One consecutive window | None, static | Gaussian elimination |
+
+## Ribbon filters in real systems
+
+The natural home of Ribbon filters is the storage engine. Log-structured merge tree databases such as RocksDB and LevelDB descendants write immutable sorted runs and attach a filter to each run so that point lookups can skip runs that definitely do not contain the key. Filters are read far more often than they are built, they are built in batch over a known key set, and they live in memory where every bit counts. That is exactly the Ribbon profile. RocksDB has shipped Ribbon-based filters, and reported results show meaningful memory savings at equal false positive rates compared with Bloom filters, or equivalently lower false positive rates at equal memory, which translates directly into fewer disk reads. The construction cost is paid during compaction, where the system is already doing heavy batch work and can absorb it.
+
+Similar logic applies elsewhere. Search indexes build filters over term postings and document sets. Distributed systems use filters to route queries or to summarize which shard holds which keys, where smaller summaries mean less network traffic and less memory per node. Deduplication and backup systems test whether a chunk has been seen before. In each case the questions to ask are the same: is the set static between rebuilds, is it built in batch, are queries frequent enough that cache locality matters, and is memory tight enough that a twenty to thirty percent saving matters? When the answers are yes, Ribbon is a strong candidate. When the set changes constantly, when deletions are required, or when construction must be incremental and immediate, a quotient or cuckoo filter, or even a plain Bloom filter, is the better engineering choice despite the extra bits.
+
+Implementation maturity matters too. A correct, fast Ribbon implementation needs careful hashing, efficient elimination, and handling of the bumped or homogeneous variants, plus serialization format decisions and parameter tuning. Teams should prefer a well-tested library or the implementation inside their storage engine over rolling their own, and should benchmark with realistic key distributions and set sizes, because construction behavior at a thousand keys differs from behavior at a hundred million. Small sets deserve special mention: with few keys, overheads, headers, and minimum sizes dominate, and simpler filters often win. Ribbon advantages grow with scale.
+
+<Callout title='Static sets are the sweet spot' tone="blue">
+Ribbon filters are built in batch over a known, immutable key set and then queried many times. If your set changes constantly or needs deletions, choose a quotient or cuckoo filter instead and accept the extra bits per key.
+</Callout>
+
+## Failure modes, limits, and honest trade-offs
+
+Ribbon filters fail in the ways static algebraic filters generally fail, plus a few of their own. Construction can fail or, in bumped variants, bump more keys than expected if parameters are poorly chosen for the set size. Hash quality matters: weak hashing that correlates starting positions, coefficient rows, and fingerprints can raise the false positive rate above theory or make overload more likely, so implementations derive all three from a strong hash with independent-looking outputs. Adversarial keys are a concern in any hash-based filter exposed to untrusted input, because an attacker who knows the hash seed can craft keys that overload a region or produce false positives at will; systems facing adversarial input should use keyed hashing with a secret seed, as they should with Bloom filters.
+
+There is also a subtle correctness point. The false positive analysis assumes fingerprints behave like random r-bit values independent of the slot contents. That holds when the hash function is good and the seed is fixed before queries arrive. It does not hold if an adversary can adapt queries based on previous answers to search for false positives, though that is true of every approximate membership structure and is normally handled at a different layer. And like all such structures, a Ribbon filter gives no protection against false negatives caused by bugs: if construction drops a key, queries will confidently and wrongly say absent. Testing construction against the full key set before publishing a filter is cheap insurance that production implementations take seriously.
+
+Finally, the space advantage should be kept in perspective. Ribbon filters are near-optimal for a given false positive rate, but the false positive rate itself is a system-level choice. Halving false positives costs one more bit per key regardless of filter family. Sometimes the right answer is not a cleverer filter but a different point on the curve, or a different architecture altogether, such as a larger cache, a better index, or tiered storage that makes a wasted read cheaper. Ribbon filters make the filter itself as small as theory allows. Whether a filter is the right mechanism at all remains an engineering judgment.
+
+## Choosing parameters in practice
+
+Parameter selection starts from the false positive budget. Estimate how many wasted lookups the system can tolerate, given query volume and the cost of a wasted read, and pick r accordingly: r equal to 7 or 8 for a first-level filter where a false positive is cheap, r equal to 10 to 12 where disk reads are expensive, higher where a false positive triggers network traffic or expensive computation. Then choose the ribbon width: w equal to 32 gives faster queries and slightly harder construction, w equal to 64 gives easier construction and still fits in a cache line or two for common r values. Wider ribbons also smooth overload, because each equation can draw on more slots.
+
+Next, choose the variant. Standard Ribbon with a few percent overhead is simplest and fine when occasional construction retries are acceptable. Bumped Ribbon suits production storage engines that need predictable construction time and minimal space. HomogRibbon suits cases where query cost can rise slightly in exchange for the smallest footprint. In all cases, measure three things on realistic data: bits per key actually achieved including headers and secondary structures, query latency at realistic cache conditions, and construction time including retries or bumping. Compare against the incumbent filter at equal false positive rate, not equal size, because equal size comparisons flatter whichever filter wastes more space. That measurement discipline, more than any single parameter, is what separates a good filter deployment from a disappointing one.
+
+
+## Frequently asked questions
+
+### What is a Ribbon filter in simple terms?
+
+A Ribbon filter is a compact data structure that tests whether a key belongs to a set, allowing a small chance of false positives but never false negatives. Instead of marking bits the way a Bloom filter does, it stores an array of small values chosen so that every member key satisfies a linear equation derived from its hash. Checking membership means verifying that equation.
+
+### How is a Ribbon filter different from a Bloom filter?
+
+A Bloom filter sets several scattered bits per key and needs about forty-four percent more space than the theoretical minimum for its false positive rate. A Ribbon filter solves a system of equations over a consecutive window of slots, uses only a few percent overhead, and reads one cache-friendly region per query. The trade-off is that Ribbon filters are static and built in batch, while Bloom filters support incremental insertion.
+
+### Why is it called a Ribbon filter?
+
+Each key equation involves only slots inside a short consecutive window, called the ribbon width. When the equations are written as a matrix sorted by starting position, the nonzero entries form a diagonal band that looks like a ribbon. That band structure is what makes construction by Gaussian elimination fast enough to be practical.
+
+### Can you insert or delete keys in a Ribbon filter?
+
+Not in the basic design. The stored array is a solution to a system of equations covering the whole set, so changing one slot would break many equations. Ribbon filters are rebuilt when the set changes, which suits immutable data such as database sorted runs. For dynamic sets with deletions, quotient or cuckoo filters are the appropriate choice.
+
+### What happens if Ribbon filter construction fails?
+
+Failure means the equations for that hash seed contradict each other, usually because too many keys hashed into one region of the array. The builder can retry with a different seed, or use a bumped Ribbon variant that moves the excess keys into a small secondary filter. Failure never produces an incorrect filter; it only affects construction time.
+
+### When should a team choose a Ribbon filter?
+
+When the key set is static between rebuilds, built in batch, queried frequently, and large enough that memory savings matter, such as filters on sorted runs in a storage engine. If the set changes constantly, needs deletions, or is small, simpler filters are usually the better engineering trade-off.
+
+## Conclusion
+
+Ribbon filters reframe approximate membership as algebra. Each key becomes a linear equation over a short consecutive window of slots, construction solves the banded system by Gaussian elimination, and a query checks one equation with one cache-friendly read. Because equations share slots efficiently, the structure stores a set in close to the information-theoretic minimum number of bits for its false positive rate, beating Bloom filters by roughly thirty percent and edging out other modern filters, while queries stay fast.
+
+The costs are equally clear: construction is a batch process that can occasionally fail or need bumping, updates and deletions are not supported, and implementation is more involved than setting bits. Variants such as HomogRibbon and bumped Ribbon filters tame the construction problems and have carried the idea into production storage engines. For static, frequently queried, memory-sensitive sets, Ribbon filters are among the best tools available. For dynamic sets, they are the wrong tool, and recognizing that boundary is part of using them well.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the hashing and data structure ideas in this article:
+
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute cryptographic hashes and see how small input changes scramble the output.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate unique identifiers for keys, records, and test data sets.
+- [Random String Generator](https://meridianparagon.com/random-string-generator) — create random keys and seeds for experimenting with hash-based structures.
+- [JSON Schema Generator](https://meridianparagon.com/json-schema-generator) — infer a schema from sample data when documenting filter metadata formats.
+- [JSONPath Tester](https://meridianparagon.com/jsonpath-tester) — query nested JSON configurations and benchmark results with path expressions.
