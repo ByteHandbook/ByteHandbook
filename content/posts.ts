@@ -1,3 +1,13 @@
+import HowNeuromorphicChipsWork from './posts/how-neuromorphic-chips-work.mdx';
+import HowGeothermalHeatPumpsWork from './posts/how-geothermal-heat-pumps-work.mdx';
+import HowDebateBasedMultiAgentReasoningWorks from './posts/how-debate-based-multi-agent-reasoning-works.mdx';
+import HowLightFieldDisplaysWork from './posts/how-light-field-displays-work.mdx';
+import HowCssRelativeColorSyntaxWorks from './posts/how-css-relative-color-syntax-works.mdx';
+import HowDependencyConfusionAttacksWork from './posts/how-dependency-confusion-attacks-work.mdx';
+import HowFmIndexesWork from './posts/how-fm-indexes-work.mdx';
+import HowAutomatedForkliftsWork from './posts/how-automated-forklifts-work.mdx';
+import HowKotlinSealedInterfacesWork from './posts/how-kotlin-sealed-interfaces-work.mdx';
+import HowAnalogicalPromptingWorks from './posts/how-analogical-prompting-works.mdx';
 import HowPhotonicComputingWorks from './posts/how-photonic-computing-works.mdx';
 import HowOsmoticPowerPlantsWork from './posts/how-osmotic-power-plants-work.mdx';
 import HowSelfMoaEnsemblePromptingWorks from './posts/how-self-moa-ensemble-prompting-works.mdx';
@@ -359,6 +369,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-neuromorphic-chips-work',
+    tags: ['neuromorphic computing', 'spiking neural networks', 'ai chips', 'brain-inspired computing'],
+    title: 'How Neuromorphic Chips Work: Computing the Way Brains Do',
+    description: 'Neuromorphic chips compute with spikes instead of clocked arithmetic, co-locating memory and processing in artificial neurons and synapses to run neural workloads at a fraction of conventional energy.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-neuromorphic-chips-work.jpg', popular: 90, Content: HowNeuromorphicChipsWork,
+  },
+  {
+    slug: 'how-geothermal-heat-pumps-work',
+    tags: ['geothermal', 'heat pumps', 'home heating', 'energy efficiency'],
+    title: 'How Geothermal Heat Pumps Work: Heating Homes With the Ground',
+    description: 'Geothermal heat pumps move heat between a home and the stable-temperature ground through buried loops, delivering several units of heating or cooling for every unit of electricity used.',
+    category: 'Technology', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-geothermal-heat-pumps-work.jpg', popular: 90, Content: HowGeothermalHeatPumpsWork,
+  },
+  {
+    slug: 'how-debate-based-multi-agent-reasoning-works',
+    tags: ['multi-agent systems', 'ai debate', 'large language models', 'reasoning'],
+    title: 'How Debate-Based Multi-Agent Reasoning Works: Models Arguing Toward Truth',
+    description: 'Debate-based multi-agent reasoning has several language models propose, critique, and revise answers over rounds, using disagreement itself as a signal to correct errors and improve factuality.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-debate-based-multi-agent-reasoning-works.jpg', popular: 90, Content: HowDebateBasedMultiAgentReasoningWorks,
+  },
+  {
+    slug: 'how-light-field-displays-work',
+    tags: ['light field displays', '3d displays', 'holography', 'display technology'],
+    title: 'How Light Field Displays Work: Screens With Real Depth',
+    description: 'Light field displays reproduce not just where light lands but the direction it travels, using microlens arrays and view synthesis to give screens genuine depth and correct focus cues.',
+    category: 'Technology', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-light-field-displays-work.jpg', popular: 90, Content: HowLightFieldDisplaysWork,
+  },
+  {
+    slug: 'how-css-relative-color-syntax-works',
+    tags: ['css', 'relative color syntax', 'color functions', 'web development'],
+    title: 'How CSS Relative Color Syntax Works: Deriving Colors From Colors',
+    description: 'CSS relative color syntax lets you derive new colors from existing ones inside rgb(), hsl(), lab(), and oklch(), turning design tokens into living color systems without preprocessors.',
+    category: 'Web Development', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-relative-color-syntax-works.jpg', popular: 90, Content: HowCssRelativeColorSyntaxWorks,
+  },
+  {
+    slug: 'how-dependency-confusion-attacks-work',
+    tags: ['dependency confusion', 'supply chain security', 'package managers', 'npm'],
+    title: "How Dependency Confusion Attacks Work: The Package That Wasn't Yours",
+    description: "Dependency confusion tricks build tools into installing an attacker's public package instead of a private internal one with the same name, turning a naming collision into remote code execution.",
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dependency-confusion-attacks-work.jpg', popular: 90, Content: HowDependencyConfusionAttacksWork,
+  },
+  {
+    slug: 'how-fm-indexes-work',
+    tags: ['fm-index', 'burrows-wheeler transform', 'genomics', 'compressed data structures'],
+    title: 'How FM-Indexes Work: Searching Genomes in Compressed Space',
+    description: 'The FM-index combines the Burrows-Wheeler transform with rank queries to count and locate pattern matches in compressed space, which is why genome aligners can search billions of bases quickly.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-fm-indexes-work.jpg', popular: 90, Content: HowFmIndexesWork,
+  },
+  {
+    slug: 'how-automated-forklifts-work',
+    tags: ['automated forklifts', 'warehouse automation', 'amr', 'logistics'],
+    title: 'How Automated Forklifts Work: Driverless Lifting in Warehouses',
+    description: 'Automated forklifts combine SLAM navigation, pallet perception, stability physics, and fleet software to lift and move loads without a driver, under strict warehouse safety standards.',
+    category: 'Technology', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-forklifts-work.jpg', popular: 90, Content: HowAutomatedForkliftsWork,
+  },
+  {
+    slug: 'how-kotlin-sealed-interfaces-work',
+    tags: ['kotlin', 'sealed interfaces', 'type safety', 'android development'],
+    title: 'How Kotlin Sealed Interfaces Work: Closed Hierarchies, Exhaustive When',
+    description: 'Kotlin sealed interfaces close a type hierarchy to a known set of implementations, letting the compiler enforce exhaustive when expressions and model domain states safely.',
+    category: 'Programming', date: '2026-12-28', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-sealed-interfaces-work.jpg', popular: 90, Content: HowKotlinSealedInterfacesWork,
+  },
+  {
+    slug: 'how-analogical-prompting-works',
+    tags: ['analogical prompting', 'prompt engineering', 'large language models', 'few-shot learning'],
+    title: 'How Analogical Prompting Works: Teaching Models by Example',
+    description: 'Analogical prompting asks a language model to invent its own relevant examples before solving a problem, often matching or beating hand-written few-shot prompts on reasoning tasks.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-analogical-prompting-works.jpg', popular: 90, Content: HowAnalogicalPromptingWorks,
+  },
   {
     slug: 'how-photonic-computing-works',
     tags: ['photonic computing', 'silicon photonics', 'optical computing', 'ai accelerators'],

@@ -1,0 +1,295 @@
+import { Callout } from '@/components/Callout';
+
+## How CSS Relative Color Syntax Works: Deriving Colors From Colors
+
+Every design system eventually faces the same quiet problem. A brand color is chosen, and then the real work begins: the hover state needs to be a little darker, the active state darker still, the disabled state washed out, the subtle background tint barely-there, the border somewhere in between, and the focus ring vivid enough to see but harmonious enough not to clash. For years, CSS forced developers to solve this problem outside the stylesheet. You opened a color picker, nudged sliders by eye, copied a hex value, pasted it into a variables file, and repeated the ritual for every shade. The result was a palette of frozen numbers whose relationship to the original brand color existed only in the designer's head. Change the brand color six months later and every derived shade had to be re-derived by hand, one hex code at a time, with plenty of room for inconsistency to creep in.
+
+Preprocessors like Sass and Less softened this pain with functions such as `darken()` and `lighten()`, and design tokens pipelines generated whole scales from a single seed color at build time. But plain CSS, the language the browser actually runs, had no way to say the most natural sentence in color design: "take this color, and give me the same color, only lighter." That changed with relative color syntax, part of the CSS Color Module Level 5 specification. Relative color syntax lets you start from any existing color, decompose it into its channels inside a chosen color space, adjust those channels with ordinary math, and produce a new color, all in a single declaration, all computed live by the browser.
+
+This article explains how relative color syntax actually works. It covers the anatomy of the `from` keyword, which color spaces you can decompose into and why the choice matters more than most people expect, how channel keywords and `calc()` combine to build systematic shade scales, how alpha is handled, how the syntax interacts with custom properties and theming, where browser support stands, and how to layer fallbacks so older browsers still get a sensible palette. By the end, you will be able to replace a drawer full of hand-picked hex values with a small set of derivations that stay correct when the brand color changes, when the theme flips to dark mode, and when a user picks their own accent color.
+
+![A central glowing blue color orb branching into lighter, darker, and hue-shifted color swatches connected by flowing gradient ribbons](/images/how-css-relative-color-syntax-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+CSS relative color syntax lets you write a new color as a transformation of an existing one, for example `oklch(from var(--brand) calc(l + 0.1) c h)`, by naming an origin color after the `from` keyword and then reusing or adjusting its individual channels in whatever color space you choose.
+</Callout>
+
+## The problem relative colors solve
+
+To appreciate the feature, consider how a typical component library defined its colors before it existed. A primary button needed a background, a hover background, an active background, a disabled background, a text color, and a focus outline. Each was a separate custom property holding a separate literal value. The values were related, but the stylesheet did not know that. Nothing in the code expressed that the hover color was the brand color darkened by a fixed step, because CSS simply had no vocabulary for that relationship. The knowledge lived in a Figma file, a brand guideline PDF, or a build script.
+
+This disconnect caused three recurring costs. First, rebranding was expensive and error-prone, because every derived value had to be found and recomputed manually. Second, user-driven theming was nearly impossible: if a product let users choose an accent color, the interface could apply that exact color but could not derive a coherent family of shades from an arbitrary input at runtime without shipping JavaScript color math. Third, dark mode doubled the palette, since every literal needed a dark counterpart chosen by eye, and the two palettes drifted apart over time as different developers edited them.
+
+Relative color syntax attacks all three costs at the root by making the relationship itself the code. The hover state is no longer a number; it is a rule. Rules survive rebrands, respond to user input, and adapt to themes automatically, because the browser recomputes them whenever the origin color changes. This is the same conceptual leap that custom properties made for values in general, applied specifically to the internal structure of a color.
+
+## Anatomy of the syntax
+
+A relative color is written inside one of the familiar color functions, with two additions: the keyword `from`, followed by the origin color, placed before the channel values. The general shape looks like this:
+
+```css
+.button {
+  background: oklch(from var(--brand) calc(l - 0.08) c h);
+}
+```
+
+Read it left to right. The function name, `oklch`, declares the color space in which the derivation happens. The word `from` announces that what follows is an origin color rather than channel values. The origin here is `var(--brand)`, but it can be any color at all: a hex value, a named color, an `rgb()` value, a `color-mix()` result, or even another relative color. After the origin, the remaining arguments are the channels of the new color, written in the order that the chosen function expects. The crucial trick is that inside those channel positions, special keywords refer to the origin color's own channel values. In `oklch()`, the keywords are `l` for lightness, `c` for chroma, and `h` for hue. Writing `c` alone means "keep the origin's chroma." Writing `calc(l - 0.08)` means "take the origin's lightness and subtract a step." Writing a literal number means "ignore the origin and use this instead."
+
+Every color function that accepts channels supports this pattern, each with its own channel keywords:
+
+- `rgb(from <color> r g b)` exposes the red, green, and blue channels.
+- `hsl(from <color> h s l)` exposes hue, saturation, and lightness.
+- `hwb(from <color> h w b)` exposes hue, whiteness, and blackness.
+- `lab(from <color> l a b)` and `lch(from <color> l c h)` expose the CIE Lab and LCH channels.
+- `oklab(from <color> l a b)` and `oklch(from <color> l c h)` expose the Oklab and OkLCh channels.
+- `color(from <color> <space> ...)` works for predefined spaces such as `display-p3`, exposing channels named `r`, `g`, and `b` in that space.
+
+An optional alpha component can follow a slash, just as in absolute color syntax, and the keyword `alpha` refers to the origin color's alpha channel. So `rgb(from var(--brand) r g b / 0.5)` produces the brand color at fifty percent opacity, and `rgb(from var(--brand) r g b / calc(alpha * 0.5))` halves whatever alpha the origin already had. If you omit the alpha part entirely, the new color inherits the origin's alpha, which is a sensible default: deriving a shade should not silently make a translucent color opaque.
+
+One subtlety deserves attention early. The channel keywords are only meaningful inside the channel positions of a relative color. They are not general-purpose variables you can use elsewhere in a declaration, and they do not leak into nested functions in surprising ways. Each relative color expression is a self-contained little computation: decompose the origin, transform the channels, compose the result.
+
+## Why the color space you choose matters
+
+The single most important decision in any relative color derivation is which function you wrap it in, because the function determines the geometry of the transformation. "Make it lighter" means something different in every color space, and some spaces produce results that look broken even when the math is correct.
+
+Consider darkening a saturated blue by reducing lightness. In `hsl()`, lightness is a crude geometric quantity derived from the maximum and minimum RGB components; it does not correspond to how light a color appears to a human eye. Darkening a blue and a yellow by the same HSL lightness step produces wildly different perceived changes, and HSL darkening notoriously shifts hues, turning blues purple-ish and making saturated colors look muddy. Generations of Sass `darken()` calls suffered from exactly this, because Sass operated in HSL.
+
+The `oklch()` space was designed to fix this. OkLCh is a cylindrical form of the Oklab color space, which was engineered so that equal numeric steps correspond to roughly equal perceived steps, and so that lines of constant hue actually look like constant hue. When you write `calc(l - 0.08)` in OkLCh, the result looks like the same color, one shade darker, whether the origin is blue, yellow, red, or green. Chroma, the `c` channel, measures colorfulness in a way that behaves predictably when you scale it, and hue angles stay put as lightness changes. For building shade scales, hover states, and tints, OkLCh is the workhorse choice, and it is no accident that modern design systems and frameworks such as Tailwind CSS have rebuilt their palettes around it.
+
+The other spaces still have their uses. Working in `rgb()` is appropriate when you need to manipulate individual primaries, for example forcing a color's red channel to maximum for a data visualization effect, or extracting channels to feed into some other computation. Working in `hsl()` can be convenient for hue rotation, since its hue angle is familiar from older tooling, though OkLCh hue rotation is perceptually cleaner. The `lab()` and `lch()` spaces are close cousins of Oklab and OkLCh with slightly worse hue linearity; there is rarely a reason to prefer them for new interface work, but they matter when matching colors specified in print-oriented workflows. The `color()` function with `display-p3` lets you derive colors in a wide-gamut space, preserving vividness on modern displays that sRGB-based functions would clip.
+
+A practical rule follows from all this: derive in OkLCh unless you have a specific reason not to. The rest of this article uses OkLCh for most examples, precisely because its channels map so directly onto the designer's mental model of lighter, darker, more vivid, less vivid, and shifted hue.
+
+## Building a shade scale from one seed color
+
+The canonical use case is generating a family of shades from a single brand color. With relative syntax, an entire scale becomes a short, readable block of derivations:
+
+```css
+:root {
+  --brand: oklch(0.62 0.19 255);
+
+  --brand-50:  oklch(from var(--brand) 0.97 calc(c * 0.25) h);
+  --brand-100: oklch(from var(--brand) 0.93 calc(c * 0.4) h);
+  --brand-200: oklch(from var(--brand) 0.86 calc(c * 0.6) h);
+  --brand-300: oklch(from var(--brand) 0.78 calc(c * 0.8) h);
+  --brand-400: oklch(from var(--brand) 0.70 c h);
+  --brand-500: var(--brand);
+  --brand-600: oklch(from var(--brand) 0.54 c h);
+  --brand-700: oklch(from var(--brand) 0.46 calc(c * 0.95) h);
+  --brand-800: oklch(from var(--brand) 0.38 calc(c * 0.9) h);
+  --brand-900: oklch(from var(--brand) 0.30 calc(c * 0.8) h);
+}
+```
+
+Notice the design decisions encoded here. Lightness is set to absolute values rather than offsets, because a scale wants predictable steps that work regardless of where the seed sits. Chroma is scaled relative to the seed, tapering toward the extremes, because very light and very dark colors physically cannot hold as much chroma before falling out of the displayable gamut, and because tints look better slightly desaturated. Hue is inherited untouched, keeping the whole family recognizably the same color. Change `--brand` to a green or a coral, and the entire scale follows instantly, with the same lightness rhythm and the same chroma taper. What used to be a design-tool export becomes ten lines of self-maintaining CSS.
+
+The same pattern produces component states. A button's hover and active backgrounds are small lightness offsets from its resting background, its disabled state is a chroma reduction combined with an alpha cut, and its focus ring can be a hue-preserved, chroma-boosted variant:
+
+```css
+.button {
+  background: var(--brand-600);
+}
+.button:hover {
+  background: oklch(from var(--brand-600) calc(l - 0.05) c h);
+}
+.button:active {
+  background: oklch(from var(--brand-600) calc(l - 0.1) c h);
+}
+.button:disabled {
+  background: oklch(from var(--brand-600) calc(l + 0.15) calc(c * 0.3) h / 0.6);
+}
+.button:focus-visible {
+  outline: 3px solid oklch(from var(--brand-600) calc(l + 0.1) calc(c * 1.2) h);
+}
+```
+
+Because these derivations reference `--brand-600`, which itself derives from `--brand`, the whole chain stays coherent. Relative colors compose: the origin of one derivation can be the result of another, and the browser resolves the chain at computed-value time. This composability is what turns a syntax feature into a system.
+
+
+## Channel math with calc and friends
+
+Inside a relative color, each channel position accepts a number, a percentage where the function allows it, a channel keyword, or any math function CSS supports: `calc()`, `min()`, `max()`, `clamp()`, and the newer trigonometric and exponential functions. This makes derivations far more expressive than fixed offsets.
+
+Clamping is the most practically important of these. Lightness in OkLCh runs from 0 to 1, and pushing it outside that range produces colors that get clipped unpredictably. A hover rule that subtracts 0.05 from lightness is fine for a mid-tone brand color but breaks if the brand color is already near black. Wrapping the computation in `clamp()` keeps the result in sane territory:
+
+```css
+.card:hover {
+  background: oklch(from var(--surface) clamp(0.05, calc(l - 0.04), 0.98) c h);
+}
+```
+
+Multiplication is the natural tool for chroma, because chroma scaling is proportional: halving chroma always moves a color halfway toward gray, whatever its starting vividness. Addition and subtraction suit lightness and hue. Hue arithmetic wraps around the color wheel automatically, so `calc(h + 180)` reliably produces the complementary hue, and `calc(h + 30)` and `calc(h - 30)` produce analogous neighbors for charts and decorative accents:
+
+```css
+.chart-series-1 { background: var(--brand); }
+.chart-series-2 { background: oklch(from var(--brand) l c calc(h + 40)); }
+.chart-series-3 { background: oklch(from var(--brand) l c calc(h + 80)); }
+.chart-series-4 { background: oklch(from var(--brand) l c calc(h + 160)); }
+```
+
+A data visualization palette derived this way stays harmonious for any seed color a user or a tenant configuration supplies, which is exactly the kind of runtime adaptability that previously required a JavaScript color library.
+
+There is one more powerful trick: mixing channel keywords with `none`. CSS Color 4 introduced the `none` keyword for missing components, which matters for achromatic colors. A pure gray has no meaningful hue; when such a color is decomposed, its hue channel is powerless and represented as `none`. If you derive from a gray and keep `h`, the result correctly stays gray. If you instead force a hue onto a near-gray by replacing `h` with a number while chroma remains near zero, nothing dramatic happens, but the moment you also raise chroma, a hue appears from nowhere. Understanding powerless components prevents a class of surprises where a neutral surface tint suddenly acquires a color cast because a derivation boosted chroma on a color whose hue was arbitrary. Defensive derivations for surfaces often pin chroma low explicitly rather than scaling whatever chroma happens to be present.
+
+## Alpha, translucency, and layering
+
+Alpha handling in relative colors is simple on the surface and subtle underneath. As noted, omitting the alpha component inherits the origin's alpha, and the `alpha` keyword lets you compute from it. The subtlety is that channel values are not premultiplied: deriving `oklch(from rgb(255 0 0 / 0.5) calc(l + 0.1) c h)` lightens the underlying red and keeps fifty percent opacity, which is almost always what a designer intends.
+
+Translucent derivations are especially useful for overlays, scrims, and tinted shadows. A shadow tinted with a darkened, desaturated version of the brand color looks richer than a neutral black shadow, and relative syntax makes it a one-liner that tracks the theme:
+
+```css
+.card {
+  box-shadow: 0 12px 32px oklch(from var(--brand) 0.25 calc(c * 0.5) h / 0.35);
+}
+```
+
+Similarly, selection highlights, subtle row hover tints, and badge backgrounds can all be expressed as low-alpha or high-lightness derivations of a single accent, replacing the common practice of hard-coding a handful of rgba values whose RGB triplets silently duplicate the brand color in decimal form. Anyone who has ever searched a codebase for every place a brand color's RGB triplet was pasted into an `rgba()` call will recognize the maintenance win immediately.
+
+## Theming, dark mode, and user-chosen accents
+
+Relative colors shine brightest where the origin color is not known at author time. Three scenarios illustrate this.
+
+The first is dark mode. Instead of authoring a second palette, you can derive dark surfaces from the same seed by inverting the lightness logic: surfaces that were near-white tints become near-black tints with a whisper of the brand hue, and text colors flip accordingly. A common pattern defines semantic tokens as derivations whose lightness values switch under a `prefers-color-scheme` media query or a theme class, while hue and chroma continue to flow from the seed. The palette stays recognizably itself in both modes because both modes are computed from the same origin.
+
+The second scenario is multi-tenant or white-label products, where each customer supplies a brand color and the interface must dress itself in that color. With relative syntax, the entire component library is written once against derivations of a single `--brand` custom property. A tenant theme is then one value injected by the server or set from a settings page, and buttons, badges, charts, focus rings, and tinted surfaces all follow. Before this feature, that product requirement meant either a build step per tenant or a runtime JavaScript theming engine; now it is a stylesheet.
+
+The third scenario is genuine user personalization: an accent-color picker in a settings panel, or reading the operating system's accent through newer CSS environment values. Because derivations are live, dragging a color picker updates the whole interface in real time with no script touching individual components. The browser's style engine does the work, efficiently and only for the elements that actually depend on the changed property.
+
+In all three scenarios, the deep benefit is the same: the design intent is stored as relationships, and relationships are robust to change in a way that literal values never are.
+
+## Contrast and accessibility considerations
+
+Deriving colors programmatically raises an obvious accessibility question: if shades are computed, how do you guarantee that text on a derived background still meets contrast requirements? The honest answer is that relative color syntax does not solve contrast for you, but it makes systematic solutions much easier to express.
+
+Because OkLCh lightness correlates well with perceived lightness, choosing text and background lightness values that are far apart in `l` gives a strong first approximation of adequate contrast across hues, something that was never true in HSL. A common pattern pairs a background at lightness 0.95 with text derived from the same hue at lightness 0.25, or a saturated button at 0.55 with white text, and then verifies the specific seed colors in the design system against WCAG contrast ratios during development. The derivation guarantees the relationship holds for the tested seeds; the testing guarantees the relationship is sufficient.
+
+CSS Color 5 also defines a `contrast-color()` function, which picks black or white text for a given background automatically, and relative syntax composes with it: you can derive a background from the brand color and let `contrast-color()` choose legible text on top. Support for `contrast-color()` is still rolling out, so treat it as progressive enhancement, but it points at a future where accessible pairing is declarative rather than audited after the fact.
+
+Two cautions belong here. First, gamut clipping can shift a derived color's actual lightness when the requested chroma exceeds what the display can reproduce, slightly changing contrast from the computed ideal; keeping chroma moderate at extreme lightness values, as the scale example does, minimizes this. Second, alpha-derived text or backgrounds composite over whatever is behind them, so contrast depends on context the derivation cannot see. Prefer opaque derivations for text, and reserve translucency for decoration and overlays.
+
+## Browser support and fallback strategy
+
+Relative color syntax is supported in all modern evergreen browsers: Chrome and Edge shipped it in version 119 in late 2023, Safari in version 16.4 earlier that year, and Firefox in version 128 in mid-2024. For the vast majority of production audiences, it is simply available. The remaining gap is older browser versions and some embedded web views, which is where a disciplined fallback strategy earns its keep.
+
+The simplest fallback is the cascade itself: declare a literal color first, then the relative derivation after it. Browsers that understand relative syntax use the second declaration; browsers that do not, drop it as invalid and keep the first.
+
+```css
+.button {
+  background: #2f5fe8;
+  background: oklch(from var(--brand) calc(l - 0.06) c h);
+}
+```
+
+For design-token scales, an `@supports` block can gate the derived definitions so that unsupported browsers fall back to a static scale defined earlier:
+
+```css
+:root {
+  --brand-600: #2f5fe8;
+  --brand-700: #2449b8;
+}
+@supports (color: oklch(from red l c h)) {
+  :root {
+    --brand-600: oklch(from var(--brand) 0.54 c h);
+    --brand-700: oklch(from var(--brand) 0.46 calc(c * 0.95) h);
+  }
+}
+```
+
+Build tools can automate the literal fallbacks. PostCSS plugins and Lightning CSS can evaluate relative colors at build time when the origin is a static value, emitting a plain color for older targets while preserving the derivation for modern ones. That automation works only when the origin is known at build time, of course; derivations from runtime custom properties must stay live, and for those the hand-written cascade fallback is the right tool. A sensible policy is to derive everything, provide literal fallbacks for critical brand surfaces, and let decorative derivations simply not apply in ancient browsers, where the base color still renders.
+
+## Relative colors versus color-mix
+
+Developers often ask how relative color syntax relates to `color-mix()`, the other major color feature of recent CSS. They are complementary tools with different shapes. `color-mix()` interpolates between two colors in a chosen space: mixing brand blue with white produces a tint, mixing with black produces a shade, mixing with a complementary color produces a muted blend. It is ideal when the destination is another color, especially white, black, or transparent.
+
+Relative syntax transforms one color's channels directly. It is ideal when the destination is described in channel terms: same hue, less chroma; same lightness, rotated hue; same everything, half the alpha. Some results are reachable both ways, since mixing with white in OkLCh roughly raises lightness and lowers chroma together, but the control differs. Mixing couples the channels along the line between two colors, while relative syntax adjusts each channel independently. Mature design systems use both: `color-mix()` for tints, shades, and transparent variants where interpolation is the intent, and relative syntax for state changes, hue rotations, chroma scaling, and scale generation where channel control is the intent. They also compose freely, since either can serve as the origin of the other.
+
+| Task | Better tool | Reason |
+| --- | --- | --- |
+| Tint toward white or shade toward black | color-mix | Interpolation toward a known destination |
+| Hover state slightly darker, same vividness | Relative syntax in OkLCh | Lightness changes while chroma and hue hold |
+| Complementary or analogous accent | Relative syntax | Hue arithmetic on the origin color |
+| Desaturate for a disabled state | Relative syntax | Chroma scaling is proportional and direct |
+| Blend two brand colors for a gradient stop | color-mix | True interpolation between two origins |
+| Half-transparent version of any color | Either | Alpha keyword or mixing with transparent |
+| Full shade scale from one seed | Relative syntax | Absolute lightness steps with chroma taper |
+| User-picked accent with derived states | Relative syntax | Live derivation from a runtime value |
+
+## Common pitfalls and how to avoid them
+
+A few recurring mistakes are worth cataloguing. The first is deriving in HSL out of habit and then blaming the feature for muddy, hue-shifted results. If a derivation looks wrong, the color space is the first suspect; move it to OkLCh and the problem usually disappears.
+
+The second is forgetting that channel ranges differ by function. OkLCh lightness is a number from 0 to 1 or a percentage, chroma typically ranges from 0 to about 0.4, and hue is an angle. Lab lightness runs from 0 to 100. Writing `calc(l - 10)` in OkLCh, importing Lab intuition, produces a color far outside the gamut that clips to something unrecognizable. When a derivation yields black or white unexpectedly, check the units before anything else.
+
+The third is excessive chroma at extreme lightness. Asking for lightness 0.95 with the full chroma of a saturated brand color requests a color no display can show; the browser gamut-maps it by reducing chroma, which is graceful but may not match the designer's expectation. Tapering chroma toward the ends of a scale, as shown earlier, keeps results inside or near the gamut and looks more natural besides.
+
+The fourth is assuming the origin's channels are in the space you named. They are converted for you: `oklch(from #ff0000 l c h)` decomposes the red into OkLCh channels regardless of how the origin was written. That conversion is a feature, but it means channel keywords always speak the language of the wrapping function, never the language of the origin's original notation.
+
+The fifth is over-deriving. Not every color in an interface should hang off one seed; semantic colors for success, warning, and error carry meaning that must survive rebranding, and deriving them from the brand hue would destroy that meaning. Derive families, keep semantics anchored, and let each tool do its own job.
+
+## A worked example: a complete component theme
+
+Pulling the threads together, here is a compact theme for a card-based interface driven by one seed color, with dark mode handled by re-deriving the same tokens:
+
+```css
+:root {
+  --brand: oklch(0.62 0.19 255);
+  --surface: oklch(from var(--brand) 0.98 calc(c * 0.08) h);
+  --surface-raised: oklch(from var(--brand) 1 calc(c * 0.03) h);
+  --border: oklch(from var(--brand) 0.88 calc(c * 0.25) h);
+  --text: oklch(from var(--brand) 0.24 calc(c * 0.35) h);
+  --text-muted: oklch(from var(--brand) 0.45 calc(c * 0.3) h);
+  --accent: oklch(from var(--brand) 0.54 c h);
+  --accent-hover: oklch(from var(--accent) calc(l - 0.05) c h);
+  --accent-soft: oklch(from var(--brand) 0.93 calc(c * 0.35) h);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: oklch(from var(--brand) 0.16 calc(c * 0.2) h);
+    --surface-raised: oklch(from var(--brand) 0.21 calc(c * 0.22) h);
+    --border: oklch(from var(--brand) 0.32 calc(c * 0.3) h);
+    --text: oklch(from var(--brand) 0.93 calc(c * 0.12) h);
+    --text-muted: oklch(from var(--brand) 0.72 calc(c * 0.18) h);
+    --accent: oklch(from var(--brand) 0.72 calc(c * 0.9) h);
+    --accent-hover: oklch(from var(--accent) calc(l + 0.05) c h);
+    --accent-soft: oklch(from var(--brand) 0.28 calc(c * 0.45) h);
+  }
+}
+```
+
+Every token is a derivation, so the interface has exactly one color decision in it: the seed. Surfaces carry a whisper of brand chroma so neutrals feel intentional rather than generic gray. Dark mode raises the accent's lightness because saturated mid-tones that work on white can vibrate on near-black, and flips the hover direction so states brighten instead of darken. Swap the seed for a customer's color and the whole theme, both modes, follows. This is the design-system payoff the feature was built for.
+
+## Frequently asked questions
+
+### What is the difference between relative color syntax and color-mix?
+
+Color-mix interpolates between two colors, which suits tints toward white, shades toward black, and blends. Relative color syntax transforms a single color's channels directly, which suits lightness steps at constant chroma, hue rotations, and chroma scaling. They compose freely, and most design systems use both, choosing per task based on whether the intent is interpolation or channel control.
+
+### Which color space should I use for deriving shades?
+
+OkLCh, in almost all interface work. Its lightness is perceptually uniform, its hue lines stay visually constant as lightness changes, and its chroma scales predictably, so a fixed lightness step looks like the same size step for every hue. HSL derivations, by contrast, shift hue and vary in perceived strength depending on the starting color.
+
+### Can the origin color be a CSS variable or another derived color?
+
+Yes. The origin can be any color value, including a custom property reference, a color-mix result, or another relative color. The browser resolves the chain whenever any link changes, which is what makes runtime theming from a single seed color possible without JavaScript.
+
+### What happens to alpha when I derive a new color?
+
+If you omit the alpha component, the derived color inherits the origin's alpha. If you include one after a slash, you can set it directly or compute it from the origin using the `alpha` keyword, for example halving the existing opacity. Channel values are not premultiplied, so lightness and chroma adjustments apply to the underlying color as designers expect.
+
+### How do I support older browsers that lack relative color syntax?
+
+Declare a literal fallback color first and the relative derivation second; unsupported browsers keep the literal. For token scales, gate the derived definitions behind an `@supports` check, and consider build tools that evaluate static derivations into plain colors for older targets. Support in current Chrome, Edge, Safari, and Firefox means fallbacks are a safety net rather than the main path.
+
+## Conclusion
+
+Relative color syntax completes a long arc in CSS. Custom properties let values be named and reused; color-mix let colors be blended; relative syntax lets colors be transformed, channel by channel, in perceptually meaningful spaces, live in the browser. The practical result is that a design system's palette can finally be written the way designers think about it: one seed color, and a set of relationships that generate scales, states, tints, accents, and dark-mode counterparts on demand.
+
+Adopting it does not require a rewrite. Start where the pain is sharpest: replace hand-maintained hover and active shades with OkLCh lightness offsets, generate your tint scale from the brand seed instead of pasting hex values, and let a user-chosen or tenant-supplied accent flow through derivations you write once. Keep literal fallbacks for critical surfaces, verify contrast for your seed colors, and taper chroma at the extremes of your scales. The stylesheet gets shorter, the palette gets more consistent, and the next rebrand becomes a one-line change instead of a week of archaeology through frozen hex codes. That is what deriving colors from colors buys you.
+
+## Free tools to try
+
+- [Color Converter](https://meridianparagon.com/color-converter)
+- [Palette Generator](https://meridianparagon.com/palette-generator)
+- [Gradient Maker](https://meridianparagon.com/gradient-maker)
+- [Tailwind Color Shades](https://meridianparagon.com/tailwind-color-shades)
+- [CSS Minifier](https://meridianparagon.com/css-minifier)

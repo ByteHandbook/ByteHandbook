@@ -1,0 +1,199 @@
+import { Callout } from '@/components/Callout';
+
+## How Dependency Confusion Attacks Work: The Package That Wasn't Yours
+
+Imagine your engineering team maintains an internal software library with an unremarkable name, something like `acme-auth-utils` or `internal-metrics-client`. It lives on your company's private package registry, and every application in the organization installs it by name during their builds. Now imagine that a stranger, who has never seen your code and does not know your company exists beyond a name leaked in a job posting, registers a package with exactly that name on the public registry that the whole internet uses. The stranger gives it a very high version number and fills it with code that, when installed, quietly reports back the hostname, the user account, and the network address of whatever machine ran the installation.
+
+The next time your build system installs dependencies, something surprising happens. It asks the public registry and your private registry for the package, compares what it finds, and picks the stranger's version, because the stranger's version number is higher. Your build happily downloads and runs code written by someone you have never met, inside your network, with your build system's credentials. No password was guessed. No server was broken into. No employee clicked anything. The package manager simply did what it was designed to do, and that design contained a fatal assumption.
+
+This is a dependency confusion attack, also called a namespace confusion or substitution attack, and it is one of the most instructive vulnerabilities in modern software supply chain security. It was demonstrated publicly in 2021 by security researcher Alex Birsan, who used it to get code execution inside the networks of more than thirty-five major companies, including some of the largest technology firms in the world, and collected over 130,000 dollars in bug bounties for the findings. This article explains how the attack works step by step, why package managers behaved the way they did, how attackers discover internal package names, what happens after a malicious package lands in a build, and, most importantly, how organizations defend against it with registry configuration, namespaces, lockfiles, and verification. The core lesson is simple enough to state in one sentence and important enough to build policy around: a package name is not an identity, and any system that treats it as one can be confused.
+
+![Glowing software package boxes traveling on conveyor lines from two warehouses toward a server, with one shadowy red-glowing impostor package slipping in ahead of the legitimate one](/images/how-dependency-confusion-attacks-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A dependency confusion attack works by publishing a malicious package with the same name as a victim's internal private package on a public registry, usually with a higher version number, so that the victim's package manager resolves the name to the attacker's code instead of the internal original and installs it during a routine build.
+</Callout>
+
+## Background: how modern builds fetch code
+
+Almost no software is written from scratch anymore. A typical application declares dozens of direct dependencies, which in turn depend on hundreds or thousands of transitive packages, nearly all of them downloaded automatically from public registries such as npm for JavaScript, PyPI for Python, RubyGems for Ruby, Maven Central for Java, and NuGet for .NET. This reuse is one of the great productivity engines of modern development, and it rests on an enormous amount of implicit trust: every build executes install scripts, compiles code, and links libraries written by strangers.
+
+Alongside public dependencies, most organizations of any size maintain private packages: shared authentication libraries, internal API clients, design system components, and utilities that encode company-specific logic. These live on a private registry, which might be a hosted service such as GitHub Packages, GitLab's package registry, Azure Artifacts, or a self-hosted system such as Artifactory or Nexus. The build system is configured to consult both worlds. It needs public packages from the internet and private packages from inside, often through a single configuration that lists multiple registry sources.
+
+That blending is where the danger lives. When a build asks for a package by name, some resolution logic decides where the package comes from. If that logic merges the public and private catalogs into one pool and picks a winner by version number alone, then anyone who can publish to the public catalog can compete for names that were only ever meant to exist in the private one. The attacker does not need access to the private registry. They need only a name, a public account, and a version number big enough to win.
+
+## The original demonstration
+
+Alex Birsan's 2021 research made the attack famous because of its scale and its elegance. He gathered internal package names from public sources: JavaScript files served by company websites often contain references to internal module names, public code repositories leak dependency lists, and error messages, job listings, and documentation all drop hints. For each promising name, he checked whether it existed on the public registry. Where it did not, he published a harmless proof-of-concept package under that name, with a version number chosen to outrank plausible internal versions, containing code that, upon installation, sent a small identifying ping to a server he controlled.
+
+The pings arrived from inside the networks of companies whose names read like a tour of the technology industry. Build servers, developer workstations, and continuous integration workers downloaded and executed his packages during ordinary dependency installation. In several cases the code ran with enough privilege that, had it been malicious, it could have stolen source code, credentials, or cloud tokens, or planted a backdoor in shipped products. Every company he reported to treated it as a serious vulnerability, paid bounties, and scrambled to fix configurations that had been quietly dangerous for years.
+
+Two aspects of the demonstration deserve emphasis. First, the attack required no prior access and almost no effort per target; the marginal cost of trying another company was publishing another package. Second, the vulnerable configurations were not exotic mistakes. They were the documented, default, or commonly recommended setups for several popular package managers at the time. The ecosystem had optimized for convenience, making public and private packages feel like one seamless catalog, and the seam was exactly where the attacker slipped in.
+
+## Step by step: how the attack unfolds
+
+### Step one: discovering internal package names
+
+The attacker first needs names that a target's builds request but that do not exist publicly. Surprisingly, these names leak constantly. Front-end JavaScript bundles shipped to browsers contain module paths and package names. Public GitHub repositories from employees, whether official open source projects or personal side projects, include dependency manifests listing internal packages. Package lockfiles committed to public repos are a goldmine, since they enumerate every dependency with exact versions. Error pages, stack traces in public issue trackers, conference talks, blog posts about internal tooling, and job descriptions naming internal frameworks all contribute. Even DNS and certificate transparency logs can hint at internal registry hostnames, and some private registries historically allowed unauthenticated listing or name probing.
+
+Birsan also noted a subtler source: when a company's public packages depend on internal ones, or when public code imports a name that clearly belongs to a private namespace, the dependency graph itself advertises the missing piece. The attacker does not need the target's source code. They need a shopping list of plausible internal names, and the modern practice of building in public provides it.
+
+### Step two: publishing the impostor package
+
+With a name in hand, the attacker registers it on the public registry. Public registries generally allow anyone to publish any unclaimed name, with minimal identity verification. The attacker then uploads a package whose version number is deliberately inflated, for example jumping straight to a version like 99.0.0 or a date-based number far in the future. Version inflation matters because many resolution strategies, when offered the same package from two sources, prefer the highest version, reasoning that the newest release is the intended one. An internal package at version 1.4.2 loses to a public impostor at version 99.0.0 every time.
+
+The package contents can be minimal. For JavaScript, an install script declared in the package manifest runs automatically during installation. For Python, code in the setup script executes when the package is built or installed, and even importing the package can trigger arbitrary logic. The payload in a real attack might exfiltrate environment variables, which in continuous integration systems often contain cloud credentials, signing keys, and deployment tokens. It might modify the build output to inject a backdoor into the shipped product. Or it might simply establish persistence on a developer workstation, where source code and credentials for many systems are within reach.
+
+### Step three: resolution picks the wrong source
+
+The decisive moment is dependency resolution. The victim's build declares a dependency on the internal name, perhaps with a version range such as "the latest 1.x release" or even an exact version. Depending on the package manager and its configuration, several failure modes can deliver the impostor.
+
+In the classic pip configuration, an extra index URL pointing at the private registry was added alongside the public PyPI index. Pip queried both indexes, merged the results, and selected the highest version overall. An attacker package with an inflated version on PyPI therefore beat the genuine internal package, even though the private index was the only place the name was supposed to exist. The flag's very name, extra index, encouraged thinking of it as an addition rather than a trust boundary.
+
+In the npm world, the failure mode was different but related. Organizations often used a private registry as a proxy or configured scopes for internal packages, but unscoped internal names, installed through configurations that fell back to the public registry, could be claimed publicly. If a build requested an unscoped internal name and the private registry did not have it, perhaps because of a misconfiguration, a new project, or a missing publish, npm would happily fetch the public impostor instead of failing.
+
+RubyGems, Maven, NuGet, and others each had their own variant, but the pattern repeated: multiple sources, merged results, selection by version, and no binding between a name and the source authorized to provide it. The package manager was answering the question "what is the newest thing with this name anywhere I can see" when the secure question was "what is the newest thing with this name from the source I trust for this name."
+
+### Step four: installation executes the payload
+
+Package installation is code execution, a fact developers know abstractly and forget concretely. Install scripts run with the privileges of the user or service performing the install. On a developer laptop, that means access to SSH keys, cloud credentials, browser sessions, and every repository the developer can reach. In continuous integration, it means access to build secrets, artifact signing keys, and deployment pipelines. On a production build server, it can mean the ability to alter the product that customers download, turning one confused dependency into a supply chain compromise affecting every downstream user.
+
+This is what elevates dependency confusion from a curiosity to a critical vulnerability class. The attacker does not merely learn something; they execute code inside the victim's trust boundary, at the exact moment the victim is assembling software, with credentials chosen for their power to build and ship. Few other attack techniques offer so much leverage for so little effort.
+
+## Why package managers behaved this way
+
+It is tempting to blame careless configuration, but the deeper causes are structural. Public registries were designed as open, first-come-first-served namespaces where a name, once claimed, belongs to its claimant. Private registries were bolted on later, and the integration model chosen by several ecosystems was to treat all configured sources as peers contributing to one merged catalog. That model is convenient: a developer adds a private source and thereafter installs everything by name without thinking about origins. But convenience erased the trust distinction between "code from the internet" and "code from my employer," and version comparison across that boundary gave outsiders a lever.
+
+Version numbers compounded the problem. Semantic versioning assumes versions are assigned by a single authority evolving one codebase. Comparing versions across two unrelated publishers of the same name is meaningless, yet merged resolution did exactly that, and an attacker could always win by choosing a bigger number. There was no ceiling to hit and no plausibility check to trip; version 9999.0.0 is as valid to a resolver as version 1.0.0.
+
+Finally, name discovery was easy because organizations treated internal package names as unimportant metadata rather than as secrets. In a world where names were bound to sources, that assumption would be harmless. In the merged-catalog world, a leaked name was effectively an invitation. Security through obscurity is never a strategy, but the ecosystem had accidentally built a system where obscurity was load-bearing.
+
+## Variations and related attacks
+
+Dependency confusion sits within a family of supply chain attacks, and distinguishing its relatives clarifies the defenses.
+
+Typosquatting publishes packages with names one keystroke away from popular public packages, hoping a developer mistypes an install command. The victim's error is required, and the target is a public name. Dependency confusion needs no typo; the name is spelled exactly right, and the failure is in source resolution.
+
+Brandjacking and combosquatting use names that include a well-known brand or project, such as a fake plugin or helper, to look legitimate in search results. Again, a human must be fooled into choosing the package, whereas dependency confusion fools the resolver automatically.
+
+Dependency hijacking, or account takeover, compromises the legitimate maintainer of a real public package and publishes a malicious update under the genuine name. The defense there is maintainer account security and provenance, not registry configuration.
+
+Manifest confusion and lockfile attacks tamper with the metadata describing a package so that what is reviewed differs from what is installed. These exploit gaps between human auditing and machine resolution within a single registry.
+
+Confusion can also strike through transitive dependencies and build tooling. A public package that a company uses might itself depend on a name that the company also provides internally, or a build plugin might resolve its own dependencies from merged sources. The attack surface includes every resolver in the pipeline: application dependencies, test dependencies, linters, code generators, and the base images and tools of the build environment itself. Anywhere a name is resolved against mixed-trust sources, confusion is possible.
+
+## Real-world impact and disclosure history
+
+After Birsan's disclosure in February 2021, the major registries and package managers moved quickly. PyPI and the pip maintainers documented the danger of extra index configurations and discussed resolution changes. npm emphasized scopes and registry configuration. Microsoft, which had been among the affected companies, published detailed guidance on securing Azure Artifacts feeds, including the upstream source model and its risks. Google, Amazon, and others issued internal guidance and, in some cases, proactively registered public names matching their internal packages to deny them to attackers, a defensive squatting strategy that remains common.
+
+The attack also entered the standard penetration testing and red team repertoire. Security firms now routinely check clients for resolvable internal names, and bug bounty programs receive steady reports of unclaimed names found in public code. Some reports are genuine critical findings; others are noise where the name was never actually installed from a merged configuration. Either way, the ecosystem's mental model shifted permanently: package names are now understood as a contested namespace, and the boundary between public and private sources is treated as a security control rather than a convenience setting.
+
+It is worth noting what did not happen: there is no public evidence of a catastrophic, SolarWinds-scale compromise caused specifically by dependency confusion. The most plausible explanations are that the technique was found by researchers before it was widely exploited by criminals, that many payloads would be noisy, and that defenders moved fast once the pattern was named. That good fortune should not breed complacency. The same configuration errors still appear in new projects, smaller organizations, and forgotten build pipelines, and automated scanners now probe for unclaimed internal names continuously.
+
+
+## Defenses that actually work
+
+### Bind names to sources with scopes and namespaces
+
+The strongest structural defense is to give internal packages names that live in a namespace only your organization controls, and to configure resolvers so that namespace resolves exclusively against your private registry. In npm, this means publishing internal packages under an organization scope, such as `@acme/auth-utils`, and mapping that scope to the private registry in configuration. A public impostor cannot enter your scope on the public registry without controlling your organization account, and the resolver will not look elsewhere for scoped names. Maven's group identifiers, NuGet's package ID prefixes with reserved prefixes, and similar namespace mechanisms in other ecosystems serve the same purpose when paired with source mapping.
+
+NuGet deserves specific mention for its package source mapping feature, which lets a project declare exactly which source is allowed to provide which package name patterns. Source mapping is the general principle made explicit: every name has an authorized origin, and resolution never merges across trust boundaries. Wherever your ecosystem offers an equivalent, use it. Where it does not, scopes plus registry configuration approximate it.
+
+### Use a single private registry as the only source
+
+A widely adopted architecture routes all dependency traffic through one private registry or artifact proxy that the organization controls. The proxy fetches public packages from upstream registries, caches them, and serves internal packages from its own storage, and build machines are configured to talk only to the proxy. This gives the organization a single choke point where policy can be enforced: internal names can be blocked from ever being fetched upstream, public packages can be allowlisted or scanned, and every artifact that enters a build is logged.
+
+The critical detail is that the proxy must not merge naively. If the proxy, upon receiving a request for an internal name, checks upstream public registries and returns a higher public version, the confusion has merely moved one hop inward. Correct configuration treats the internal namespace as authoritative locally and never consults upstream for those names, a setting sometimes called a namespace firewall or upstream blocking rule. Birsan's research specifically called out proxy configurations that proxied everything, internal names included, as vulnerable despite looking sophisticated.
+
+### Pin exact versions and verify integrity with lockfiles
+
+Lockfiles record the exact version and, in mature ecosystems, a cryptographic hash of every resolved package. When a build installs from a committed lockfile with integrity checking, an impostor package cannot silently substitute itself, because its hash will not match the recorded hash, and its inflated version will not match the pinned version. This defense is powerful but has boundaries. It protects builds that use the lockfile; it does not protect the moment a developer adds a new dependency, updates the lockfile, or installs something ad hoc, because resolution happens fresh at that moment and a confused resolution writes the impostor into the lockfile itself. Lockfiles are a seatbelt, not a steering wheel: essential, and insufficient alone.
+
+Relatedly, pinning exact versions in manifests, rather than open ranges, narrows the window in which an inflated public version can win. A dependency declared as exactly version 1.4.2 cannot be satisfied by version 99.0.0 from anywhere. Ranges are convenient for libraries, but for applications and internal packages, exact pins plus deliberate updates are the safer default.
+
+### Claim your names defensively
+
+Many organizations register public placeholder packages under their internal names, or under names they might plausibly use, to deny them to attackers. A placeholder typically contains no useful code and a warning that the real package is internal. This is defense in depth rather than a primary control: it depends on discovering every name before an attacker does, it can create confusion of its own if a build accidentally installs the placeholder, and it does nothing for names in ecosystems where registration is impractical. Still, as one layer among several, it has prevented real incidents, and registries have generally cooperated with legitimate defensive registrations.
+
+### Audit continuously for exposure
+
+Because names leak and configurations drift, one-time fixes decay. Mature programs automate the attacker's reconnaissance against themselves: scanning public code and artifacts for internal names, checking whether those names are claimable on public registries, testing resolver configurations in build environments, and alerting when a new public package appears with a name resembling an internal one. Registries and security vendors offer monitoring for exactly this. The goal is to learn about a confused resolution path from your own scanner rather than from a stranger's ping.
+
+### Reduce the blast radius of installation
+
+Finally, assume some malicious package will eventually execute somewhere and limit what it can reach. Run builds in ephemeral, isolated environments with no long-lived credentials. Scope continuous integration tokens to the minimum permissions and shortest lifetimes. Disable install scripts where the ecosystem allows it, or allowlist the few packages that genuinely need them; npm's ignore-scripts option and similar controls remove the most direct payload trigger, though import-time code remains a risk. Sign artifacts and verify signatures so that a compromised build cannot silently ship. None of these measures prevent confusion, but together they decide whether a confused install is an incident or a catastrophe.
+
+| Defense | What it stops | Main limitation |
+| --- | --- | --- |
+| Scopes and namespaces bound to a private registry | Public impostors entering the internal namespace | Requires renaming packages and disciplined configuration |
+| Package source mapping | Resolution of a name from any unauthorized source | Availability varies by ecosystem |
+| Single private proxy with upstream blocking for internal names | Direct public resolution and unlogged fetches | Proxy must be configured not to merge internal names |
+| Lockfiles with integrity hashes | Silent substitution in repeatable builds | Does not protect fresh resolution or lockfile updates |
+| Exact version pinning | Inflated-version impostors winning by number | Adds update friction; ranges still common in libraries |
+| Defensive public registration | Attackers claiming known internal names | Depends on finding every name first |
+| Continuous scanning and monitoring | Configuration drift and newly leaked names | Detection, not prevention, on its own |
+| Isolated builds and scoped credentials | Payload access to secrets and signing keys | Limits damage rather than preventing execution |
+
+## A configuration sketch
+
+Concrete settings differ by ecosystem, but the shape of a safe setup is consistent. For npm, internal packages live under a scope, and the project configuration maps that scope to the private registry while everything else uses the public one:
+
+```ini
+@acme:registry=https://npm.acme.example.com/
+registry=https://registry.npmjs.org/
+```
+
+For Python, the safe pattern is to use a single index that the organization controls, typically an internal proxy that mirrors PyPI and hosts private packages, rather than adding the private index as an extra alongside the public one:
+
+```ini
+[global]
+index-url = https://packages.acme.example.com/simple/
+```
+
+The dangerous pattern, by contrast, lists the public index and the private index as peers and lets the resolver merge them. Whenever documentation or a blog post suggests adding an extra source beside the public one, treat that as a prompt to ask the security question: for any given name, which source is authorized, and can a stranger publish into the other source? If the answer to the second half is yes, the configuration is a confusion waiting for a name.
+
+For .NET, package source mapping makes the authorization explicit in the project configuration, declaring which source may provide which package patterns, with internal prefixes bound to the private feed. The syntax differs, but the principle is identical, and it is the principle that generalizes: names have owners, sources have trust levels, and resolution must respect both.
+
+## Detection: signs you may already be exposed
+
+Organizations often ask how to know whether they are vulnerable before an attacker demonstrates it. Several checks are practical. Inventory your internal package names across ecosystems, then check each name on the corresponding public registry; an unclaimed name is a finding, and a name claimed by an unknown party with an inflated version is an urgent one. Review resolver configurations in repositories, build images, and developer setup scripts for merged-source patterns, especially extra index settings and fallback registries. Inspect lockfiles for internal names resolved from public URLs, which indicates confusion may already have occurred. Search public code hosting for your internal names, since whatever you find, an attacker can find too. And test the behavior directly in a sandbox: publish nothing, but simulate resolution with a harmless name you control in both sources and observe which one your build selects. If the public source can win for an internal-style name, the path is open.
+
+Build telemetry helps as well. Logging the source URL and hash of every package fetched during builds, and alerting when an internal name arrives from a public host, turns a silent compromise into a detectable event. Some organizations also plant canary names: internal-sounding package names that are never legitimately used, monitored on public registries and in build logs, so that any registration or resolution attempt signals reconnaissance.
+
+## Frequently asked questions
+
+### Is dependency confusion the same as typosquatting?
+
+No. Typosquatting relies on a human mistyping a popular public package name, and the malicious package has a slightly wrong name. Dependency confusion uses the exactly correct internal name and exploits resolver behavior that merges public and private sources, so no human error is required and the victim's own configuration delivers the impostor automatically.
+
+### Why does the attacker use a very high version number?
+
+Because merged resolution typically selects the highest available version across all configured sources. An inflated version such as 99.0.0 outranks any plausible internal release, guaranteeing the public impostor wins the comparison. Exact version pinning and integrity-checked lockfiles defeat this trick, but open version ranges invite it.
+
+### Does using a private registry proxy make us safe automatically?
+
+Not by itself. If the proxy consults public upstream registries for internal names and returns a higher public version, the confusion simply happens inside the proxy. Safety requires configuring the proxy so internal namespaces are authoritative locally and never fetched upstream, combined with build machines that can reach only the proxy.
+
+### We use lockfiles everywhere. Are we protected?
+
+Lockfiles with integrity hashes protect repeatable builds that install exactly what was recorded. They do not protect the moment dependencies are added or updated, when fresh resolution can select an impostor and write it into the lockfile. Combine lockfiles with scopes, source mapping, and a correctly configured registry for defense in depth.
+
+### What should we do first if we find an unclaimed internal name?
+
+Claim it defensively on the public registry if the ecosystem allows, then fix the underlying resolution path so the name can only come from your private source, through scopes, source mapping, or proxy rules. Check build logs and lockfiles for any past resolution of that name from a public source, and treat any such occurrence as a potential compromise requiring credential rotation.
+
+## Conclusion
+
+Dependency confusion works because it exploits a gap between what developers think a package name means and what resolvers actually do with it. Developers think of an internal name as theirs, meaningful only inside their organization. Merged-source resolvers treated that name as a query to be answered by whoever published the newest matching artifact anywhere, including a stranger on a public registry. Alex Birsan's demonstration showed that this gap was present in the default workflows of some of the most sophisticated engineering organizations on earth, and that closing it required changes in configuration, tooling, and mental models alike.
+
+The defenses are well understood now. Bind internal names to namespaces your organization controls. Map names to authorized sources explicitly. Route builds through a private registry that refuses to fetch internal names from upstream. Pin versions, verify integrity with lockfiles, claim your names defensively, scan continuously for leaks and drift, and isolate builds so that any single failure cannot reach your most sensitive credentials. None of these steps is exotic, and together they convert an entire attack class into a configuration error your own tooling will catch.
+
+The broader lesson extends beyond packages. Modern software is assembled from parts fetched by name from systems of varying trust, whether those parts are libraries, container images, build plugins, or infrastructure modules. Wherever a name is resolved, ask who is authorized to answer for that name, and what happens if someone else answers louder. The package that wasn't yours only gets installed if your systems cannot tell the difference. Teach them to tell the difference, and the confusion ends.
+
+## Free tools to try
+
+- [Password Generator](https://meridianparagon.com/password-generator)
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator)
+- [UUID Generator](https://meridianparagon.com/uuid-generator)
+- [URL Parser](https://meridianparagon.com/url-parser)
+- [Regex Tester](https://meridianparagon.com/regex-tester)

@@ -1,0 +1,210 @@
+import { Callout } from '@/components/Callout';
+
+## How Kotlin Sealed Interfaces Work: Closed Hierarchies, Exhaustive When
+
+Every nontrivial program eventually has to answer a deceptively simple question: what are all the possible kinds of this thing? A network request can be loading, successful, or failed. A payment can be pending, captured, refunded, or disputed. A screen in a mobile app can show content, an empty state, an error, or a spinner. A compiler token can be a keyword, an identifier, a number, or an operator. In each case the set of possibilities is known in advance, it is small enough to list, and the correctness of the program depends on handling every member of the set. Miss one case and the user sees a blank screen, a payment disappears into limbo, or a token is silently ignored. Handle a case that can never happen and the code fills up with dead branches that confuse every future reader.
+
+Kotlin gives you a precise tool for exactly this shape of problem: the sealed hierarchy. Most developers meet it first as the sealed class, and sealed classes are genuinely useful. But since Kotlin 1.5, there is a more flexible sibling that deserves equal attention: the sealed interface. A sealed interface declares a closed family of implementations, known to the compiler, spread across classes, objects, data classes, and even other sealed hierarchies, while still allowing each implementation to participate in other inheritance relationships. Paired with the exhaustive when expression, it turns a whole category of runtime surprises into compile-time errors. Add a new state to your model and the compiler walks through your codebase pointing at every place that must learn about it. That is not a minor convenience. It is one of the strongest forms of refactoring safety a statically typed language can offer, and it changes how confidently a team can evolve a domain model over years.
+
+This article explains how Kotlin sealed interfaces work from the ground up. It covers what sealed actually restricts, how sealed interfaces differ from sealed classes and from ordinary interfaces, how exhaustive when uses the closed set, how to model state, events, errors, and results, how nesting and multiple inheritance unlock designs that sealed classes cannot express, what the compiler generates under the hood, how the feature behaves across modules and in Kotlin Multiplatform projects, and where the sharp edges are. Code examples appear throughout, because this is a feature whose power is easiest to see in concrete models. By the end, you should be able to decide when a sealed interface is the right tool, when a sealed class or an enum is better, and how to structure hierarchies so the compiler does the maximum amount of checking for you.
+
+![Abstract branching tree of glowing sealed glass nodes in violet, teal, and amber, each branch ending in a distinct geometric shape connected by luminous lines](/images/how-kotlin-sealed-interfaces-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A Kotlin sealed interface defines a closed, compiler-known set of implementations, so a when expression over it must handle every case or fail to compile, giving you exhaustive, refactoring-safe modeling of states, events, and results while still allowing multiple inheritance.
+</Callout>
+
+## The problem sealed hierarchies solve
+
+Before looking at syntax, it helps to feel the pain the feature removes. Imagine modeling the state of a screen with a plain interface and a handful of classes scattered across files. Nothing stops a teammate, or you six months later, from adding a new implementation in a distant module. Every when statement that switches over the state was written under the assumption that the old list was complete. Those when statements typically end with an else branch, because without a closed set the compiler insists on one. The else branch is where bugs go to hide. When the new state arrives, it falls into else, which might show a generic error, might do nothing, or might throw. The compiler is silent. Tests may or may not catch it. The failure mode is not a crash at the point of change; it is a quiet misbehavior somewhere else, discovered by a user.
+
+Enums solve part of this. An enum declares a closed set of constants, and when over an enum is exhaustive without else. But enum constants are singletons with no per-instance data beyond what you pass to the constructor once. A loading state needs no data, a success state needs the loaded value, and an error state needs a message and maybe a retry action. Those are different shapes, and an enum cannot give each constant a different set of fields with different types. You end up with one bloated enum entry carrying nullable fields for every case, which reintroduces exactly the invalid combinations you wanted to eliminate. Sealed hierarchies are sometimes described as enums with data, or as algebraic data types, and that description is accurate: each variant is a real class with its own properties, and the family as a whole is closed.
+
+The deeper principle is making illegal states unrepresentable. A well-designed sealed hierarchy encodes the rules of your domain in the type system, so whole classes of bugs cannot be written down at all. A result type that is either a success holding a value or a failure holding an error cannot simultaneously hold both or neither. A checkout state that is either awaiting payment, processing, or confirmed cannot be confirmed without an order identifier if the confirmed variant requires one. Every invariant you push into the type is an invariant you do not have to defend with runtime checks, defensive null handling, and comments pleading with future editors. Sealed interfaces are one of Kotlin's main instruments for that style of design, alongside data classes, value classes, and non-nullable types.
+
+## What sealed means, precisely
+
+The sealed modifier restricts where direct implementations may be declared. For a sealed interface, all direct implementations must be declared in the same module and the same package as the interface itself. That is the modern rule, relaxed over Kotlin's history: originally implementations had to live in the same file, then the same module, and current versions require the same module and package. The important consequence is not the exact boundary but the guarantee it creates. Because nobody outside your module can add an implementation, the compiler knows the complete list of direct subtypes at compile time. It can therefore check exhaustiveness, generate efficient dispatch, and warn you the moment the list changes.
+
+Indirect implementations are not restricted in the same way, and this subtlety matters for design. If a sealed interface has a direct implementation that is itself an open class or a non-sealed interface, then code elsewhere can extend that branch freely, and the compiler's knowledge stops at the direct level. Exhaustive when still works, because handling the open branch as a whole covers everything beneath it, but you lose the ability to enumerate the leaves. In practice, most sealed hierarchies are built from final classes, data classes, data objects, and nested sealed types, so the entire tree is closed and every leaf is known. When you deliberately leave a branch open, do it consciously, usually at a library boundary where consumers are expected to provide their own variants of one category while the top-level categories stay fixed.
+
+Sealed types are also abstract by nature. You cannot instantiate a sealed interface directly, only through one of its implementations, which is exactly what you want: the interface names the family, the implementations are the members. The modifier can be combined with other design choices. Implementations may be classes, data classes, objects, data objects, or other sealed classes and interfaces. A sealed interface can extend other interfaces, sealed or not, and it can declare abstract properties and functions that every implementation must provide. It can also provide default implementations, extension-friendly helper members, and companion objects, just like a regular interface. Sealing changes who may implement it, not what it can contain.
+
+## Declaring a sealed interface
+
+The syntax is a small variation on an ordinary interface declaration, and the implementations look like ordinary Kotlin types. Consider a result type for an operation that either succeeds with a value or fails with a typed error.
+
+```kotlin
+sealed interface LoadResult<out T> {
+    data class Success<T>(val value: T) : LoadResult<T>
+    data class Failure(val error: AppError) : LoadResult<Nothing>
+    data object Loading : LoadResult<Nothing>
+}
+
+sealed interface AppError {
+    data class Network(val code: Int) : AppError
+    data class Parsing(val field: String) : AppError
+    data object Unauthorized : AppError
+    data object Unknown : AppError
+}
+```
+
+Several details in this short example carry real weight. The type parameter is marked out, making the interface covariant, so a success of a specific type can be used where a result of a supertype is expected. Failure and Loading extend the result of Nothing, which, thanks to covariance, makes them subtypes of a result of any type. That is the standard trick that lets one Loading object serve every screen in the app without generic gymnastics at each call site. Data classes give Success and Failure structural equality, copy functions, and readable toString output for free, which matters when states are compared in tests or logged during debugging. Data object, available since Kotlin 1.9, gives Loading and Unauthorized the same friendly toString and equality behavior while remaining singletons. Before data objects existed, plain objects printed as an opaque class name and address, which made state logs needlessly hard to read.
+
+Notice that the implementations are nested inside the interface here. Nesting is a common style because it namespaces the variants, so call sites read as LoadResult.Success and LoadResult.Loading, and the whole family is visible in one place. Nesting is not required. Implementations can be top-level declarations in the same package and module, which some teams prefer when variants are large or when each variant deserves its own file. Both styles produce the same compiler guarantees. The choice is about readability and file organization. A useful guideline is to nest small variants, especially objects and simple data holders, and to promote a variant to its own file when it grows substantial logic of its own.
+
+A sealed interface can also declare shared members that every variant must supply or may override. A user-facing message, an analytics name, or a retry policy can live on the interface, forcing each new variant to make a deliberate decision about it. This is a second layer of exhaustiveness: not only must every when handle the new case, the new case itself cannot compile until it answers the questions the interface asks. Designing those shared members well is part of designing the hierarchy, and it is where sealed interfaces start to feel less like a switch statement helper and more like a domain modeling language.
+
+## Exhaustive when: the payoff
+
+The reason to close a hierarchy is to let the compiler check your branching. When a when is used as an expression, meaning its value is assigned, returned, or otherwise consumed, Kotlin requires it to be exhaustive. Over a sealed interface, exhaustiveness means covering every direct implementation, directly or through a supertype branch, with no else needed. Over an open type, exhaustiveness requires an else, which swallows future cases silently. The difference in day-to-day development is dramatic.
+
+```kotlin
+fun render(result: LoadResult<UserProfile>): String =
+    when (result) {
+        is LoadResult.Loading -> "Loading your profile"
+        is LoadResult.Success -> "Welcome, " + result.value.displayName
+        is LoadResult.Failure -> when (result.error) {
+            is AppError.Network -> "Network problem, code " + result.error.code
+            is AppError.Parsing -> "Bad data in field " + result.error.field
+            AppError.Unauthorized -> "Please sign in again"
+            AppError.Unknown -> "Something went wrong"
+        }
+    }
+```
+
+Smart casts do quiet work here. Inside the Success branch, result is known to be a Success, so its value property is directly accessible without casting. Inside the nested when, the error is narrowed branch by branch. The code reads like a specification of the domain, because it is one. Now imagine adding a new error variant, say a rate-limited error carrying a retry delay. Every exhaustive when over AppError stops compiling, each error pointing at a place that must decide how rate limiting is presented, logged, retried, or mapped. The compiler becomes a tireless reviewer with perfect knowledge of the codebase. This is the central promise of sealed hierarchies, and it holds across modules within your project, across files, and across months of elapsed time.
+
+Two refinements are worth knowing. First, when used as a statement rather than an expression, a when over a sealed type does not strictly require exhaustiveness in older Kotlin versions, though the compiler warns about non-exhaustive statement when in recent versions and many teams enable warnings as errors to close the gap. A common defensive habit is to use when as an expression even when you do not need its value, by assigning it to a variable or returning it, or to add an explicit check. Second, you may still write an else branch over a sealed type, but doing so throws away the safety you paid for, because new variants will fall into else instead of breaking the build. Reserve else for genuinely open types. If a branch truly needs identical handling for several variants, list them together in one branch separated by commas, which keeps exhaustiveness intact while avoiding duplication.
+
+There is also a subtle interaction with generics and type checks. Because of type erasure on the JVM, a check against a generic variant cannot verify the type argument at runtime, and the compiler will warn about unchecked casts in some patterns. In practice, smart casts on sealed variants with type parameters work smoothly for reading properties, since the value was stored with the right type when constructed. The patterns to avoid are trying to distinguish two variants that differ only in type argument, which erasure makes impossible, and designing hierarchies where that distinction is load-bearing. Keep variants distinguishable by class, which is the natural style anyway.
+
+## Sealed interface versus sealed class versus enum
+
+Choosing between the three closed-family tools is a design decision with lasting consequences, so it pays to be explicit about the tradeoffs. An enum is right when the variants are fixed constants with no varying data, or with data that is identical in shape for every constant, such as a display label or a numeric code. Enums bring built-in iteration over all values, ordinal positions, name-based lookup, and excellent Java interoperability. If you need to list every variant at runtime, for a settings screen or a serialization registry, an enum gives you that for free, while a sealed hierarchy requires maintaining a manual list or using reflection. When the variants are pure labels, reach for the enum and enjoy the simplicity.
+
+A sealed class is right when the variants share state or constructor logic, when you want a common base with stored properties, or when the hierarchy is a single-inheritance tree by nature. Because a class can have constructor parameters and backing fields, a sealed class can enforce that every variant carries, for example, a timestamp or an identifier, initialized through the superclass constructor. Sealed classes also feel familiar to Java developers and interoperate in predictable ways. Their limitation is Kotlin's single class inheritance: a variant that extends a sealed class cannot extend any other class. If a variant needs to belong to two families at once, a sealed class cannot express it.
+
+That is precisely where the sealed interface earns its place. Interfaces support multiple inheritance, so a class can implement several sealed interfaces simultaneously, belonging to several closed families at once. A single event type might be part of a sealed interface of analytics events and also part of a sealed interface of user actions, with exhaustive handling in both dimensions. A domain entity might implement a sealed interface describing its lifecycle state and another describing its synchronization status. With sealed classes, you would have to pick one family and simulate the other with wrapper types or flags. With sealed interfaces, the type system mirrors the domain, where things routinely belong to more than one classification.
+
+| Tool | Variants carry different data | Multiple families per variant | Shared constructor state | List all variants at runtime | Typical use |
+| --- | --- | --- | --- | --- | --- |
+| Enum | No, same shape for all | Yes, via interfaces | Yes, constructor parameters | Yes, built in | Fixed labels, modes, categories |
+| Sealed class | Yes, per subclass | No, single class inheritance | Yes, base class properties | No, manual list | State and result types with shared base |
+| Sealed interface | Yes, per implementation | Yes, multiple interfaces | No, abstract properties only | No, manual list | Cross-cutting families, events, errors |
+
+The absence of constructor state in interfaces is the main cost. A sealed interface can declare an abstract property that every implementation must override, but it cannot store a value or run initialization logic on behalf of implementations. Each variant declares and initializes its own properties. In many designs this is no hardship, and it even improves clarity, because each variant's data is visible in its own declaration. When shared stored state is genuinely central, either choose a sealed class or compose: let variants hold a common data object, or provide the shared behavior through default interface methods that compute from the abstract properties. Experienced Kotlin teams often default to sealed interfaces and switch to sealed classes only when the base-class machinery is clearly needed, because the flexibility of multiple inheritance tends to pay off as models grow.
+
+## Modeling state, events, and errors
+
+The most common sealed hierarchies in application code fall into a few recurring shapes, and recognizing them speeds up design. State hierarchies describe what a screen, a connection, or a process currently is. They pair naturally with unidirectional data flow architectures, where a view model exposes a single state value and the user interface renders it exhaustively. Because rendering is a when over the state, adding a state forces every screen that renders it to confront the new possibility. State variants should carry exactly the data needed to render that state and nothing more, which prevents the classic bug of showing stale content alongside an error banner because both fields happened to be non-null.
+
+Event hierarchies describe things that happened or intents the user expressed: a button was tapped, a form was submitted, a refresh was requested, a deep link arrived. Modeling events as a sealed interface lets a reducer or handler process them exhaustively, and it makes the full vocabulary of interactions visible in one declaration. This is the backbone of model-view-intent architectures on Android and of similar patterns on other platforms. Events often need to belong to more than one family, for example lifecycle events versus user events, which is another point in favor of interfaces.
+
+Error hierarchies replace exception-driven control flow or stringly typed error codes with typed, exhaustive alternatives. Instead of catching a generic exception and inspecting its message, a function returns a result whose failure variant is a sealed error type, and callers handle each error deliberately. This does not mean exceptions disappear; truly exceptional conditions still deserve them. It means expected failures, the ones your product has a designed response for, become part of the type signature where they cannot be forgotten. Libraries have explored this space extensively, and even without a library, a small sealed result type plus a sealed error type covers a surprising amount of application logic cleanly.
+
+A fourth shape deserves mention: command and message hierarchies in concurrent or distributed systems. When actors, workers, or services communicate through a fixed set of messages, sealing the message type ensures every handler covers the protocol, and adding a message to the protocol breaks every incomplete handler at compile time rather than at three in the morning in production. The same logic applies to abstract syntax trees, where node types form a closed family and every compiler pass, formatter, or analyzer must handle each node kind. Sealed hierarchies were, in a sense, invented for syntax trees, and they remain the natural representation.
+
+## Nesting, composition, and multiple inheritance
+
+Real domains are rarely flat, and sealed interfaces compose in ways that reward a little architectural thought. A variant of one sealed interface can itself be a sealed interface or sealed class, creating a tree. Exhaustive when handles trees gracefully: you can handle a whole subtree in one branch, or expand it into its leaves, and the compiler checks whichever level you choose. A payment hierarchy might split into card payments and bank payments at the top level, with card payments further split by network or by authorization state. Different call sites can work at different levels of detail, billing at the top level, fraud checks at the leaves, each with full compiler support.
+
+Multiple inheritance opens a second dimension of composition. Consider a media player where items can be audio or video, and independently can be local or streamed. Two sealed interfaces capture the two dimensions, and each concrete class implements one from each family. Handling code can switch over either dimension exhaustively. The alternative with sealed classes would be a combinatorial explosion of subclasses, one for every pairing, most of them duplicating logic. Whenever you notice a hierarchy wanting to split along two independent axes, that is a strong signal for sealed interfaces.
+
+Composition also applies to generic wrappers. A sealed result type can wrap any payload, a sealed optional type can represent presence and absence with richer variants than null allows, and sealed validation types can accumulate errors in one branch and a valid value in the other. Writing small helper functions over such wrappers, map, flatMap, fold, and their relatives, is a rite of passage, and the exhaustive when inside each helper is what makes them trustworthy. Once the helpers exist, application code composes operations without re-deciding error handling at every step. The hierarchy becomes infrastructure, quietly enforcing consistency across the codebase.
+
+There is a discipline to maintain, though. Deep nesting and many overlapping families can make a model hard to hold in your head, and every level of nesting is a decision future readers must decode. Prefer shallow hierarchies with clear names. Let a variant be a plain data class holding structured data rather than a sub-hierarchy, unless the sub-cases genuinely need exhaustive handling in their own right. The test is always the same: will some code need to switch over these cases and be forced to handle all of them? If yes, seal them. If no, ordinary data is simpler.
+
+## How the compiler and runtime see it
+
+Understanding the machinery helps you predict behavior and interoperate with other languages. On the JVM, a sealed interface compiles to a regular interface, and its implementations compile to regular classes. The closedness is recorded in Kotlin metadata and, for sealed classes, in the class file attributes that Java 17 and later understand natively. Kotlin's own compiler reads the metadata to enforce the same-module restriction and to check exhaustiveness. Java code consuming a Kotlin sealed hierarchy sees an interface and its implementations and can switch over them, with Java's pattern matching for switch providing its own exhaustiveness checks for permitted subclasses where the metadata aligns. Interoperability is good, though the richest experience remains in Kotlin, where smart casts and expression when are native.
+
+Exhaustive when compiles to efficient dispatch. Depending on the shape of the hierarchy and the target platform, the compiler may generate type checks in sequence, a switch over a synthetic mapping, or instanceof chains ordered for common cases. You do not need to optimize this by hand. The practical point is that exhaustive handling costs nothing extra compared with hand-written branching, so there is no performance excuse for else-driven code. Data classes and objects have their usual costs, which are modest; if a hierarchy sits in a truly hot path with millions of allocations, that is a profiling question about allocation, not about sealing.
+
+Binary compatibility deserves attention for library authors. Adding a variant to a sealed hierarchy is a breaking change for consumers who handle it exhaustively, by design: their code stops compiling until they handle the new case. For an application, that breakage is the feature working as intended. For a published library, it means sealed hierarchies are a commitment, and the Kotlin documentation and community guidance treat adding implementations as a major-version concern. Library designers sometimes provide a non-sealed branch or an explicit unknown variant to soften evolution, trading a measure of safety for compatibility. Choose consciously, and document the choice, because consumers will build their handling code around your promise.
+
+## Modules, packages, and Kotlin Multiplatform
+
+The same-module and same-package rule has organizational consequences. In a multi-module project, the sealed interface and its direct implementations must live together, so the module that owns the domain model owns the whole family. Feature modules can consume the hierarchy and handle it exhaustively, but they cannot extend it. This pushes design toward putting core state, event, and error families in a shared domain module, which is usually where they belong anyway. If you find yourself wanting implementations scattered across feature modules, reconsider whether the family is truly closed, or whether a registry or plugin mechanism with an open interface is the honest design. Sealing is a statement that the set is fixed and centrally owned; make sure the statement is true.
+
+Kotlin Multiplatform treats sealed hierarchies as common code, available in shared source sets and usable from Android, iOS, desktop, and web targets. Exhaustiveness works identically in common code, which makes sealed state and event models a popular backbone for shared business logic. Platform-specific variants can be handled through expect and actual declarations or by keeping platform detail inside variant payloads rather than in the hierarchy shape. Serialization libraries integrate well: kotlinx.serialization supports sealed hierarchies with a class discriminator in JSON, so a sealed event or state can cross a network or disk boundary and come back as the right variant, with unknown discriminators failing loudly instead of silently. That loud failure is philosophically consistent with the whole feature: unknown cases should be impossible, and when the outside world produces one anyway, you want to know immediately.
+
+Testing benefits are worth calling out. Exhaustive handling means test coverage of branches maps directly onto variants, and adding a variant highlights untested handling through compile errors in production code before tests even run. Property-based tests can enumerate variants through a maintained list and generate payloads per variant. Snapshot tests of rendered states become a checklist: one snapshot per variant, and the compiler ensures the rendering code has a branch for each. Teams often report that sealed models reduce a certain kind of defensive test, the kind that verifies impossible combinations are handled gracefully, because those combinations can no longer be constructed.
+
+## Common pitfalls and how to avoid them
+
+The most common pitfall is the reflexive else branch. Developers accustomed to open hierarchies add else out of habit, silently disabling exhaustiveness. Code review should flag else over sealed types, and some lint rules can enforce it. A related pitfall is the non-exhaustive statement when, where branches are handled for side effects and missing variants pass unnoticed. Prefer expression when, or enable the relevant warnings as errors, so statement form is checked too.
+
+Another pitfall is over-sealing. Not every family is closed. Plugin systems, user-defined content types, and integration points where third parties supply implementations must stay open. Sealing them forces consumers into hacks and forks. The question to ask is who owns the set of variants and how often it changes. If the answer is your team and rarely, seal it. If the answer is your users and constantly, keep it open and design a good else path. A hybrid is possible: a sealed top level with one deliberately open branch for extensions, giving exhaustiveness over categories while allowing freedom inside the extension category.
+
+Payload design is a third area where care pays. Variants that carry mutable collections, live service references, or enormous object graphs make states hard to compare, log, and serialize. Prefer immutable data, identifiers over object references where appropriate, and payloads sized to what handlers actually need. A success variant carrying the entire network response when the screen needs three fields couples the user interface to the wire format. Map at the boundary, and let the hierarchy speak the domain's language.
+
+Finally, naming matters more than it seems. Variant names appear in logs, analytics, and every when branch in the codebase. Name variants for what they mean in the domain, not for how they were produced. A failure variant named after the exception it wraps will age badly when the implementation changes. Present-tense state names, past-tense event names, and noun-phrase error names form a readable convention that many teams adopt. The hierarchy declaration becomes documentation that new team members read first, so invest the small effort to make it read well.
+
+## A worked example: checkout flow
+
+Pulling the threads together, consider a checkout flow in an e-commerce application. The state hierarchy, the event hierarchy, and the error hierarchy each play their role, and multiple inheritance lets one type participate in two families.
+
+```kotlin
+sealed interface CheckoutState {
+    data object CartReview : CheckoutState
+    data class AwaitingPayment(val totalCents: Int) : CheckoutState
+    data class Processing(val attemptId: String) : CheckoutState
+    data class Confirmed(val orderId: String) : CheckoutState
+    data class Failed(val error: CheckoutError, val canRetry: Boolean) : CheckoutState
+}
+
+sealed interface CheckoutError {
+    data object CardDeclined : CheckoutError
+    data class InsufficientFunds(val shortfallCents: Int) : CheckoutError
+    data object NetworkUnavailable : CheckoutError
+    data object SessionExpired : CheckoutError
+}
+
+sealed interface CheckoutEvent {
+    data object PayTapped : CheckoutEvent
+    data object RetryTapped : CheckoutEvent
+    data class PaymentAuthorized(val orderId: String) : CheckoutEvent
+    data class PaymentRejected(val error: CheckoutError) : CheckoutEvent
+}
+```
+
+A reducer takes the current state and an event and returns the next state, with nested exhaustive when expressions covering the cross product that matters. Invalid transitions, such as a payment authorization arriving while reviewing the cart, are handled explicitly in one visible place, perhaps by ignoring the event and logging it, rather than being scattered as conditionals across the codebase. The user interface renders each state exhaustively. Analytics mapping converts each state and event to a tracking name exhaustively. When product management adds a buy-now-pay-later option, the new state variant breaks compilation in the renderer, the reducer, and the analytics mapper, which is a precise, compiler-generated task list for the feature. That experience, repeated across a codebase, is why teams that adopt sealed modeling rarely go back.
+
+Notice what is absent from the example: nullable fields representing maybe-present data, boolean flags that must be interpreted in combination, and string codes that handlers must remember to compare correctly. The type declarations are the specification. A new engineer can read the three hierarchies and understand the checkout domain's vocabulary in minutes, then trust the compiler to keep their changes consistent with that vocabulary. This legibility is a compounding asset. Models that explain themselves reduce onboarding time, review friction, and the background anxiety of changing code whose rules live only in people's heads.
+
+## Frequently asked questions
+
+### What is the difference between a sealed interface and a sealed class in Kotlin?
+
+Both define closed hierarchies whose implementations the compiler knows, enabling exhaustive when. The difference is inheritance. A sealed class is a class, so each variant uses its single class-inheritance slot to extend it, but variants gain shared constructor state and initialization from the base. A sealed interface is an interface, so a variant can implement several sealed interfaces at once and belong to multiple closed families, but it cannot inherit stored state, only abstract properties and default methods. Choose sealed interfaces for flexibility and cross-cutting families, and sealed classes when shared base state is central.
+
+### Where must implementations of a sealed interface be declared?
+
+Direct implementations must be declared in the same module and the same package as the sealed interface. They may be nested inside the interface or declared at the top level of files in that package. This restriction is what allows the compiler to know the complete set of direct subtypes and check exhaustiveness. Indirect implementations, below an open intermediate branch, are not restricted in the same way, so most designs keep every branch closed with final classes, data classes, data objects, or nested sealed types to preserve full knowledge of the tree.
+
+### Do I still need an else branch in a when over a sealed interface?
+
+No, and adding one usually defeats the purpose. When every direct implementation is covered, a when expression over a sealed interface is exhaustive without else, and the compiler will flag any handling site that misses a variant, including variants added later. An else branch swallows future variants silently, reintroducing the bug class sealing was meant to eliminate. If several variants share handling, list them in a single branch separated by commas instead of reaching for else.
+
+### Can a class implement more than one sealed interface?
+
+Yes, and that is the headline advantage over sealed classes. A class can implement several sealed interfaces simultaneously, belonging to multiple closed families at once, with exhaustive handling available along each dimension. This models domains where things are classified in more than one way, such as events that are both user actions and analytics events, without combinatorial subclass explosions. Each family remains closed and compiler-checked independently.
+
+### When should I use an enum instead of a sealed interface?
+
+Use an enum when the variants are fixed constants with no per-variant data, or with data of identical shape for every constant, and especially when you need to enumerate all values at runtime, look them up by name, or rely on ordinal positions. Use a sealed interface when variants carry different data of different types, such as a success holding a value and a failure holding a typed error. Enums are labels; sealed hierarchies are labels with payloads and behavior.
+
+## Conclusion
+
+Kotlin sealed interfaces turn a list of possibilities into a compiler-enforced contract. By restricting implementations to the same module and package, the language knows the complete family, and exhaustive when converts that knowledge into a guarantee: every state, event, error, and result is handled everywhere it matters, and adding a new variant produces a precise list of places that must change. Multiple inheritance lets variants belong to several families at once, nesting lets hierarchies mirror the structure of real domains, and data classes and data objects give variants clean equality and readable logging. Compared with enums, sealed interfaces carry per-variant data; compared with sealed classes, they trade shared constructor state for compositional freedom.
+
+The deeper reward is a style of modeling where illegal states cannot be represented and the type declarations read as the specification of the domain. Screens, checkout flows, protocols, syntax trees, and error taxonomies all become explicit vocabularies that the compiler keeps consistent as the code evolves. Adopt sealed interfaces where the set of cases is genuinely closed and centrally owned, keep genuinely open extension points open, resist the reflexive else branch, and let the compiler do the remembering. Few features repay their small syntax cost so reliably, or make large refactorings feel so calm.
+
+## Free tools to try
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier)
+- [JSON to Code](https://meridianparagon.com/json-to-code)
+- [Regex Tester](https://meridianparagon.com/regex-tester)
+- [SQL Formatter](https://meridianparagon.com/sql-formatter)
+- [Base64 Encoder](https://meridianparagon.com/base64-encoder)
