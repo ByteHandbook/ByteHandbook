@@ -1,3 +1,13 @@
+import HowNvmeAndPcieLanesWork from './posts/how-nvme-and-pcie-lanes-work.mdx';
+import HowLoraAndLorawanWork from './posts/how-lora-and-lorawan-work.mdx';
+import HowChainOfThoughtReasoningModelsWork from './posts/how-chain-of-thought-reasoning-models-work.mdx';
+import HowXRayMachinesWork from './posts/how-x-ray-machines-work.mdx';
+import HowCssViewTransitionsWork from './posts/how-css-view-transitions-work.mdx';
+import HowBrowserFingerprintingWorks from './posts/how-browser-fingerprinting-works.mdx';
+import HowCountMinSketchWorks from './posts/how-count-min-sketch-works.mdx';
+import HowSubwaySignalingSystemsWork from './posts/how-subway-signaling-systems-work.mdx';
+import HowErlangAndTheBeamVmWork from './posts/how-erlang-and-the-beam-vm-work.mdx';
+import HowWorldModelsInAiWork from './posts/how-world-models-in-ai-work.mdx';
 import HowDramRefreshAndRowhammerWork from './posts/how-dram-refresh-and-rowhammer-work.mdx';
 import HowZigbeeAndThreadMeshNetworksWork from './posts/how-zigbee-and-thread-mesh-networks-work.mdx';
 import HowAiAgentsUseTools from './posts/how-ai-agents-use-tools.mdx';
@@ -209,6 +219,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-nvme-and-pcie-lanes-work',
+    tags: ['nvme', 'pcie', 'ssd', 'storage'],
+    title: 'How NVMe and PCIe Lanes Work: Queues, Lanes, and Why Storage Got Fast',
+    description: 'How NVMe replaced SATA bottlenecks with tens of thousands of parallel queues over PCIe lanes, how lane counts and generations set bandwidth, and why latency, not just speed, changed.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-nvme-and-pcie-lanes-work.jpg', popular: 91, Content: HowNvmeAndPcieLanesWork,
+  },
+  {
+    slug: 'how-lora-and-lorawan-work',
+    tags: ['lora', 'lorawan', 'iot', 'wireless'],
+    title: 'How LoRa and LoRaWAN Work: Long Range, Low Power, Tiny Packets',
+    description: 'Chirp spread spectrum, spreading factors, gateways, and duty-cycle limits: how LoRa trades bandwidth for kilometers of range and years of battery life in IoT networks.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-lora-and-lorawan-work.jpg', popular: 89, Content: HowLoraAndLorawanWork,
+  },
+  {
+    slug: 'how-chain-of-thought-reasoning-models-work',
+    tags: ['reasoning models', 'chain of thought', 'llm', 'test-time compute'],
+    title: 'How Chain-of-Thought Reasoning Models Work: Thinking in Tokens',
+    description: 'How reasoning models learn to think step by step through supervised traces and reinforcement learning with verifiable rewards, and what test-time compute buys in accuracy.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-chain-of-thought-reasoning-models-work.jpg', popular: 95, Content: HowChainOfThoughtReasoningModelsWork,
+  },
+  {
+    slug: 'how-x-ray-machines-work',
+    tags: ['x-ray', 'medical imaging', 'physics', 'detectors'],
+    title: 'How X-Ray Machines Work: Bremsstrahlung, Detectors, and Shadow Images',
+    description: 'From electron guns and tungsten anodes to flat-panel detectors: how X-ray tubes generate photons, how tissue contrast forms, and how dose is kept as low as reasonably achievable.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-x-ray-machines-work.jpg', popular: 88, Content: HowXRayMachinesWork,
+  },
+  {
+    slug: 'how-css-view-transitions-work',
+    tags: ['css', 'view transitions', 'web development', 'animation'],
+    title: 'How CSS View Transitions Work: Snapshots, Morphing, and SPA Navigation',
+    description: 'How the View Transition API snapshots old and new states, morphs shared elements between pages, and brings app-like navigation animation to single-page and multi-page sites.',
+    category: 'Web Development', date: '2026-12-28', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-view-transitions-work.jpg', popular: 90, Content: HowCssViewTransitionsWork,
+  },
+  {
+    slug: 'how-browser-fingerprinting-works',
+    tags: ['fingerprinting', 'privacy', 'tracking', 'cybersecurity'],
+    title: 'How Browser Fingerprinting Works: Entropy, Canvas, and Tracking Without Cookies',
+    description: 'How canvas rendering, fonts, hardware signals, and entropy combine into a stable device fingerprint, and how browsers and users push back against cookieless tracking.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-browser-fingerprinting-works.jpg', popular: 92, Content: HowBrowserFingerprintingWorks,
+  },
+  {
+    slug: 'how-count-min-sketch-works',
+    tags: ['count-min sketch', 'streaming algorithms', 'data structures', 'hashing'],
+    title: 'How Count-Min Sketch Works: Counting Frequencies in Tiny Memory',
+    description: 'How a small grid of counters and a few hash functions estimate stream frequencies with one-sided error, and where sketches power analytics, networking, and heavy-hitter detection.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-count-min-sketch-works.jpg', popular: 87, Content: HowCountMinSketchWorks,
+  },
+  {
+    slug: 'how-subway-signaling-systems-work',
+    tags: ['subway', 'signaling', 'railways', 'automation'],
+    title: 'How Subway Signaling Systems Work: Blocks, Interlockings, and Automatic Trains',
+    description: 'Fixed blocks, track circuits, interlockings, and communications-based train control: how signaling keeps trains separated and lets metros run every ninety seconds.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-subway-signaling-systems-work.jpg', popular: 86, Content: HowSubwaySignalingSystemsWork,
+  },
+  {
+    slug: 'how-erlang-and-the-beam-vm-work',
+    tags: ['erlang', 'beam', 'concurrency', 'fault tolerance'],
+    title: 'How Erlang and the BEAM VM Work: Processes, Mailboxes, and Let It Crash',
+    description: 'Millions of lightweight processes, message passing, supervision trees, and hot code loading: how the BEAM virtual machine delivers telecom-grade fault tolerance.',
+    category: 'Programming', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-erlang-and-the-beam-vm-work.jpg', popular: 89, Content: HowErlangAndTheBeamVmWork,
+  },
+  {
+    slug: 'how-world-models-in-ai-work',
+    tags: ['world models', 'ai', 'reinforcement learning', 'simulation'],
+    title: 'How World Models in AI Work: Learning to Simulate Before Acting',
+    description: 'How agents learn compact simulators of their environment to plan, dream, and train in imagination, from latent dynamics models to video-predictive planning.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-world-models-in-ai-work.jpg', popular: 91, Content: HowWorldModelsInAiWork,
+  },
   {
     slug: 'how-dram-refresh-and-rowhammer-work',
     tags: ['dram', 'memory', 'rowhammer', 'computer architecture'],

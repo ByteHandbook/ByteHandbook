@@ -1,0 +1,274 @@
+import { Callout } from '@/components/Callout';
+
+## The page change that used to just blink
+
+Click a thumbnail in a photo gallery and, on most websites, the world simply replaces itself. One moment you are looking at a grid of small images; the next, a large image and a block of text occupy the screen, with no visual thread connecting the two states. Your eyes have to search for where things went. Native apps solved this problem long ago with shared element transitions: the thumbnail you tapped grows smoothly into the hero image on the detail screen, the title slides to its new position, and the rest of the interface fades around them. The motion is not decoration for its own sake. It preserves object permanence, tells you that the thing you clicked is the thing you are now looking at, and makes navigation feel like movement through a space rather than a series of disconnected documents.
+
+For years, recreating that effect on the web meant hand-rolled JavaScript: measure the element before the change, measure it after, clone nodes, absolutely position the clones, animate transforms, clean up, and hope nothing resized, scrolled, or reflowed in the middle. Libraries made this manageable, but the fundamental awkwardness remained, because the browser itself had no concept of a transition between two DOM states. The CSS View Transitions API changes that. It gives the browser a built-in mechanism to capture snapshots of the old and new states, place those snapshots in a special overlay tree, and animate between them with ordinary CSS. A simple crossfade takes three lines of JavaScript. A morphing shared element takes one extra CSS property. This article explains how the machinery works underneath: snapshots, the pseudo-element tree, morphing, customization, single-page app navigation, cross-document transitions, accessibility, and the failure modes that surprise people the first time they use it.
+
+![Illustration of a web page thumbnail morphing smoothly into a large hero image while surrounding panels crossfade between two states](/images/how-css-view-transitions-work.jpg)
+
+## Why transitions between states were so hard
+
+CSS transitions and animations are excellent at animating a single element from one style to another, as long as that element exists continuously and its properties change in a way the browser can interpolate. Navigation breaks both assumptions. In a single-page application, a route change typically destroys the old view's DOM nodes and creates new ones. The thumbnail element and the hero element are different nodes, often in different components, with different sizes and positions. There is nothing continuous for a CSS transition to attach to. In a multi-page site the problem is worse: the old document is discarded entirely and a new document loads, so no element survives at all.
+
+Developers worked around this with a technique often summarized as FLIP: First, Last, Invert, Play. You record the element's position before the change (First), apply the change and record the new position (Last), apply a transform that makes the new element appear where the old one was (Invert), then animate that transform away (Play). FLIP is clever and still useful, but it requires careful bookkeeping for every element you want to animate, manual handling of scroll positions and stacking contexts, and extra code for elements that appear or disappear. It also fights the framework rendering your UI, because you need to measure the DOM at exactly the right moments.
+
+View transitions move this work into the browser engine, which is the one place that already knows how to paint every element, composite layers, and run animations on the GPU. Instead of you cloning and positioning elements, the browser photographs the page, swaps the DOM underneath the photograph, photographs the new page, and animates between the photographs. That snapshot idea is the key to everything that follows.
+
+<Callout title="The one-sentence version" tone="green">
+A view transition captures a snapshot of the old state and a snapshot of the new state, puts both snapshots into a temporary pseudo-element overlay, and animates the old snapshot out and the new snapshot in, so the DOM can change instantly underneath while the visuals change smoothly.
+</Callout>
+
+## The basic API: startViewTransition
+
+The entry point is a single method on the document object. You pass it a callback that performs the DOM update, and the browser handles the rest:
+
+```js
+document.startViewTransition(() => {
+  updateThePageSomehow();
+});
+```
+
+When you call this, the browser first captures the current visual state of the page. Then it invokes your callback, which can change the DOM however it likes: swap routes, toggle a class, replace a list, expand a card. The callback may return a promise, and if it does, the browser waits for that promise to settle before capturing the new state, which is useful when the update involves fetching data or waiting for a framework to render. Once the callback finishes, the browser captures the new state, builds the transition overlay, and starts the animation. Meanwhile, the real, live DOM is already in its new state underneath; what the user sees during the animation is the overlay of snapshots.
+
+The method returns a ViewTransition object with promises that let you coordinate with the lifecycle. The `updateCallbackDone` promise resolves when your callback has finished. The `ready` promise resolves when the pseudo-element tree is built and the animation is about to start, which is the right moment to add custom JavaScript-driven animations if you need them. The `finished` promise resolves when the whole transition ends and the overlay is removed. There is also a `skipTransition()` method that jumps straight to the end state, which matters for interruptions, as we will see later.
+
+Feature detection is straightforward, and it doubles as the graceful degradation story. If the browser does not support the API, you simply run the update directly:
+
+```js
+if (!document.startViewTransition) {
+  updateThePageSomehow();
+} else {
+  document.startViewTransition(() => updateThePageSomehow());
+}
+```
+
+That pattern is worth internalizing. View transitions are a progressive enhancement in the purest sense: unsupported browsers get an instant change, which is exactly what they get today, and supported browsers get motion. Nothing about your content or functionality depends on the animation completing.
+
+## Snapshots: photographs, not live elements
+
+The most important mental model is that the things being animated are not your elements. They are snapshots: static images of how elements looked at capture time, rendered by the browser into the overlay. The old snapshot is a picture of the page before your callback ran. The new snapshot is a picture of the page after. During the transition, the live page is hidden beneath the overlay, and the browser animates the pictures.
+
+This design has several consequences that explain most of the API's behavior. First, snapshots cannot be interacted with. Buttons in the snapshot do not respond to clicks, text cannot be selected, and hover states do not update, because there is no live element there, just pixels. Transitions are usually a few hundred milliseconds, so this rarely matters, but it is why very long transitions feel broken: the page looks present yet ignores you.
+
+Second, snapshots are captured at a particular size and position. If the window resizes mid-transition, or content loads late and shifts layout, the snapshot and the live page can disagree, and the browser will typically skip or snap the transition rather than show something incoherent. Third, because snapshots are images, the browser can animate them cheaply on the compositor, much like animating a transform or opacity on a layer. A crossfade between two full-page snapshots is essentially free compared with repainting the actual page sixty times per second.
+
+Fourth, and most subtly, anything that was animating in the live page freezes in the snapshot. A spinning loader, a playing video, a CSS animation in progress: in the old snapshot they appear as a single still frame, and in the new snapshot as another still frame. For most navigation transitions this is invisible, but it is a reason to think twice before wrapping a state change that includes live media in a long transition.
+
+## The pseudo-element tree
+
+The overlay is exposed to CSS as a tree of pseudo-elements rooted at `::view-transition`, which sits above everything else on the page. Understanding this tree is the difference between using the default crossfade and designing your own transitions. For each captured element, the browser creates a group, and inside each group an image pair holding the old and new snapshots:
+
+```text
+::view-transition
+└─ ::view-transition-group(root)
+   └─ ::view-transition-image-pair(root)
+      ├─ ::view-transition-old(root)
+      └─ ::view-transition-new(root)
+```
+
+The name in parentheses identifies which captured element the group belongs to. By default there is exactly one group, named `root`, representing the whole page. The default styles animate `::view-transition-old(root)` fading out and `::view-transition-new(root)` fading in, producing the crossfade you get for free. The image pair exists so that the two snapshots can be blended with the right compositing behavior; in practice you rarely style it directly, but knowing it is there explains why old and new are siblings rather than parent and child.
+
+Because these are real pseudo-elements in the cascade, you customize transitions by writing ordinary CSS against them. Want a slower crossfade? Set the animation duration on the old and new root snapshots. Want the old page to slide left while the new page slides in from the right, like a mobile app pushing a screen? Define keyframes and apply them:
+
+```css
+::view-transition-old(root) {
+  animation: slide-out 0.35s ease both;
+}
+::view-transition-new(root) {
+  animation: slide-in 0.35s ease both;
+}
+@keyframes slide-out {
+  to { transform: translateX(-40px); opacity: 0; }
+}
+@keyframes slide-in {
+  from { transform: translateX(40px); opacity: 0; }
+}
+```
+
+A few properties deserve attention. The old and new snapshots are replaced elements, like images, so `object-fit` and `object-position` control how the snapshot fills its box when the old and new sizes differ. The group pseudo-element is what gets positioned and sized to match the captured element, and its animation is what produces movement. The root group covers the viewport, and by default the snapshots are sized to cover it as well. When you write custom keyframes, remember that you are animating pictures: transforms, opacity, filters, and clip paths all work beautifully, while anything that would require live layout, such as animating a snapshot's width in a way that reflows text, simply stretches the picture instead.
+
+## Morphing: giving elements a name
+
+The crossfade is only the beginning. The feature that makes view transitions feel magical is morphing: an element in the old state smoothly transforms into a different element in the new state, moving and resizing across the screen. You opt an element into this by giving it a `view-transition-name` in CSS:
+
+```css
+.card-thumbnail {
+  view-transition-name: hero-image;
+}
+.detail-hero {
+  view-transition-name: hero-image;
+}
+```
+
+When a transition starts, the browser looks for elements with a `view-transition-name` other than `none`. Each named element is captured as its own snapshot, separate from the root snapshot, and gets its own group in the pseudo-element tree. If the same name appears in both the old and new states, the browser pairs the two snapshots in one group and animates the group from the old element's position and size to the new element's position and size, crossfading the old image into the new image along the way. The thumbnail appears to fly across the page and grow into the hero. If a name exists only in the old state, its snapshot animates out, fading by default. If it exists only in the new state, its snapshot animates in.
+
+This is the browser performing the FLIP technique for you, with perfect knowledge of geometry, scroll offsets, transforms, and stacking. The group animation interpolates the element's bounding box, and because the snapshots inside are images, the content crossfades while the box morphs. For images and cards this looks superb. For text, be aware that the snapshot stretches as the box changes size, so a heading morphing from small to large will briefly look like a scaled photograph of text, then resolve into crisp live text when the transition ends. Short durations and modest size changes hide this well; extreme size changes make it obvious. Designers often morph containers and images while letting text crossfade as part of the root.
+
+Names must be unique within a state. If two elements in the old state share the same `view-transition-name`, the browser cannot decide how to pair them, and the transition is skipped entirely, falling back to an instant change. This is the single most common bug people hit, usually when a list of cards all carry the same name from a shared class. The fix is to generate unique names per item, for example by incorporating an ID, and to apply the name only to the element that is about to participate, such as the clicked card, rather than to every card all the time. Dynamically assigning the name in JavaScript just before starting the transition, and removing it afterward, is a common and reliable pattern.
+
+<Callout title="Names are identity, not classes" tone="orange">
+A view-transition-name tells the browser that two elements in different states are the same thing. Reusing one name on many elements at once breaks that identity claim, and the browser responds by skipping the transition. Give each morphing element a unique name, and only while it needs one.
+</Callout>
+
+## How the morph animation is constructed
+
+It is worth understanding what the browser generates for a named element, because the defaults explain both the magic and the occasional weirdness. The group pseudo-element is positioned where the old element was, sized to the old element's box, and given an animation that moves and resizes it to the new element's box, using the same timing as the rest of the transition. Inside, the old snapshot fills the group and fades out while the new snapshot fades in. The snapshots use `object-fit: cover`-like behavior by default through the image pair sizing, so if the aspect ratio changes, the image is cropped rather than distorted, which is usually what you want for photographs.
+
+You can override any of this. Styling `::view-transition-group(hero-image)` lets you change the duration or easing of the movement, or add a delay. Styling the old and new snapshots for that name lets you change the crossfade, apply a border radius during the morph, or use a clip path for a reveal effect. One popular refinement is to animate `border-radius` on the snapshots so a rounded thumbnail stays rounded as it grows into a square hero, or vice versa. Another is to disable the crossfade for images whose content is identical in both states, keeping the old snapshot fully opaque until the end, which avoids a brief double-exposure look when the same photo appears at two sizes.
+
+Stacking is handled by the order of groups in the pseudo-element tree, which follows the paint order of the captured elements, and you can adjust it with `z-index` on groups when a morphing element should pass above or below others. The root group is typically beneath named groups, which is why a morphing card appears to float above the crossfading page, exactly as intended.
+
+| Piece | What it is | What you usually style |
+| --- | --- | --- |
+| `::view-transition` | The full-screen overlay root | Rarely; sometimes background color |
+| `::view-transition-group(name)` | Box that moves and resizes for one captured element | Duration, easing, delay, z-index |
+| `::view-transition-image-pair(name)` | Wrapper holding old and new snapshots | Rarely; isolation and blending |
+| `::view-transition-old(name)` | Snapshot of the element before the change | Exit keyframes, opacity, filters |
+| `::view-transition-new(name)` | Snapshot of the element after the change | Entry keyframes, opacity, filters |
+| `view-transition-name` | CSS property marking an element for capture | Unique identity shared across states |
+
+## View transitions in single-page applications
+
+Single-page applications are where the API first landed and where it is most flexible, because you control the exact moment of the DOM update. The typical integration is to wrap your router's render step: when navigation occurs, instead of rendering the new route immediately, you hand the render function to `startViewTransition`. Frameworks and routers have been adding support for this, but the manual pattern is simple enough that many teams wire it themselves.
+
+A few practical considerations shape real integrations. First, data loading: if the new route needs to fetch data, you generally want to fetch first and transition only when the new view is ready to render, otherwise the user stares at a frozen snapshot while the network works, and the browser may time out the transition if the callback takes too long. The callback can return a promise, but the old snapshot is on screen the whole time, so long waits feel like a hang. Fetch, then transition, is the better order; show a loading indicator in the live page if the wait is noticeable, then morph into the result.
+
+Second, scroll position. When you navigate forward, the new page usually starts at the top; when you go back, the browser or router restores the previous scroll position. Snapshots capture the viewport, so a morphing element that was below the fold in one state has no meaningful position to morph from. In practice, shared element morphs work best for elements visible in both states, and routers that restore scroll before capturing the new state produce the most coherent results. If the target element is off-screen, letting it simply crossfade with the root is often cleaner than a morph flying in from nowhere.
+
+Third, direction and context. A forward navigation and a back navigation usually deserve mirrored animations: push in from the right going forward, pull back going backward. Newer additions to the API let you tag a transition with types, so CSS can respond to the kind of navigation happening. You pass types when starting the transition and match them in CSS with the `:active-view-transition-type()` pseudo-class, which lets one stylesheet define slide-left for forward and slide-right for back without toggling classes on the root element and cleaning them up afterward. Where types are not yet available, toggling a class on the document element before the transition and removing it when `finished` resolves achieves the same result.
+
+Fourth, interruption. Users click impatiently, press back mid-animation, and trigger new navigations while a transition is still running. Starting a new view transition while one is active skips the old one to its end state and begins fresh, which is a sane default. The `skipTransition()` method gives you the same control manually, for example when a modal opens and the page transition should yield immediately. Designing durations in the 200 to 400 millisecond range keeps interruptions rare and the interface feeling responsive rather than theatrical.
+
+## Cross-document transitions for multi-page sites
+
+The second half of the feature brings the same effect to classic multi-page navigation, where each page is a separate document. Both the outgoing and incoming pages opt in with a CSS at-rule:
+
+```css
+@view-transition {
+  navigation: auto;
+}
+```
+
+With that in place, when the user follows a same-origin link, the browser captures a snapshot of the current page, loads the new page, captures its initial state, and animates between them using the same pseudo-element tree, with the new page's styles defining the animation. Named elements work here too: give the thumbnail on the listing page and the hero on the detail page the same `view-transition-name`, and the browser morphs between documents. For content sites, documentation, and server-rendered apps, this is transformative, because it delivers app-like navigation polish with no JavaScript framework at all, and it degrades to ordinary navigation where unsupported.
+
+Cross-document transitions come with constraints that follow from the two documents being independent. The pages must be same-origin, for obvious privacy and security reasons: one site must not be able to snapshot another. The new page needs to render its initial state quickly, because the transition waits for the first meaningful paint; a slow page means the browser gives up and shows the new page without animation rather than holding the old snapshot indefinitely. Events exist to let both pages participate: the outgoing page can adjust names at the last moment, and the incoming page can inspect the transition, set up names based on where the user came from, or skip the animation entirely. These hooks matter for cases like a list page where only the clicked item should carry the shared name, which cannot be known when the list was rendered.
+
+It is also worth noting what cross-document transitions do not do. They do not keep the old page alive, preserve its JavaScript state, or make navigation faster in network terms. The new document loads exactly as it would have; only the visual handoff changes. That modesty is a strength: the feature composes with ordinary links, ordinary servers, and ordinary caching, and it cannot break navigation, because worst case the animation is skipped.
+
+## Customizing with classes and types
+
+As transitions grow beyond one global crossfade, you need ways to style groups of elements together and to vary the animation by context. The `view-transition-class` property addresses the first need. While names identify individual elements, classes let you target many groups with shared styling:
+
+```css
+.card {
+  view-transition-class: card;
+}
+::view-transition-group(.card) {
+  animation-duration: 0.4s;
+}
+::view-transition-old(.card) {
+  animation-name: card-out;
+}
+```
+
+This is particularly useful for list animations, where each item has a unique name for identity but all items should share timing and easing. Combined with per-element names generated from IDs, classes give you the same separation between identity and styling that classes and IDs provide in regular CSS.
+
+Types address the second need. A transition can carry a set of type strings, such as forward, back, or theme-change, and CSS can scope rules to transitions of a given type. That makes it practical to have one mechanism serving many interactions: page navigation slides, a theme toggle reveals with a circular clip path expanding from the button, a filter change crossfades list items, each with its own choreography, all selected by type rather than by imperative class juggling. The theme toggle reveal, incidentally, has become the demo everyone builds first, and it shows off how far snapshot animation can go: capture the page in the old theme, swap the theme class in the callback, and animate a clip path on the new root snapshot so the new colors sweep across the screen.
+
+<Callout title="Keep durations short and purposeful" tone="green">
+Transitions in the 200 to 400 millisecond range read as responsive; beyond about half a second they read as delay, and the frozen snapshot starts to feel like a hang. Animate to explain where things went, then get out of the way.
+</Callout>
+
+## Accessibility and reduced motion
+
+Motion that helps one user can genuinely harm another. Large-scale movement, zooming, and sliding can trigger discomfort for people with vestibular disorders, and operating systems expose a setting for exactly this, which CSS can query through the `prefers-reduced-motion` media feature. Respecting it with view transitions is simple because the animation is CSS: inside a reduced-motion media query, set the transition animations to none or to a gentle opacity fade, and the DOM update still happens instantly underneath.
+
+```css
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+```
+
+There are subtler accessibility points as well. Because the live DOM updates immediately, screen readers and keyboard focus see the new state right away, even while sighted users watch the animation; that is generally correct, since the animation is presentational. But focus management remains your job: after a route change, focus should move to the new page's heading or main region, just as it should without transitions. A morphing element that draws the eye to the new content pairs well with focus moving to the same place. Also consider users who navigate quickly by keyboard: if transitions make the interface feel like it lags behind rapid input, shorter durations or skipping transitions for keyboard-initiated navigation are reasonable choices.
+
+## Performance characteristics
+
+View transitions are designed to be cheap, but they are not free, and understanding the costs prevents surprises. Capturing snapshots means the browser renders the captured elements into images. For the root, that is essentially the viewport. For each named element, there is an additional capture, so naming hundreds of list items creates hundreds of snapshots and groups, each with its own animation. That can be heavy on low-end devices, and it rarely looks good anyway; morphing everything is visual noise. Name the few elements that carry meaning across the change, typically the clicked item and perhaps a heading, and let the rest crossfade with the root.
+
+The animation itself runs largely on the compositor, animating snapshot layers with transforms and opacity, so it stays smooth even if the main thread is busy with the new page's JavaScript. That is a real advantage over hand-rolled FLIP, where the animation competes with application code. The main risks are memory, from large snapshots on high-density displays, and the capture moment itself, which can add a frame or two before the animation starts. Keeping the DOM update inside the callback efficient matters too: if your callback triggers expensive layout or synchronous rendering of a huge tree, the transition waits, and the user sees a static page. Render first, or keep the callback lean.
+
+## Common pitfalls and how to debug them
+
+When a view transition does not run, the browser does not throw an error; it quietly performs the update without animation. That silence is good for users and frustrating for developers, so it helps to know the usual causes. Duplicate `view-transition-name` values in either state are the most frequent culprit. Next is an element that is not rendered at capture time: elements with `display: none`, or elements removed before the new snapshot, cannot be captured, so a name that exists only in markup but not in layout will not morph. Elements inside a container that clips or transforms them can still be captured, but their snapshot reflects their clipped appearance, which sometimes surprises people.
+
+Timing mistakes are another category. If you assign names after calling `startViewTransition` but outside the callback, the old state may already be captured without them. If your framework renders asynchronously and the callback returns before the new DOM is committed, the new snapshot captures the old UI and the transition appears to do nothing, or animates to a blank state. Returning a promise from the callback that resolves after rendering fixes this. Similarly, images that have not loaded yet capture as empty boxes; preloading the hero image, or waiting for it before transitioning, prevents a morph into a blank rectangle.
+
+For debugging, browser developer tools can slow down or pause animations, which makes it possible to inspect the pseudo-element tree in the elements panel while a transition is frozen. Checking that each expected group exists, that old and new snapshots contain what you expect, and that your keyframes are actually applied usually locates the problem quickly. It also helps to test the update with transitions disabled entirely: if the state change itself is correct and instant, then any remaining issue is in capture or styling, not in your application logic.
+
+| Situation | What happens | What to do |
+| --- | --- | --- |
+| Browser lacks support | Instant update, no animation | Feature-detect and run the update directly |
+| Duplicate names in one state | Transition skipped | Make names unique; assign them dynamically |
+| Callback returns before rendering | New snapshot shows old or blank UI | Return a promise that resolves after render |
+| Named element not rendered | No morph for that element | Ensure it has layout in both states |
+| New transition starts mid-animation | Old one skips to its end | Keep durations short; use skipTransition when needed |
+| User prefers reduced motion | Your CSS decides | Disable or soften animations in the media query |
+| Cross-document, slow new page | Animation abandoned, page shows normally | Keep first paint fast; preload key assets |
+
+## Browser support and the road ahead
+
+Support arrived first in Chromium-based browsers for same-document transitions, then expanded to cross-document transitions, with other engines following. The exact matrix changes over time, so the practical advice is stable regardless: feature-detect, design the instant experience to be fully usable, and treat the animation as enhancement. Because the fallback is simply the navigation everyone already has, there is no risk in adopting the API early for the browsers that support it.
+
+The specification continues to grow. Nested view transition groups aim to solve a real limitation of the current model: today, captured elements are flattened into the overlay, so a morphing child cannot be clipped by its morphing parent the way it would be in live layout. Nesting would preserve that hierarchy, making card-to-detail morphs with internal structure far more faithful. Scoped transitions, which limit the overlay to a subtree instead of the whole viewport, would let independent components animate without capturing the entire page. Even without those additions, the current API covers the most valuable cases: route changes, list-to-detail morphs, theme changes, and content filtering.
+
+It is also worth placing view transitions in the broader landscape. They do not replace CSS transitions and animations, which remain the right tool for hover states, expanding panels, and continuous motion within a stable DOM. They do not replace the Web Animations API, which gives imperative control over individual animations. What they replace is the fragile glue code that simulated continuity across DOM replacement. Wherever your interface swaps one state for another and the user would benefit from seeing how the states relate, a view transition is now the platform's answer.
+
+## A practical recipe for list-to-detail morphs
+
+Putting it together, the canonical gallery flow looks like this. Each card in the list renders a thumbnail and title. When a card is clicked, you assign a unique `view-transition-name` to that card's thumbnail, and only that one, then start the transition with a callback that renders the detail view, where the hero image carries the same name. The root crossfades, the thumbnail morphs into the hero, and when the transition finishes you remove the temporary name so future states are clean. Going back reverses the process: the hero carries the name, the list renders with the corresponding thumbnail named, and the image shrinks back into the grid. Add a type to distinguish forward from back if the root animation should slide in opposite directions, respect reduced motion in CSS, and preload the full-size image so the morph lands on a real picture rather than an empty box.
+
+The same recipe adapts to product listings, article indexes, dashboards where a widget expands into a full panel, and settings screens where a row becomes a form. In each case the work is mostly declarative: name the shared element, wrap the update, style the pseudo-elements to taste. The browser handles measurement, layering, and interpolation, which is precisely the part that used to consume days of fiddly code.
+
+## Frequently asked questions
+
+### What is the difference between a view transition and a CSS transition?
+
+A CSS transition animates properties of an element that continues to exist, such as its opacity or transform changing over time. A view transition animates between two states of the page, where elements may be created, destroyed, or replaced. The browser snapshots the old and new states and animates the snapshots, which is why it works across route changes and even across documents, where no element survives.
+
+### Why did my transition get skipped with no error?
+
+The most common reason is a duplicate `view-transition-name` in the old or new state, which makes pairing ambiguous. Other causes include the callback finishing before the new DOM rendered, named elements not being rendered at capture time, the document being hidden, or a new transition interrupting the old one. Skipping is deliberate: the update always happens, only the animation is abandoned.
+
+### Can I morph more than one element at a time?
+
+Yes. Each element with a unique `view-transition-name` gets its own group and morphs independently, so a thumbnail, a title, and a price badge can all travel together. Keep the count modest, though: every named element costs a snapshot capture, and morphing dozens of items tends to look chaotic. Name the elements that carry the user's focus and let the rest crossfade.
+
+### Do view transitions work for multi-page websites?
+
+Yes, through cross-document view transitions. Both pages opt in with the `@view-transition` rule setting `navigation: auto`, and same-origin navigations then animate between documents, including named element morphs. The new page still loads normally, so this works with server-rendered sites and no JavaScript framework, and unsupported browsers simply navigate as before.
+
+### How do I respect users who prefer reduced motion?
+
+Wrap your transition styles in a `prefers-reduced-motion` media query and disable the pseudo-element animations there, or replace movement with a short opacity fade. The DOM update still occurs instantly, so functionality is unchanged. This is important because large sliding and zooming motion can cause real discomfort for some users.
+
+## Conclusion
+
+CSS view transitions give the web the state-change animation it always lacked. The mechanism is elegantly simple once the snapshot model clicks: capture the old state, run the update, capture the new state, and animate between the pictures in a pseudo-element overlay you style with ordinary CSS. Naming elements turns a crossfade into a morph, types and classes organize variations, cross-document support brings the same polish to multi-page sites, and the fallback everywhere is the instant change users already know.
+
+The deeper shift is who does the work. Measuring, cloning, inverting, and cleaning up used to be application code, fragile in proportion to its cleverness. Now the browser, which already knows the geometry and owns the compositor, does it natively and cheaply. Developers are left with the design questions: what should move, what should fade, how fast, and for whom. Those are the right questions, and answering them well is what makes navigation feel less like replacing documents and more like moving through a coherent space.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the layout and animation ideas in this article:
+
+- [CSS Grid and Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — build the layouts that your morphing elements move between.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — craft shadows for cards that lift and travel during transitions.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — create gradients for hero sections and theme-change reveals.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — shrink documents so cross-document transitions start sooner.
+- [CSS Animation Generator](https://meridianparagon.com/css-animation-generator) — prototype keyframes you can reuse on view transition pseudo-elements.
