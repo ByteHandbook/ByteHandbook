@@ -1,3 +1,13 @@
+import HowOperatingSystemsBoot from './posts/how-operating-systems-boot.mdx';
+import HowCellularNetworksHandOffCalls from './posts/how-cellular-networks-hand-off-calls.mdx';
+import HowVisionTransformersWork from './posts/how-vision-transformers-work.mdx';
+import HowCtScannersWork from './posts/how-ct-scanners-work.mdx';
+import HowHttpCachingHeadersWork from './posts/how-http-caching-headers-work.mdx';
+import HowZeroDayExploitsAreFound from './posts/how-zero-day-exploits-are-found.mdx';
+import HowBloomFiltersWork from './posts/how-bloom-filters-work.mdx';
+import HowElevatorsAreControlled from './posts/how-elevators-are-controlled.mdx';
+import HowJavaVirtualMachineWorks from './posts/how-java-virtual-machine-works.mdx';
+import HowMixtureOfExpertsModelsWork from './posts/how-mixture-of-experts-models-work.mdx';
 import HowBPlusTreesWork from './posts/how-b-plus-trees-work.mdx';
 import HowUnderseaCablesAreLaidAndRepaired from './posts/how-undersea-cables-are-laid-and-repaired.mdx';
 import HowSpeechSynthesisTtsWorks from './posts/how-speech-synthesis-tts-works.mdx';
@@ -179,6 +189,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-operating-systems-boot',
+    tags: ['operating systems','boot process','uefi','kernel'],
+    title: 'How Operating Systems Boot: From Power Button to Login Screen',
+    description: 'Firmware, bootloaders, kernel initialization, init systems, and login: everything that happens between the power button and a usable desktop.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-operating-systems-boot.jpg', popular: 90, Content: HowOperatingSystemsBoot,
+  },
+  {
+    slug: 'how-cellular-networks-hand-off-calls',
+    tags: ['cellular networks','handover','5g','mobile'],
+    title: 'How Cellular Networks Hand Off Calls: Moving Without Dropping',
+    description: 'Signal measurement, handover decisions, make-before-break in CDMA, LTE X2 and 5G Xn handovers, and why calls survive at highway speed.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cellular-networks-hand-off-calls.jpg', popular: 88, Content: HowCellularNetworksHandOffCalls,
+  },
+  {
+    slug: 'how-vision-transformers-work',
+    tags: ['vision transformers','computer vision','attention','deep learning'],
+    title: 'How Vision Transformers Work: Images as Sequences of Patches',
+    description: 'Patch embeddings, self-attention over image tokens, DeiT, Swin and MAE: how transformers replaced convolutions in computer vision.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-vision-transformers-work.jpg', popular: 92, Content: HowVisionTransformersWork,
+  },
+  {
+    slug: 'how-ct-scanners-work',
+    tags: ['ct scanner','medical imaging','x-ray','reconstruction'],
+    title: 'How CT Scanners Work: X-Rays, Rotation, and 3D Reconstruction',
+    description: 'Rotating X-ray tubes, detector arrays, Hounsfield units, filtered back projection, and iterative reconstruction behind computed tomography.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ct-scanners-work.jpg', popular: 86, Content: HowCtScannersWork,
+  },
+  {
+    slug: 'how-http-caching-headers-work',
+    tags: ['http caching','cache-control','etag','web performance'],
+    title: 'How HTTP Caching Headers Work: Cache-Control, ETags, and Freshness',
+    description: 'Freshness lifetimes, validation with ETags, stale-while-revalidate, immutable assets, and the header recipes that make sites fast and correct.',
+    category: 'Web Development', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-http-caching-headers-work.jpg', popular: 91, Content: HowHttpCachingHeadersWork,
+  },
+  {
+    slug: 'how-zero-day-exploits-are-found',
+    tags: ['zero day','fuzzing','vulnerabilities','exploit development'],
+    title: 'How Zero-Day Exploits Are Found: Fuzzing, Audits, and the Race to Patch',
+    description: 'Coverage-guided fuzzing, code auditing, exploit chains, disclosure timelines, and the economics of unknown vulnerabilities.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-zero-day-exploits-are-found.jpg', popular: 93, Content: HowZeroDayExploitsAreFound,
+  },
+  {
+    slug: 'how-bloom-filters-work',
+    tags: ['bloom filters','data structures','hashing','probability'],
+    title: 'How Bloom Filters Work: Probabilistic Membership in a Few Bits',
+    description: 'Bit arrays, multiple hashes, false-positive math, counting and scalable variants, and where Bloom filters save databases and networks.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-bloom-filters-work.jpg', popular: 89, Content: HowBloomFiltersWork,
+  },
+  {
+    slug: 'how-elevators-are-controlled',
+    tags: ['elevators','control systems','dispatch algorithms','safety'],
+    title: 'How Elevators Are Controlled: Dispatch Algorithms and Safety Systems',
+    description: 'Destination dispatch, group control algorithms, drive systems, governors, and safety brakes behind modern high-rise elevators.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-elevators-are-controlled.jpg', popular: 85, Content: HowElevatorsAreControlled,
+  },
+  {
+    slug: 'how-java-virtual-machine-works',
+    tags: ['jvm','java','jit','garbage collection'],
+    title: 'How the Java Virtual Machine Works: Bytecode, JIT, and Garbage Collection',
+    description: 'Class loading, bytecode verification, tiered JIT compilation, escape analysis, and modern collectors like G1 and ZGC inside the JVM.',
+    category: 'Programming', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-java-virtual-machine-works.jpg', popular: 90, Content: HowJavaVirtualMachineWorks,
+  },
+  {
+    slug: 'how-mixture-of-experts-models-work',
+    tags: ['mixture of experts','sparse models','llm','scaling'],
+    title: 'How Mixture-of-Experts Models Work: Sparse Activation at Scale',
+    description: 'Routers, top-k gating, load balancing losses, expert parallelism, and why sparse activation scales models without scaling compute.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mixture-of-experts-models-work.jpg', popular: 92, Content: HowMixtureOfExpertsModelsWork,
+  },
   {
     slug: 'how-b-plus-trees-work',
     tags: ['b+ tree','database indexes','data structures','storage engines'],
