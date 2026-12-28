@@ -1,3 +1,13 @@
+import HowCompilersGenerateMachineCode from './posts/how-compilers-generate-machine-code.mdx';
+import How6gResearchWorks from './posts/how-6g-research-works.mdx';
+import HowRetrievalAugmentedGenerationWorks from './posts/how-retrieval-augmented-generation-works.mdx';
+import HowSmartwatchesMeasureHealth from './posts/how-smartwatches-measure-health.mdx';
+import HowWebPerformanceBudgetsWork from './posts/how-web-performance-budgets-work.mdx';
+import HowBotnetsWork from './posts/how-botnets-work.mdx';
+import HowInMemoryDatabasesWork from './posts/how-in-memory-databases-work.mdx';
+import HowSelfDrivingCarsPerceive from './posts/how-self-driving-cars-perceive.mdx';
+import HowGoGoroutinesChannelsWork from './posts/how-go-goroutines-channels-work.mdx';
+import HowSyntheticDataIsGenerated from './posts/how-synthetic-data-is-generated.mdx';
 import HowPacketSwitchingWorks from './posts/how-packet-switching-works.mdx';
 import HowNeuralNetworkTrainingUsesGpus from './posts/how-neural-network-training-uses-gpus.mdx';
 import HowPasskeysWebauthnWork from './posts/how-passkeys-webauthn-work.mdx';
@@ -149,6 +159,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-compilers-generate-machine-code',
+    tags: ['compilers','code generation','register allocation','instruction selection','assembly'],
+    title: 'How Compilers Generate Machine Code: Instruction Selection, Register Allocation, and Scheduling',
+    description: 'How intermediate code becomes real instructions: instruction selection, graph-coloring register allocation, spilling, scheduling, and emitting the final binary.',
+    category: 'Programming', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-compilers-generate-machine-code.jpg', popular: 85, Content: HowCompilersGenerateMachineCode,
+  },
+  {
+    slug: 'how-6g-research-works',
+    tags: ['6g','terahertz','wireless','networks','sensing'],
+    title: 'How 6G Research Works: Terahertz Links, Sensing, and the Road Beyond 5G',
+    description: 'What researchers are actually testing for 6G: terahertz spectrum, reconfigurable surfaces, integrated sensing, AI-native air interfaces, and realistic timelines.',
+    category: 'Technology', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-6g-research-works.jpg', popular: 84, Content: How6gResearchWorks,
+  },
+  {
+    slug: 'how-retrieval-augmented-generation-works',
+    tags: ['rag','embeddings','vector search','llm','retrieval'],
+    title: 'How Retrieval-Augmented Generation Works: Embeddings, Vector Search, and Grounded Answers',
+    description: 'Chunking, embeddings, vector indexes, hybrid search, reranking, and grounding: how RAG connects a language model to your documents without retraining it.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-retrieval-augmented-generation-works.jpg', popular: 95, Content: HowRetrievalAugmentedGenerationWorks,
+  },
+  {
+    slug: 'how-smartwatches-measure-health',
+    tags: ['smartwatch','heart rate','blood oxygen','sleep tracking','sensors'],
+    title: 'How Smartwatches Measure Health: Heart Rate, Blood Oxygen, Sleep, and Their Limits',
+    description: 'Photoplethysmography, ECG electrodes, accelerometers, and algorithms: what a smartwatch really measures, how accurate it is, and where it misleads.',
+    category: 'Technology', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-smartwatches-measure-health.jpg', popular: 83, Content: HowSmartwatchesMeasureHealth,
+  },
+  {
+    slug: 'how-web-performance-budgets-work',
+    tags: ['web performance','core web vitals','budgets','lighthouse','optimization'],
+    title: 'How Web Performance Budgets Work: Keeping Pages Fast as They Grow',
+    description: 'Setting limits on bytes, requests, and Core Web Vitals, enforcing them in CI, and trading features against speed before users feel the slowdown.',
+    category: 'Web Development', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-web-performance-budgets-work.jpg', popular: 82, Content: HowWebPerformanceBudgetsWork,
+  },
+  {
+    slug: 'how-botnets-work',
+    tags: ['botnet','ddos','malware','command and control','cybersecurity'],
+    title: 'How Botnets Work: Command and Control, DDoS, and Taking Them Down',
+    description: 'How infected devices are recruited and controlled, how botnets launch DDoS and spam campaigns, and how defenders sinkhole and dismantle them.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-botnets-work.jpg', popular: 81, Content: HowBotnetsWork,
+  },
+  {
+    slug: 'how-in-memory-databases-work',
+    tags: ['in-memory database','redis','ram','persistence','caching'],
+    title: 'How In-Memory Databases Work: RAM, Persistence, and the Speed Trade-Off',
+    description: 'Why keeping data in RAM is so fast, how snapshots and append-only logs survive restarts, and when memory limits make disk databases the better choice.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-in-memory-databases-work.jpg', popular: 80, Content: HowInMemoryDatabasesWork,
+  },
+  {
+    slug: 'how-self-driving-cars-perceive',
+    tags: ['self-driving','lidar','sensor fusion','computer vision','autonomous vehicles'],
+    title: 'How Self-Driving Cars Perceive: Cameras, LiDAR, Radar, and Sensor Fusion',
+    description: 'How autonomous vehicles combine cameras, LiDAR, and radar into one model of the road, predict other road users, and handle the cases sensors disagree on.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-driving-cars-perceive.jpg', popular: 79, Content: HowSelfDrivingCarsPerceive,
+  },
+  {
+    slug: 'how-go-goroutines-channels-work',
+    tags: ['go','goroutines','channels','concurrency','scheduler'],
+    title: 'How Go Goroutines and Channels Work: Lightweight Concurrency Without Threads',
+    description: 'The GMP scheduler, work stealing, channel synchronization, select, and why goroutines cost kilobytes instead of megabytes.',
+    category: 'Programming', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-go-goroutines-channels-work.jpg', popular: 78, Content: HowGoGoroutinesChannelsWork,
+  },
+  {
+    slug: 'how-synthetic-data-is-generated',
+    tags: ['synthetic data','privacy','generative models','differential privacy','machine learning'],
+    title: 'How Synthetic Data Is Generated: Mimicking Real Data Without Exposing It',
+    description: 'Statistical models, GANs, and differential privacy for creating shareable datasets, plus how fidelity and privacy leakage are measured.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-synthetic-data-is-generated.jpg', popular: 77, Content: HowSyntheticDataIsGenerated,
+  },
   {
     slug: 'how-packet-switching-works',
     tags: ['packet switching','routing','networks','queues','internet'],
