@@ -1,3 +1,13 @@
+import HowSsdGarbageCollectionAndTrimWork from './posts/how-ssd-garbage-collection-and-trim-work.mdx';
+import HowWifiSensingWorks from './posts/how-wifi-sensing-works.mdx';
+import HowTestTimeComputeScalingWorks from './posts/how-test-time-compute-scaling-works.mdx';
+import HowRetinalImplantsWork from './posts/how-retinal-implants-work.mdx';
+import HowCssAnchorPositioningWorks from './posts/how-css-anchor-positioning-works.mdx';
+import HowAdversaryInTheMiddlePhishingWorks from './posts/how-adversary-in-the-middle-phishing-works.mdx';
+import HowQuotientFiltersWork from './posts/how-quotient-filters-work.mdx';
+import HowPortCraneAutomationWorks from './posts/how-port-crane-automation-works.mdx';
+import HowElixirOtpSupervisorsWork from './posts/how-elixir-otp-supervisors-work.mdx';
+import HowMechanisticInterpretabilityWorks from './posts/how-mechanistic-interpretability-works.mdx';
 import HowSsdWearLevelingWorks from './posts/how-ssd-wear-leveling-works.mdx';
 import HowBluetoothLeAudioWorks from './posts/how-bluetooth-le-audio-works.mdx';
 import HowDiffusionLanguageModelsWork from './posts/how-diffusion-language-models-work.mdx';
@@ -239,6 +249,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-ssd-garbage-collection-and-trim-work',
+    tags: ['ssd', 'trim', 'garbage collection', 'nand flash'],
+    title: 'How SSD Garbage Collection and TRIM Work: Reclaiming Flash Without Wearing It Out',
+    description: 'Invalid pages, block erasure, write amplification and TRIM: how SSD controllers reclaim space in the background and why free space keeps a drive fast.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ssd-garbage-collection-and-trim-work.jpg', popular: 91, Content: HowSsdGarbageCollectionAndTrimWork,
+  },
+  {
+    slug: 'how-wifi-sensing-works',
+    tags: ['wifi sensing', 'csi', 'wireless', 'smart home'],
+    title: 'How Wi-Fi Sensing Works: Seeing Motion in Radio Waves',
+    description: 'Channel state information, multipath reflections and machine learning: how ordinary Wi-Fi signals detect presence, falls, breathing and gestures.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wifi-sensing-works.jpg', popular: 90, Content: HowWifiSensingWorks,
+  },
+  {
+    slug: 'how-test-time-compute-scaling-works',
+    tags: ['test-time compute', 'reasoning models', 'llm', 'inference'],
+    title: 'How Test-Time Compute Scaling Works: Thinking Longer Instead of Training Bigger',
+    description: 'Chain-of-thought, search, self-consistency and verifiers: how spending more compute at inference time makes language models reason better.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-test-time-compute-scaling-works.jpg', popular: 94, Content: HowTestTimeComputeScalingWorks,
+  },
+  {
+    slug: 'how-retinal-implants-work',
+    tags: ['retinal implants', 'bionics', 'vision', 'medical technology'],
+    title: 'How Retinal Implants Work: Turning Camera Images Into Sight',
+    description: 'Electrode arrays, phosphenes and visual processing: how retinal prostheses restore a form of vision and where the technology still falls short.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-retinal-implants-work.jpg', popular: 89, Content: HowRetinalImplantsWork,
+  },
+  {
+    slug: 'how-css-anchor-positioning-works',
+    tags: ['css', 'anchor positioning', 'popover', 'web design'],
+    title: 'How CSS Anchor Positioning Works: Tooltips and Menus Without JavaScript Math',
+    description: 'anchor-name, the anchor() function, position-area and position-try fallbacks: how CSS now tethers popovers and menus to their triggers natively.',
+    category: 'Web Development', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-anchor-positioning-works.jpg', popular: 92, Content: HowCssAnchorPositioningWorks,
+  },
+  {
+    slug: 'how-adversary-in-the-middle-phishing-works',
+    tags: ['phishing', 'aitm', 'session hijacking', 'mfa'],
+    title: 'How Adversary-in-the-Middle Phishing Works: Stealing Sessions Past MFA',
+    description: 'Reverse-proxy phishing kits relay real login pages and steal session cookies, bypassing one-time codes and push approvals. Passkeys are the defense.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-adversary-in-the-middle-phishing-works.jpg', popular: 93, Content: HowAdversaryInTheMiddlePhishingWorks,
+  },
+  {
+    slug: 'how-quotient-filters-work',
+    tags: ['quotient filters', 'probabilistic data structures', 'hashing', 'algorithms'],
+    title: 'How Quotient Filters Work: A Resizable Cousin of the Bloom Filter',
+    description: 'Quotients, remainders and metadata bits: how quotient filters answer set-membership queries, support deletion and merging, and beat Bloom filters on cache behavior.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 35, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-quotient-filters-work.jpg', popular: 88, Content: HowQuotientFiltersWork,
+  },
+  {
+    slug: 'how-port-crane-automation-works',
+    tags: ['port automation', 'cranes', 'logistics', 'robotics'],
+    title: 'How Port Crane Automation Works: Moving Containers Without a Driver in the Cab',
+    description: 'Laser positioning, sway control, OCR and remote operation: how automated ship-to-shore and yard cranes load the largest ships in the world.',
+    category: 'Technology', date: '2026-12-28', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-port-crane-automation-works.jpg', popular: 87, Content: HowPortCraneAutomationWorks,
+  },
+  {
+    slug: 'how-elixir-otp-supervisors-work',
+    tags: ['elixir', 'otp', 'supervisors', 'fault tolerance'],
+    title: 'How Elixir OTP Supervisors Work: Let It Crash, Then Restart It Right',
+    description: 'Supervision trees, restart strategies and child specs: how Elixir and OTP build fault-tolerant systems by restarting failed processes instead of preventing every failure.',
+    category: 'Programming', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-elixir-otp-supervisors-work.jpg', popular: 90, Content: HowElixirOtpSupervisorsWork,
+  },
+  {
+    slug: 'how-mechanistic-interpretability-works',
+    tags: ['mechanistic interpretability', 'neural networks', 'ai safety', 'transformers'],
+    title: 'How Mechanistic Interpretability Works: Reverse-Engineering Neural Networks',
+    description: 'Circuits, features, superposition and sparse autoencoders: how researchers open up neural networks to find the algorithms inside the weights.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mechanistic-interpretability-works.jpg', popular: 92, Content: HowMechanisticInterpretabilityWorks,
+  },
   {
     slug: 'how-ssd-wear-leveling-works',
     tags: ['ssd', 'nand flash', 'wear leveling', 'storage'],

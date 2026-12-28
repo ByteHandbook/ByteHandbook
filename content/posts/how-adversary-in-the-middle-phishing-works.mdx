@@ -1,0 +1,153 @@
+import { Callout } from '@/components/Callout';
+
+## The phishing attack that logs in as you, live
+
+Classic phishing is a forgery problem. The attacker builds a fake login page that looks like your bank, your email provider, or your company portal, lures you to it with a convincing message, and records whatever password you type. The defense, in principle, is straightforward: check the address, use a password manager that refuses to autofill on the wrong domain, and turn on multifactor authentication so a stolen password alone is not enough. For years, that combination was considered strong. A password plus a one-time code from an authenticator app was supposed to mean that even a successful phish bought the attacker little.
+
+Adversary-in-the-middle phishing, usually shortened to AiTM phishing, breaks that assumption without breaking any cryptography. Instead of showing you a static fake page, the attacker sits live between you and the real website, proxying every request and response in real time. You see the genuine site, served through the attacker infrastructure, on a domain the attacker controls. You enter your password, the proxy forwards it to the real service. The real service asks for your multifactor code, the proxy shows you that prompt, you enter the code, and the proxy forwards it within its validity window. The real service, satisfied, issues a session cookie. The proxy copies that cookie. From that moment the attacker holds an authenticated session and can act as you, often without ever needing your password again.
+
+This article explains how adversary-in-the-middle phishing works in technical detail: how the proxy operates, why one-time codes and push approvals fail against it, how session cookies become the real prize, how kits such as Evilginx and its successors industrialized the technique, what the attack looks like from the victim and defender perspectives, and which defenses actually stop it, including phishing-resistant authentication with passkeys and FIDO2 security keys, token binding, conditional access, and detection strategies. Understanding AiTM matters because it has quietly become the default phishing method against businesses, and it renders the most common security advice, turn on two-factor authentication, necessary but no longer sufficient.
+
+![Illustration of a hooded intermediary intercepting login data and session cookies between a user laptop and a bank website](/images/how-adversary-in-the-middle-phishing-works.jpg)
+
+## From static fakes to live proxies
+
+The evolution of phishing is a story of defenders raising the bar and attackers routing around it. The earliest credential phishing pages were crude copies hosted on compromised servers. Browsers added phishing filters, email gateways learned to spot bulk lures, and users were trained, imperfectly, to check the domain. Password managers added a powerful implicit check, because they bind credentials to exact domains and will not autofill on a lookalike. Then multifactor authentication spread, first by text message, then by authenticator apps generating time-based one-time passwords, then by push notifications. Each step made a harvested password less valuable, because the attacker still needed a second factor that changed every thirty seconds or required approval on a phone.
+
+Attackers responded by harvesting the second factor in real time. Early real-time phishing kits simply relayed the one-time code quickly: the fake page asked for the code, the kit submitted the credentials and code to the real site within seconds, and a bot or human operator captured the resulting session. That worked, but it was brittle. The fake page had to anticipate every screen the real service might show, including error messages, captcha challenges, device verification prompts, and localized variants. Any mismatch could tip off the victim or break the flow.
+
+The adversary-in-the-middle design removes the brittleness by removing the fake. A reverse proxy fetches the real pages from the real service and serves them to the victim, rewriting links and form actions so the conversation continues through the proxy. Whatever the real service shows, including new branding, security prompts, and risk-based challenges, is exactly what the victim sees, because it is the real content. The attacker no longer imitates the service; the attacker relays it. That single architectural change is why AiTM defeats defenses built on spotting fakes and on time-limited codes.
+
+<Callout title='The one-sentence version' tone="green">
+Adversary-in-the-middle phishing proxies the real login flow in real time, so the victim completes genuine multifactor authentication through the attacker, who steals the resulting session cookie and inherits the authenticated session.
+</Callout>
+
+## Anatomy of an AiTM attack, step by step
+
+A typical campaign begins with infrastructure. The attacker registers a domain that resembles the target or a plausible intermediary, such as a document-sharing or single sign-on lookalike, obtains a valid TLS certificate for it from a public certificate authority, and points it at a server running a phishing proxy kit. The certificate matters: the victim browser shows a padlock, because the connection to the attacker domain is genuinely encrypted. The padlock attests to encryption, not to identity, a distinction users routinely miss.
+
+Next comes the lure. It may be an email about a shared document, a voicemail notification, a payroll update, or an invoice, increasingly personalized with the victim name, role, and recent context harvested from public sources or prior breaches. The link leads to the proxy domain, sometimes through redirect chains and URL shorteners that evade email filters, and sometimes with the real brand name embedded in a subdomain so a casual glance reads correctly. Sophisticated kits add bot filtering: requests from security scanners, data center addresses, or known sandbox user agents receive a benign page, while requests that look like a real employee on a real device receive the proxied login. This cloaking frustrates automated takedown and analysis.
+
+When the victim arrives, the proxy opens its own connection to the genuine service, for example a Microsoft 365 or Google Workspace sign-in page, and relays the page. The victim enters a username and password; the proxy records them and forwards them. The genuine service evaluates the sign-in, sees a new device and an unfamiliar network, and demands multifactor authentication. That prompt is relayed to the victim, who approves the push or types the code. The proxy forwards the approval. The genuine service issues session cookies, typically including a long-lived refresh token or persistent cookie designed to keep the user signed in for days or weeks. The proxy stores a copy, then either redirects the victim to the real service, now signed in, or to a decoy document, so nothing feels wrong.
+
+The attacker then replays the stolen session cookie from their own machine. Because the cookie is a bearer token, whoever presents it is treated as the authenticated user. No password is needed, no second factor is challenged, because from the service perspective authentication already happened. The attacker can read email, search for financial threads, create inbox rules to hide replies, register their own authentication methods for persistence, and pivot to other applications that trust the same identity provider. The window of access lasts until the session expires, is revoked, or anomaly detection intervenes.
+
+## Why one-time codes and push approvals fail
+
+It is worth being precise about why common multifactor methods collapse here, because the failure is often misunderstood. A time-based one-time password proves that whoever typed it possessed the shared secret at that moment. It does not prove anything about which website the code was typed into. The code is not bound to the origin, the TLS connection, or the session. A proxy that relays the code within its thirty-second window presents exactly the same evidence as the legitimate user, because the evidence is just six digits.
+
+Push approval has the same structural weakness. The approval proves the user tapped approve on their phone. It does not prove they approved a sign-in to the genuine domain from their own browser, because the sign-in being approved is the proxy session with the real service, which the user unknowingly authorized by interacting with the relayed page. Number matching, where the user types a number shown on the sign-in screen into the authenticator app, raises the bar against blind approval fatigue attacks, but against a live proxy it adds little, because the number is relayed to the victim, who dutifully enters it. The victim is not careless in these scenarios; they are completing a genuine authentication ceremony whose endpoint has been silently substituted.
+
+Text message and voice codes are weaker still, exposed to SIM swap and interception in addition to relay. The common thread is that all of these factors are phishable: the secret or approval can be elicited from the user in one context and replayed in another. Phishing resistance requires a factor that cryptographically refuses to work in the wrong context, which is exactly what the next sections describe.
+
+<Callout title='The code is genuine and so is the problem' tone="blue">
+In an AiTM attack nothing is forged. The password is real, the multifactor code is real, and the session cookie is issued by the real service. The only false element is the domain the victim is talking to, which is why defenses based on spotting fakes or expiring codes do not stop it.
+</Callout>
+
+## Session cookies: the real prize
+
+Defenders sometimes describe AiTM as credential theft, but the session token is the more valuable asset. Modern identity providers issue cookies and tokens with lifetimes measured in hours to weeks, precisely so users are not challenged constantly. A stolen refresh token can mint new access tokens silently. If the token is not bound to a device, a network, or a cryptographic key, it works from anywhere on Earth.
+
+That portability shapes attacker behavior after the phish. Rather than logging in immediately in a noisy way, experienced operators validate the session, enumerate the mailbox and files, look for finance and executive-assistant threads, and establish persistence by adding a new authenticator, an app password where allowed, or a forwarding rule. Business email compromise follows naturally: with access to a real mailbox, the attacker can reply inside genuine threads, alter payment instructions, and pass every authentication check a recipient might apply, because the message truly comes from the compromised account.
+
+Token theft also explains why password resets alone are an incomplete incident response. Changing the password does not necessarily revoke existing sessions and refresh tokens. Effective response requires revoking sessions and tokens at the identity provider, removing attacker-added authentication methods and inbox rules, and hunting for mailbox access from unfamiliar networks. Organizations that reset the password and declare victory often discover the attacker still present days later, riding the original stolen session.
+
+## The kits that industrialized AiTM
+
+AiTM is not a bespoke technique reserved for nation states. Open-source and commercial kits turned it into a commodity. Evilginx, first released as a research tool, demonstrated a full reverse-proxy phishing framework with per-service templates called phishlets that describe how to proxy a target, which cookies to capture, and how to rewrite content. Successors and forks added cloaking, bot detection, and campaign management. Other frameworks, including Modlishka, Muraena, and a rotating cast of subscription phishing-as-a-service platforms, package the same capability with hosting, lure templates, and dashboards, sold to criminals who may have no technical skill beyond sending email.
+
+The phishing-as-a-service model matters for defenders because it compresses the time between a new defensive measure and a countermeasure. When a provider changes its login flow, kit authors update templates centrally and every subscriber benefits. When email gateways improve link scanning, kits add redirect chains, QR codes that move the lure to a phone with weaker protections, and attachment types that evade inspection. Microsoft and other identity providers have reported AiTM campaigns at large scale, including operations that targeted tens of thousands of organizations, harvesting sessions despite multifactor authentication being enabled on the accounts.
+
+The targets are predictable: identity providers first, because one session unlocks email, files, and every federated application. Microsoft 365, Google Workspace, Okta, and similar single sign-on portals dominate kit templates. Financial services, healthcare portals, and virtual private network gateways follow. Anywhere a session cookie grants broad access and multifactor authentication is phishable, the economics favor the proxy.
+
+## What the victim sees, and why it works psychologically
+
+From the victim chair, an AiTM phish is nearly indistinguishable from a legitimate sign-in. The page is the real page, pixel for pixel, including current branding and any personalized elements the service shows. The multifactor prompt behaves exactly as expected. Afterward, the victim often lands in their real mailbox or the document they expected, because the proxy redirects them into the genuine session. There is no clumsy error, no broken layout, no request for unusual information. The only tell is the domain in the address bar, and on a phone, where many lures are opened, the address bar may show a truncated host name while the user attention is on the content.
+
+The lures exploit ordinary work pressure. A shared document from a colleague, a security alert asking the user to verify activity, a payroll or benefits deadline, a voicemail from an executive: each creates a reason to sign in now and a story that explains why a sign-in is required. Attackers increasingly use compromised accounts to send lures from genuine senders inside real threads, removing even the sender anomaly. Security awareness training that teaches users to look for misspellings and generic greetings does not prepare them for a flawless page sent by a real colleague account. Training still helps, especially around verifying unexpected sign-in requests through a separate channel, but expecting users to catch a live proxy by inspection is not a strategy.
+
+## Detection: what defenders can actually observe
+
+Although the victim sees little, the identity provider and the network see more. The sign-in originates from the proxy infrastructure, so its network address, autonomous system, and geography often differ from the user history. The subsequent session replay comes from yet another address, frequently in a different country, producing the impossible-travel pattern that risk engines flag. User agent strings may mismatch between the authentication event and later token use, because the attacker browser or tooling differs from the victim device. Session cookies presented without the expected device signals, or refresh tokens used from multiple locations, are strong indicators.
+
+Email and web telemetry help earlier in the chain. Newly registered domains, lookalike host names, certificate transparency logs showing fresh certificates for brand-like names, and links that redirect through multiple hops all feed detection. Browser isolation and link rewriting can detonate the lure in a sandbox, though cloaking kits try to serve benign content to scanners. Endpoint and identity logs should be correlated: a sign-in followed within minutes by inbox rule creation, authentication method registration, mailbox search activity, or mass file download is a classic post-compromise signature.
+
+The table below contrasts classic credential phishing with the adversary-in-the-middle variant across the dimensions defenders care about.
+
+| Aspect | Classic credential phishing | Adversary-in-the-middle phishing |
+| --- | --- | --- |
+| Page shown to victim | Static copy of the real page | Real page relayed live by a proxy |
+| Password captured | Yes | Yes |
+| One-time code defeated | Only if relayed quickly by hand | Yes, relayed automatically in real time |
+| Push approval defeated | Rarely | Yes, victim approves the proxy session |
+| Session cookie stolen | Sometimes, with extra work | Yes, by design |
+| Victim experience afterward | Error or dead end is common | Redirected into the real service |
+| Password manager autofill | Blocked by domain mismatch | Blocked by domain mismatch |
+| Passkeys and security keys | Resistant | Resistant, origin-bound by design |
+| Main detection signals | Fake page, bad domain | Proxy network, token replay, impossible travel |
+
+<Callout title='Impossible travel is a symptom, not a cure' tone="amber">
+Risk engines that flag token replay from a new country catch many AiTM compromises, but only after the session is stolen and used. Detection shortens the incident; phishing-resistant authentication prevents it. Mature programs invest in both, in that order of priority.
+</Callout>
+
+## Defenses that actually stop AiTM
+
+The decisive defense is phishing-resistant multifactor authentication: passkeys and FIDO2 security keys, including platform authenticators protected by biometrics and hardware keys. These use public-key cryptography bound to the origin. During sign-in, the authenticator signs a challenge that includes the relying party identity derived from the domain. On an attacker domain, the credential simply does not exist for that origin, and the authenticator will not produce an assertion the real service accepts. There is no code to relay and no approval to proxy, because the response is valid only for the genuine site. This origin binding is the property every phishable factor lacks, and it is why identity guidance from major providers and governments now pushes passkeys and security keys, especially for administrators and high-risk users.
+
+The second layer is reducing the value and portability of stolen tokens. Token binding and proof-of-possession mechanisms tie a session to a cryptographic key held by the legitimate device, so a copied cookie fails elsewhere. Shorter session lifetimes, step-up authentication for sensitive actions such as adding authentication methods or changing payment details, and continuous access evaluation that revokes sessions when risk changes all shrink the attacker window. Conditional access policies that require a compliant or hybrid-joined device for sensitive applications mean a stolen cookie replayed from an unmanaged machine is refused even though authentication succeeded.
+
+The third layer is making the lure harder to deliver and easier to catch. Email authentication with SPF, DKIM, and DMARC reduces spoofing of your own domain, though not lookalike domains. Link protection, attachment detonation, and browser isolation raise the cost of delivery. Password managers remain valuable, because refusal to autofill is a strong signal that the domain is wrong, and users can be taught that a sign-in page where the manager stays silent deserves suspicion. For organizations, phishing-resistant authentication for everyone, enforced conditional access, and rapid session revocation playbooks matter more than ever more elaborate user training, because they remove the human inspection burden that AiTM is designed to defeat.
+
+Finally, incident response must assume session theft. When AiTM compromise is suspected, revoke refresh tokens and sessions at the identity provider, reset credentials, remove attacker-registered authentication methods, audit inbox rules and forwarding, review mailbox and file access logs, and check for persistence in federated applications. Notify affected counterparties if mail was accessed, because business email compromise may already be in motion. Speed matters: the value of a stolen session decays as detection improves, and attackers act quickly.
+
+## A worked example: the shared document that was not
+
+Consider a finance manager who receives an email, apparently from a colleague, sharing a spreadsheet about quarterly vendor payments. The message thread looks real because the colleague account was compromised last week through the same technique. The link opens a sign-in page that is, in every visible respect, the company identity provider. The manager enters a password, approves the push notification, and is redirected to a spreadsheet that looks plausible. The whole interaction takes forty seconds and raises no alarm.
+
+Behind the scenes, the proxy recorded the password, relayed the push approval, and captured the session cookie. An hour later, from a network address on another continent, the attacker replays the session, searches the mailbox for invoice and wire-transfer threads, and creates a rule that moves replies about payments to an obscure folder. Two days later, inside a genuine thread with a vendor, a message from the manager real account provides updated bank details for the next payment. The vendor, seeing a familiar address in an existing conversation, complies. The fraud surfaces only when the real vendor asks why payment is late.
+
+Now replay the scenario with defenses in place. The manager account uses a passkey, so on the proxy domain the sign-in cannot complete with the passkey, and policy forbids fallback to push approval. The attack fails at the authentication step, and the attempt is logged. Suppose instead the account still used push approval, but conditional access required a compliant device: the stolen cookie replayed from the attacker machine is denied, and the risk engine alerts on the anomalous sign-in. Suppose both failed and the session was used: token revocation, inbox-rule auditing, and a payment-change verification procedure that requires a phone call to a known number stop the money from moving. No single control is magic; the layers together convert a silent compromise into a noisy, contained event.
+
+## Where AiTM is heading
+
+Expect the technique to keep absorbing defensive improvements. Kits already handle QR-code lures that move victims to phones, adversary-in-the-browser variants that operate through malware or malicious extensions on the victim device itself, and session theft from infostealer malware that harvests cookies directly from browser storage, bypassing sign-in altogether. Identity providers are responding with token binding, device-bound credentials, and risk-based session controls, while passkey adoption steadily shrinks the population that phishable factors protect.
+
+The strategic conclusion for organizations is clear. Multifactor authentication remains essential, but the kind matters. Codes and approvals that a user can be tricked into relaying are a speed bump against a live proxy; origin-bound credentials are a wall. Pair them with device-aware conditional access, short and revocable sessions, and detection tuned for token replay, and the adversary in the middle finds there is nothing useful left to relay.
+
+## Frequently asked questions
+
+### What is adversary-in-the-middle phishing in simple terms?
+
+It is a phishing technique where the attacker proxies the real login page in real time instead of showing a fake copy. The victim signs in through the attacker, completes genuine multifactor authentication, and the attacker steals the session cookie the real service issues, gaining access as the victim.
+
+### Does two-factor authentication protect against AiTM phishing?
+
+Only phishing-resistant forms do. One-time codes from text messages or authenticator apps and push approvals can be relayed live by the proxy, so they do not stop AiTM. Passkeys and FIDO2 security keys are bound to the genuine domain by cryptography and refuse to work on the attacker site, which defeats the attack.
+
+### How can I tell if a sign-in page is an AiTM proxy?
+
+The page itself will look perfect because it is the real page. The reliable tell is the domain in the address bar, which will not exactly match the genuine service, and a password manager refusing to autofill. On phones, expand the address bar to see the full host name before entering credentials.
+
+### What should happen after a suspected AiTM compromise?
+
+Revoke sessions and refresh tokens at the identity provider, reset the password, remove any authentication methods or inbox rules the attacker added, and audit mailbox and file access. Resetting the password alone is not enough, because the stolen session may remain valid.
+
+### Why do attackers steal session cookies instead of just passwords?
+
+A session cookie is a bearer token that grants authenticated access without a password or second factor, often for days or weeks. It lets the attacker read mail, impersonate the victim in real threads, and establish persistence, which is far more valuable than a password that multifactor authentication might block.
+
+## Conclusion
+
+Adversary-in-the-middle phishing succeeds by refusing to forge anything. The page is real, the password is real, the multifactor approval is real, and the session cookie is issued by the genuine service to the attacker proxy. That architecture defeats defenses built on spotting fakes and expiring codes, and it has been industrialized by kits and phishing-as-a-service platforms into the default method for compromising business accounts.
+
+The countermeasure is equally architectural. Origin-bound, phishing-resistant authentication with passkeys and security keys removes the relayable secret entirely. Device-aware conditional access, token binding, short revocable sessions, and detection tuned for token replay reduce the value of anything still stolen. Organizations that make that transition turn the most effective phishing technique of the decade into a failed sign-in and a log entry, which is exactly where it belongs.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the account security ideas in this article:
+
+- [Password Generator](https://meridianparagon.com/password-generator) — create long, unique passwords for every account.
+- [Password Strength Checker](https://meridianparagon.com/password-strength-checker) — test how resistant a password is to guessing attacks.
+- [SSL Checker](https://meridianparagon.com/ssl-checker) — inspect a site certificate and encryption configuration.
+- [What Is Phishing](https://meridianparagon.com/blog/what-is-phishing) — a friendly introduction to how phishing attacks work.
+- [What Is Cybersecurity](https://meridianparagon.com/blog/what-is-cybersecurity) — explore the core ideas behind protecting systems and accounts.

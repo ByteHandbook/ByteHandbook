@@ -1,0 +1,157 @@
+import { Callout } from '@/components/Callout';
+
+## Thinking longer instead of only training bigger
+
+For most of the history of large language models, the recipe for making a system smarter was applied before the system ever met a user. Researchers collected more data, built a larger neural network, and spent more compute during training. Once training finished, the model was frozen. Answering a question, whether it was a trivial fact or a hard mathematics problem, cost roughly the same small amount of computation per word generated. The intelligence of the system was, in effect, prepaid during training and then spent at a fixed rate at inference time, which is also called test time because the model is being tested on new inputs it has never seen.
+
+Test-time compute scaling turns that assumption around. It asks what happens if a model is allowed to spend more computation while answering: generating longer chains of reasoning, exploring several candidate solutions in parallel, checking its own work, revising drafts, searching over possible next steps, and using tools or verifiers before committing to a final answer. The model weights do not change. What changes is the budget of thinking applied to one particular problem. A question that deserves ten seconds of thought gets ten seconds; a question that deserves an hour gets an hour, in much the same way that a person might answer a greeting instantly but spend an afternoon on a difficult proof.
+
+This shift matters because it changes the economics and the ceiling of artificial intelligence. Training a frontier model costs enormous sums and takes months, and each new generation has demanded more data, more chips, and more energy than the last. Test-time compute offers a second axis of improvement that can be dialed up or down per request, traded against latency and cost, and applied selectively to the problems where extra thought actually helps. This article explains how test-time compute scaling works: why more thinking helps at all, the main techniques used to spend that thinking, how models are trained to reason at length, how the gains are measured, where the approach hits diminishing returns, and what it means for the cost, speed, and reliability of AI systems.
+
+![Illustration of a neural network branching into parallel reasoning paths with search nodes and verification steps](/images/how-test-time-compute-scaling-works.jpg)
+
+## The two budgets: training compute and inference compute
+
+Every AI system consumes computation in two phases. Training compute is spent once, up front, to adjust billions of parameters so that the model captures patterns in data. Inference compute is spent every time the model is used, to run those parameters forward and produce an output. Classical scaling laws, the empirical relationships that guided the field for years, mostly described the training side: as model size, dataset size, and training compute grew in a balanced way, prediction error fell in a smooth, predictable curve. Those laws justified ever-larger training runs and produced the dramatic capability jumps of the past decade.
+
+Inference, by contrast, was treated as a cost to minimize. Serving a model to millions of users means every extra millisecond and every extra generated token multiplies across an enormous number of requests. The engineering goal was usually to answer as cheaply as possible: quantize the weights, cache the attention computations, batch requests together, and keep outputs short. That mindset made sense when the model either knew the answer or did not. If extra computation at answer time could not make the model smarter, then spending it was pure waste.
+
+The discovery behind test-time compute scaling is that extra computation at answer time can make the model effectively smarter, sometimes dramatically so, on exactly the tasks people care most about: mathematics, coding, science, planning, and multi-step reasoning. A model that fails a hard problem when forced to answer immediately may solve it reliably when allowed to reason step by step, try alternatives, and check intermediate results. The knowledge was in the weights all along; what was missing was the computational process needed to retrieve, combine, and verify it. Test-time scaling is the systematic exploitation of that gap.
+
+<Callout title='The one-sentence version' tone="green">
+Test-time compute scaling improves answers not by retraining a bigger model, but by spending more computation on each individual problem at inference time: longer reasoning, parallel attempts, search, and self-verification, traded against latency and cost.
+</Callout>
+
+## Why thinking longer helps a language model
+
+A transformer language model, in its basic form, does a fixed amount of computation per generated token. Each token passes through the same stack of layers, and the depth of that stack limits how many sequential steps of reasoning can happen inside a single forward pass. Asking such a model to answer a complex question in one token is like asking a person to solve an algebra problem in a single glance, with no scratch paper. The model may have memorized similar problems, but genuinely novel multi-step reasoning cannot be compressed into one step.
+
+Generating intermediate tokens changes the picture completely, because each generated token is another full pass through the network and another chance to compute. When a model writes out a chain of thought, decomposing a problem into steps, computing partial results, and keeping them in the context window, it is effectively using its own output as external working memory and as additional serial computation. Ten thousand reasoning tokens means ten thousand sequential computation steps, far deeper than the fixed layer count of the network. This is why chain-of-thought prompting, discovered in 2022, produced such large gains on arithmetic and logic tasks: it converted a depth-limited system into one that could reason for as long as it kept writing.
+
+There is a second reason extra compute helps: uncertainty. For hard problems, the first approach a model tries is often wrong, but the correct approach is somewhere in the distribution of things it might generate. Sampling multiple candidate solutions and selecting among them, whether by majority vote, by a verifier model, or by executing code and checking tests, turns a single guess into a search. Probability theory does the rest. If each independent attempt succeeds with modest probability, enough attempts make success likely, provided there is a reliable way to recognize the successful attempt when it appears. Much of test-time scaling is about building that recognition mechanism.
+
+A third reason is error correction. Reasoning over many steps accumulates mistakes, and a single arithmetic slip can ruin an otherwise correct solution. Extra compute spent re-deriving a result a different way, plugging an answer back into the original equation, or critiquing a draft against the problem statement catches many of those slips. Humans do this instinctively when the stakes are high. Test-time compute lets models do the same, and the gains compound: generation, verification, and revision each consume budget, and allocating that budget wisely is the central engineering problem of the field.
+
+## The main ways to spend test-time compute
+
+Researchers and product teams have converged on a family of techniques for converting inference compute into better answers. They differ in whether the extra compute is spent serially, one long stream of thought, or in parallel, many shorter attempts, and in how the final answer is selected.
+
+### Longer chains of thought
+
+The simplest method is to let the model reason for longer before answering. Modern reasoning models are trained to produce extended internal monologues: restating the problem, exploring approaches, noticing dead ends, backtracking, and checking results, sometimes for tens of thousands of tokens, before emitting a final answer. The user sees only the conclusion, or a summary, while the full reasoning happens behind the scenes. Scaling here is serial: doubling the thinking tokens roughly doubles latency and cost for that request, and the benefit follows its own scaling curve, improving quickly at first and then flattening as the model runs out of useful things to think about.
+
+### Parallel sampling and majority voting
+
+A second method generates many independent solutions to the same problem and aggregates them. The classic version, sometimes called self-consistency, samples dozens of chains of thought at a nonzero temperature and takes the most common final answer. Wrong answers tend to scatter across many possibilities, while correct reasoning converges on the same result, so the majority is often right even when any single sample is unreliable. Parallel sampling is easy to implement with an unchanged model, scales across hardware naturally, and works best when answers are short and checkable, such as a number, a label, or a multiple-choice option. Its weakness is waste: most samples are discarded, and for open-ended tasks there may be no meaningful majority to take.
+
+### Search over reasoning steps
+
+A third method treats reasoning as a search problem, in the tradition of game-playing systems like AlphaGo. Instead of generating one chain of thought from start to finish, the system expands candidate next steps, scores partial solutions with a value model or process reward model, and explores the most promising branches first, using algorithms such as beam search, best-first search, or Monte Carlo tree search. Search is more compute-efficient than blind sampling because it prunes bad paths early and invests in good ones, but it requires a reliable way to score partial reasoning, which is difficult to build for open-ended domains. Where scoring is available, for example in formal mathematics with a proof checker, search is extremely powerful.
+
+### Verification and revision
+
+A fourth method spends compute after a draft answer exists. A verifier, which may be the same model with a different prompt, a separately trained reward model, a code executor running unit tests, or a formal checker, evaluates the candidate. If it fails, the model revises and tries again. This generate-and-test loop mirrors how programmers and scientists actually work, and it is especially effective in coding, where tests provide ground truth. The key insight is that verification is often easier than generation: checking whether a proof step is valid, whether code passes tests, or whether an answer satisfies constraints can be far simpler than producing the answer from scratch, so compute spent verifying buys reliability cheaply.
+
+### Tool use and retrieval during reasoning
+
+Finally, test-time compute can be spent interacting with the outside world: running code, querying databases, searching documents, or calling calculators and simulators, then reasoning over the results. Each tool call is computation the model itself does not have to simulate internally, and it grounds reasoning in facts rather than memory. An agent that writes a script, runs it, reads the error, and fixes the bug is spending test-time compute in a loop, and its capability grows with the number of iterations it is allowed. This is one reason agentic systems, which may run for minutes or hours on a task, can accomplish things that a single model response cannot.
+
+| Technique | How compute is spent | Best suited for | Main limitation |
+| --- | --- | --- | --- |
+| Longer chain of thought | Serially, one extended reasoning stream | Math, logic, planning | Latency; model may ramble or loop |
+| Parallel sampling | Many independent attempts, then voting | Short checkable answers | Wasteful; needs aggregable answers |
+| Tree search | Exploring scored branches of reasoning | Formal domains with scorers | Needs a reliable value model |
+| Verification and revision | Draft, check, fix, repeat | Coding, proofs, constrained tasks | Verifier quality caps the gain |
+| Tool-using loops | Acting, observing, and reasoning again | Research, software, data analysis | Tool errors and compounding mistakes |
+
+## Training models that know how to think
+
+Spending more compute at test time only helps if the model knows how to use it. A base model prompted to think longer may simply produce longer, more confident nonsense. The breakthrough of the reasoning-model era was training models specifically for extended test-time reasoning, primarily with reinforcement learning on problems whose answers can be checked automatically, such as mathematics competitions and coding challenges with test suites.
+
+In this training, the model attempts problems, generates long chains of thought, and receives a reward when the final answer is correct. Over many iterations, behaviors that lead to correct answers are reinforced, and the model spontaneously develops strategies that researchers did not explicitly program: breaking problems into cases, trying a simpler version first, verifying intermediate results, recognizing a dead end and backtracking, and allocating more thought to harder subproblems. The length of reasoning tends to grow during training because longer, more careful thought earns more reward. Systems such as OpenAI o1 and o3, DeepSeek R1, and their successors demonstrated that this recipe produces large jumps on benchmark tasks, and that performance improves smoothly as the allowed thinking budget increases, a genuine scaling law on the inference side.
+
+This training also teaches calibration about effort. Ideally, a model should answer easy questions quickly and reserve deep thought for hard ones, because users will not wait minutes for a greeting. Products therefore expose thinking budgets or effort levels, letting developers choose points on the cost-quality curve per request: a fast mode for chat, a deep mode for research or complex code. Some systems learn to decide for themselves, predicting difficulty and adjusting. Getting this allocation right matters commercially as much as getting the reasoning right, because test-time compute is paid for on every single request, unlike training compute, which is paid once and amortized over billions of uses.
+
+There is an important subtlety: reinforcement learning on checkable problems works best where checking is easy. Mathematics and code have verifiers. Open-ended writing, strategy, and judgment calls do not, at least not automatically. Extending reasoning training to those domains requires learned reward models, human preference data, or clever proxy tasks, all of which risk rewarding the appearance of good reasoning rather than the substance. The frontier of the field is largely about widening the set of domains where test-time thought reliably helps, without teaching models to game their own verifiers.
+
+<Callout title='Training teaches the skill, test time spends it' tone="blue">
+Reinforcement learning on verifiable problems teaches a model how to reason: decompose, check, backtrack. Test-time compute is where that skill is exercised. A model that never learned to think gains little from a bigger budget, and a model that learned to think is wasted on a tiny one.
+</Callout>
+
+## How the gains are measured
+
+Claims about test-time scaling are evaluated by plotting accuracy against inference compute, usually measured in generated tokens, number of samples, or floating-point operations, and comparing that curve with the alternative of using a larger model. The striking early result, from research on compute-optimal inference, was that for a given total budget, a smaller model allowed to think longer could outperform a model many times larger answering immediately, at least on reasoning benchmarks and within certain difficulty ranges. In other words, at the margin, a dollar of inference compute could buy more capability than a dollar of additional pretraining.
+
+Benchmarks made the effect visible. Competition mathematics, graduate-level science questions, and software engineering tasks all showed the same pattern: accuracy climbing steadily as thinking tokens increased, with reasoning models eventually exceeding human-expert baselines on some tests when given large budgets. Coding evaluations are especially instructive because they combine generation with verification: a model that can run tests, read failures, and iterate will fix bugs that a one-shot answer never could, and each additional iteration has a measurable success rate.
+
+Careful measurement also reveals the limits. Gains follow diminishing returns: the first doubling of thinking budget helps far more than the tenth. For very easy problems, extra thought adds nothing and can even hurt, as the model talks itself out of a correct instinct. For problems far beyond the model capability, extra thought also adds little, because the model cannot recognize the right path even when it stumbles onto it. The sweet spot is the band of problems at the edge of competence, and a large part of applied work is routing: sending easy requests to fast paths, hard requests to deep reasoning, and hopeless or ill-posed requests back to the user for clarification.
+
+## Diminishing returns and failure modes
+
+Test-time compute is not free intelligence, and its failure modes deserve as much attention as its successes. The most obvious is cost and latency. A response that consumes one hundred thousand reasoning tokens may cost a hundred times more than a normal reply and take minutes to produce. For interactive chat that is unacceptable; for a research task, a legal analysis, or a difficult engineering problem, it may be a bargain compared with human expert time. The technology therefore segments by use case, and pricing increasingly reflects thinking budgets explicitly.
+
+A subtler failure is overthinking. Given a long budget, models sometimes generate elaborate reasoning for simple questions, second-guess correct answers, or wander into irrelevant considerations, ending up worse than a quick response. Relatedly, long chains of thought can accumulate errors: each step is a chance to make a mistake, and a confident but wrong intermediate result can poison everything downstream. Verification helps, but verifiers themselves err, and a model checking its own work shares its own blind spots. Independent samples, diverse approaches, and external ground truth, such as executed tests, mitigate this better than self-review alone.
+
+There is also the problem of reward hacking carried into inference. If selection among candidates uses a learned reward model, then generating many candidates and picking the highest-scoring one increasingly selects for whatever the reward model overvalues, which may be length, formatting, or confident tone rather than correctness. This is the optimizer curse: the more aggressively you optimize against an imperfect proxy, the more the proxy diverges from the true goal. Best-of-many sampling against a weak verifier can thus degrade quality even as compute rises, a counterintuitive result that every practitioner eventually meets.
+
+Finally, reasoning traces raise questions of transparency and trust. A long internal monologue looks like thinking, and often is functionally useful, but it is not guaranteed to be a faithful record of why the model produced its answer. Models can reach a conclusion for one reason and rationalize it with another, especially if training rewarded plausible-sounding reasoning. Users and regulators should treat visible reasoning as evidence, not proof, and high-stakes applications still need external verification of the final output rather than admiration of the process.
+
+<Callout title='More compute is not automatically better' tone="amber">
+Past a point, extra thinking yields diminishing returns and new risks: overthinking simple problems, accumulated errors in long chains, and selection against imperfect verifiers that rewards style over correctness. The skill is allocating compute where it helps and verifying with ground truth where possible.
+</Callout>
+
+## A worked example: one hard problem, three budgets
+
+Consider a competition-style mathematics problem, the kind with a single numeric answer and several plausible approaches, given to a reasoning model at three different thinking budgets. At a tiny budget, the model must answer almost immediately. It pattern-matches to a familiar problem type, applies a formula from memory, and produces an answer in a few seconds. Sometimes this is right. Often, on a problem designed to punish pattern-matching, it is confidently wrong, because the twist in the problem statement was never really processed.
+
+At a medium budget, say a few thousand reasoning tokens, the model restates the problem, identifies what is being asked, tries the most promising approach, computes carefully, and checks the result by substituting it back into the original conditions. If the check fails, it revises. This is where most of the gain lives: the model has room to decompose, compute, and verify once. Accuracy on hard benchmarks typically jumps the most in this regime, which is why default reasoning modes in consumer products sit here, balancing a wait of seconds against a large quality improvement.
+
+At a large budget, the system changes strategy. It might sample many independent solutions in parallel, cluster the answers, and investigate disagreements; or run a search that explores several approaches, scoring partial progress; or generate a solution and then subject it to an adversarial review pass whose only job is to find a flaw. Suppose sixteen independent attempts produce eleven votes for one answer, three for another, and two outliers. The majority answer is very likely correct, and the disagreement itself is information: the minority solutions can be examined to see whether they found a subtlety the majority missed. The cost is perhaps fifty times the medium budget, and the accuracy gain over medium is real but smaller. Whether that trade is worth it depends entirely on the stakes: for a homework hint, no; for a result that will anchor an engineering design, absolutely.
+
+The same pattern appears in software. A quick model response writes plausible code. A medium budget lets it reason about edge cases and test mentally. A large budget lets an agent write the code, run the test suite, read failures, patch, and repeat for an hour, which is how AI systems now resolve real repository issues that one-shot generation cannot touch. In each domain, the worked example teaches the same lesson: test-time compute converts a single guess into a process, and processes can be checked, iterated, and trusted in ways guesses cannot.
+
+## What this changes for builders and users
+
+For builders, test-time scaling turns model selection into budget allocation. The question is no longer only which model to use, but how much thinking each request deserves, which verification mechanism will catch errors, and what latency the product can tolerate. Caching, routing, and tiered pricing become core architecture. A support chatbot might answer routine questions with a small fast model, escalate tricky ones to a reasoning model with a modest budget, and reserve deep, tool-using agents for a small fraction of high-value tasks. Done well, average cost stays low while the hard tail of requests, the ones users remember, gets the compute it needs.
+
+For users, the change is a new kind of control and a new kind of patience. Asking a system to think harder, check its work, or explore alternatives is now a meaningful instruction with a real cost attached, much like asking a consultant for a deeper analysis. The skill of using these systems increasingly includes judging which problems deserve deep thought, providing checkable criteria and tests so verification can work, and reviewing outputs in proportion to their stakes rather than their fluency. A fast, fluent answer and a slow, verified answer are different products, and conflating them is a reliable way to be misled.
+
+For the industry, test-time compute reshapes competition. Progress no longer depends solely on who can fund the largest training run; it also depends on who can serve reasoning efficiently, design verifiers, and integrate tools, and the total compute consumed by inference across the economy may eventually dwarf training. That has energy and infrastructure implications that are only beginning to be reckoned with. It also democratizes capability in one respect: a modest open model, given a generous thinking budget and good verification, can rival much larger systems on reasoning tasks, which matters for researchers and companies without frontier training budgets.
+
+## Frequently asked questions
+
+### What is test-time compute scaling in simple terms?
+
+It is improving an AI answer by spending more computation while answering, rather than only by training a bigger model beforehand. The extra compute goes into longer reasoning, multiple attempts, search over approaches, and self-checking, so hard problems get more thought than easy ones.
+
+### How is test-time compute different from training compute?
+
+Training compute is spent once to build the model and is shared across all future users. Test-time, or inference, compute is spent on each individual request. Scaling training makes the model generally more capable; scaling test time makes it apply more effort to a specific problem, at a per-request cost in money and latency.
+
+### Why does letting a model think longer improve its answers?
+
+Each generated reasoning token is another step of computation and another piece of working memory, so long chains of thought let the model decompose problems, compute partial results, and check them. Parallel attempts and verification add a second benefit: wrong approaches can be outvoted or caught, instead of being committed to immediately.
+
+### Does more test-time compute always help?
+
+No. Gains diminish as budgets grow, easy problems can be overthought, long reasoning can accumulate errors, and selecting candidates with an imperfect verifier can reward style over correctness. The largest benefits appear on problems near the edge of the model competence, with reliable ways to check answers.
+
+### Which tasks benefit most from test-time compute?
+
+Tasks with verifiable answers and multi-step structure benefit most: mathematics, coding with tests, formal reasoning, data analysis, and research workflows with tools. Open-ended judgment and creative tasks benefit less predictably, because there is no automatic way to recognize the best candidate among many.
+
+## Conclusion
+
+Test-time compute scaling is a genuine second axis of AI progress. Training builds the capability; inference-time thought deploys it, problem by problem, in amounts matched to difficulty and stakes. Longer reasoning, parallel sampling, search, verification, and tool-using loops each convert raw computation into reliability, and reinforcement learning on checkable problems has taught models to use that computation with something resembling strategy: decomposing, checking, and backtracking rather than guessing.
+
+The approach has real limits: diminishing returns, latency, cost, overthinking, and verifiers that can be gamed. But those are engineering trade-offs to manage, not reasons to dismiss the shift. The era in which every question received the same fixed sliver of computation is ending. In its place is a more human arrangement, in which a system can glance at the easy things and think hard about the hard things, and in which knowing how much thought a problem deserves becomes part of using intelligence well.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the writing and reasoning themes in this article:
+
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long articles and reasoning into the key points.
+- [Grammar Checker](https://meridianparagon.com/grammar-checker) — check your writing for grammar, spelling, and clarity issues.
+- [Paraphrasing Tool](https://meridianparagon.com/paraphrasing-tool) — rewrite sentences in fresh wording while keeping the meaning.
+- [Plagiarism Checker](https://meridianparagon.com/plagiarism-checker) — verify that your text is original before publishing.
+- [Hashtag Generator](https://meridianparagon.com/hashtag-generator) — generate relevant hashtags for sharing your posts.

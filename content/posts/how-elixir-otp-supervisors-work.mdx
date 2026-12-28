@@ -1,0 +1,269 @@
+import { Callout } from '@/components/Callout';
+
+## Building systems that heal themselves instead of falling over
+
+Most software is written as if failure were an embarrassment to be prevented at all costs. Developers wrap risky code in defensive checks, catch every exception they can imagine, retry operations in tangled loops, and still discover in production that the one failure they did not anticipate has taken down a process, corrupted shared state, or left a service in a half-alive condition that neither works nor cleanly restarts. The Elixir programming language, built on the Erlang virtual machine known as the BEAM, starts from the opposite assumption. Failure is normal. Hardware fails, networks partition, downstream services time out, inputs arrive malformed, and bugs exist in every sufficiently large program. The interesting question is not how to prevent every failure, but how to structure a system so that failures stay small, visible, and recoverable.
+
+That structure, in Elixir and Erlang, is the supervision tree, and its central building block is the supervisor. A supervisor is a process whose only job is to start, monitor, and restart other processes according to a declared strategy. Worker processes do the actual work: handling connections, processing jobs, maintaining caches, talking to databases. Supervisors watch them. When a worker crashes, the supervisor notices immediately, because the BEAM links processes together and delivers exit signals reliably, and it restarts the worker into a clean, known state. The rest of the system keeps running. A failure that would have been an outage becomes a brief, local restart, often measured in microseconds or milliseconds, and frequently invisible to users.
+
+This article explains how Elixir OTP supervisors work in depth. OTP, the Open Telecom Platform, is the set of libraries and design principles that came out of decades of building telephone switches at Ericsson, systems that were expected to run for years with almost no downtime while handling millions of concurrent calls. We will look at why the let-it-crash philosophy works, what a supervisor actually is under the hood, how child specifications describe the processes under supervision, how restart strategies such as one-for-one and one-for-all decide what gets restarted, how restart types and intensity limits prevent restart loops, and how supervision trees compose into whole applications. Along the way we will build a small worked example with real code, examine common patterns such as DynamicSupervisor and Registry, and finish with the mistakes that most often undermine an otherwise sound supervision design.
+
+![Illustration of an Elixir OTP supervision tree with a supervisor node branching to worker processes, one restarting](/images/how-elixir-otp-supervisors-work.jpg)
+
+## The philosophy: let it crash, but crash in isolation
+
+The phrase let it crash is often misunderstood as carelessness, as if Elixir programmers simply ignore errors. The reality is nearly the opposite. Let it crash means that when a process encounters a situation it was not designed to handle, it should fail fast and completely rather than continue in a corrupted or uncertain state, and that the system around it should be designed to recover from that failure automatically. Defensive programming tries to anticipate every error at every call site. Supervision instead separates two concerns: workers handle the cases they understand, and supervisors handle the recovery when workers meet cases they do not.
+
+This works because of three properties of the BEAM. First, processes are extremely cheap and fully isolated. An Elixir process is not an operating system thread; it is a lightweight unit of concurrency with its own heap and mailbox, and a single machine can run hundreds of thousands or even millions of them. Processes share no memory, so one process cannot corrupt the state of another. When a process dies, its memory is reclaimed entirely, which means a restarted process begins with genuinely clean state rather than the possibly poisoned remnants of its predecessor. Second, processes communicate only by message passing, so the failure of one process does not leave locks held or shared structures half-updated. Third, processes can be linked and monitored, so failure is observable: when a linked process exits, the processes linked to it receive an exit signal immediately and can react.
+
+Contrast this with a typical threaded application sharing mutable memory. A crash there often leaves the whole program in doubt. Which locks were held? Which data structures were mid-update? The only safe recovery is frequently to restart the entire application, which is why so many systems are supervised from the outside by tools such as systemd, Kubernetes, or a process manager that restarts the whole program. Elixir moves that supervision inside the application and makes it fine-grained. Instead of one supervisor restarting one monolith, a tree of supervisors restarts individual workers, subsystems, or connection handlers, each at exactly the scope of the failure. The external supervisor still exists as a last resort, but most failures never reach it.
+
+There is an important nuance. Let it crash applies to unexpected errors, the bugs and impossible states that defensive code handles badly. Expected errors, such as a user submitting invalid input, a file not existing, or a remote service returning a normal error response, should still be handled explicitly with return values like \{:error, reason\} tuples and pattern matching. Crashing on every routine error would waste restarts, lose in-flight work unnecessarily, and make logs useless. Good Elixir design distinguishes the two carefully: handle what you expect, crash on what you do not, and let supervision provide the safety net that makes the second choice safe.
+
+<Callout title='The one-sentence version' tone="green">
+An OTP supervisor is a process that starts and monitors worker processes and restarts them into a clean state when they crash, so failures stay local and recovery is automatic instead of taking down the whole system.
+</Callout>
+
+## What a supervisor actually is
+
+A supervisor is itself a process, running a loop provided by the OTP library, whose state consists mainly of the list of its children and the strategy for restarting them. You do not write that loop yourself. You write a module that declares which children to supervise and which strategy to use, and OTP handles the monitoring, the exit signals, the restarts, and the shutdown ordering. This is the essence of OTP behaviours: reusable process patterns where the library supplies the machinery and your module supplies the callbacks and configuration.
+
+When a supervisor starts, it starts its children one at a time, in the order they are listed. Each child is started by calling a start function, typically start_link, which spawns the child process and links it to the supervisor. The link is the crucial mechanism. In the BEAM, when two processes are linked and one exits with a reason other than normal, the other receives an exit signal and, by default, exits with the same reason. Supervisors trap exits, which converts those signals into messages instead, allowing the supervisor to notice the death, decide what to restart, and carry on. Workers, by contrast, usually do not trap exits, so if their supervisor dies, they die too, which is exactly what you want during shutdown: the tree collapses in an orderly way rather than leaving orphaned processes behind.
+
+Shutdown is the mirror image of startup. When a supervisor is told to terminate, it terminates its children in reverse start order, giving each child a chance to clean up. Each child specification can declare a shutdown timeout: how long the supervisor waits for the child to exit gracefully before killing it forcibly. For most workers the default of five seconds is plenty. For children that are themselves supervisors, the timeout is typically infinity, because a supervisor needs time to shut down its own subtree. This ordered startup and shutdown is one of the quiet superpowers of supervision trees. Dependencies start before the things that depend on them, and stop after them, without anyone writing fragile orchestration code.
+
+Supervisors also give you introspection for free. Because the supervisor knows its children, tools can ask it to list them, and observation tools can render the whole tree of a running system. When something goes wrong at three in the morning, being able to see the actual process tree, which workers exist, which are restarting, and how often, is enormously more useful than guessing from log lines. The supervision tree is simultaneously the recovery mechanism, the startup order, the shutdown order, and a map of the architecture.
+
+## Child specifications: describing the processes under supervision
+
+A supervisor does not hard-code its children. It receives a list of child specifications, each of which is a map describing how to start one child, how to restart it, and how to shut it down. In modern Elixir, the most common way to produce a child specification is simply to list a module name or a tuple of module and argument, and let that module generate its own specification through the child_spec/1 function that behaviours such as GenServer provide automatically.
+
+A full child specification contains several fields. The id uniquely identifies the child within its supervisor. The start field is a tuple of module, function, and arguments that the supervisor calls to start the child, and that function must return \{:ok, pid\} on success. The restart field declares the restart type, discussed below. The shutdown field sets the graceful shutdown timeout. The type field distinguishes workers from supervisors, which affects shutdown defaults. Writing specifications by hand is occasionally necessary, but in everyday code you mostly rely on the defaults that GenServer, Agent, Task, and Supervisor itself generate, overriding only what you need.
+
+```elixir
+defmodule MyApp.Application do
+  use Application
+
+  @impl true
+  def start(_type, _args) do
+    children = [
+      MyApp.Repo,
+      {Phoenix.PubSub, name: MyApp.PubSub},
+      {MyApp.Cache, max_size: 10_000},
+      MyAppWeb.Endpoint
+    ]
+
+    opts = [strategy: :one_for_one, name: MyApp.Supervisor]
+    Supervisor.start_link(children, opts)
+  end
+end
+```
+
+This is the top of almost every Elixir application. The application module lists its top-level children, a database connection pool, a publish-subscribe system, a cache, and the web endpoint, and starts them under a supervisor named MyApp.Supervisor with the one-for-one strategy. Note the ordering: the repository starts before the endpoint that will query it, and on shutdown the endpoint stops before the repository closes its connections. Note also that each entry is either a module or a module with options, which Elixir expands into a full child specification by calling child_spec/1 on that module. The code stays declarative. You describe what should be running, and the supervisor makes it so, at startup and after every failure.
+
+Child specifications also explain a common point of confusion: a supervisor can only supervise processes that it starts. If you start a GenServer somewhere in your code with start_link outside a supervisor, it is linked to whatever process started it, often a request handler that will exit normally and take nothing with it, or worse, crash and propagate the exit. The discipline of OTP is that long-lived processes belong in the supervision tree, started by a supervisor, so that their lifecycle is managed. Short-lived work belongs in tasks, ideally also supervised, rather than in ad hoc spawned processes that nobody monitors.
+
+## Restart strategies: deciding what comes back
+
+When a child terminates, the supervisor consults its restart strategy to decide which children to restart. Elixir provides three strategies for static supervisors, and choosing among them is really a statement about how your children depend on one another.
+
+The default and most common strategy is one_for_one: only the crashed child is restarted, and its siblings are untouched. This is correct when children are independent, which is the case for most top-level children. If the cache crashes, there is no reason to restart the database pool or the web endpoint. One-for-one keeps the blast radius of a failure as small as possible, and it should be your default unless you have a specific reason to choose otherwise.
+
+The second strategy is one_for_all: when any child terminates, all children are terminated and restarted. This suits groups of processes that are so tightly coupled that none of them can meaningfully continue if one dies. A classic example is a set of processes that share a coordinated state machine, where restarting one alone would leave it inconsistent with the survivors. One-for-all trades availability for consistency: the whole group returns to a known starting point together.
+
+The third strategy is rest_for_one: when a child terminates, that child and every child started after it are terminated and restarted, while children started before it keep running. This matches a dependency chain. If process B depends on process A, and C depends on B, then losing A invalidates B and C, but losing C invalidates nothing else. Rest-for-one captures exactly that asymmetry, provided you list the children in dependency order, which you should be doing anyway for startup and shutdown.
+
+| Strategy | What restarts when a child crashes | Best suited for |
+| --- | --- | --- |
+| one_for_one | Only the crashed child | Independent children, the default choice |
+| one_for_all | Every child of the supervisor | Tightly coupled groups that must reset together |
+| rest_for_one | The crashed child and those started after it | Dependency chains listed in start order |
+
+The strategies are deliberately simple. OTP does not offer conditional or partial restart logic, because experience showed that simple, predictable strategies composed in a tree are easier to reason about than clever ones. If a group of processes needs one-for-all behavior while the rest of the system needs one-for-one, you do not need a smarter supervisor. You need two supervisors: a nested supervisor with the one-for-all strategy for the coupled group, itself a child of a one-for-one supervisor alongside everything else. The tree structure expresses the failure domains of your architecture. Designing a supervision tree is, in large part, deciding which things should fail and recover together and which should not.
+
+## Restart types and intensity: when not to restart
+
+The strategy decides which children restart. The restart type, declared per child, decides whether a particular child restarts at all. There are three types. A permanent child is always restarted, whatever the exit reason, even if it exits normally. This is the default for GenServers and is right for services that should simply always be running. A transient child is restarted only if it exits abnormally, that is, with a reason other than normal, shutdown, or a shutdown tuple. Transient suits workers that may legitimately finish their job and stop, such as a process handling one unit of work, but should be restarted if they crash mid-task. A temporary child is never restarted, even on abnormal exit. Temporary is the default for tasks and for dynamically started children whose caller will decide what to do about a failure.
+
+Just as important is restart intensity, the supervisor-level limit that prevents infinite restart loops. By default, a supervisor allows at most three restarts within five seconds. If a child crashes, restarts, and crashes again repeatedly, perhaps because of a bad configuration, a missing file, or a deterministic bug triggered by persisted state, the supervisor eventually gives up: it terminates all its children and exits itself, escalating the failure to its own supervisor. This escalation is a feature, not a defeat. A process that cannot stay up is telling you something is fundamentally wrong, and endlessly restarting it would burn resources, flood logs, and possibly hammer a downstream service. Escalation widens the restart scope one level at a time, resetting more state at each level, until either the system recovers or the top supervisor exits and the application stops, where an external supervisor can restart the whole thing or alert a human.
+
+Tuning intensity is a judgment call. The default of three restarts in five seconds is conservative and appropriate for most services. Children that depend on external resources that may be briefly unavailable might justify a slightly higher tolerance, but raising intensity to mask a crashing bug is a classic anti-pattern. If a worker crashes on startup every time, no intensity setting will save it; the fix is in the worker or its configuration. Conversely, some legitimate workloads, such as a supervisor managing many short-lived connection processes, may see bursts of failures that are individually harmless, and there a higher intensity, or a different structure such as a DynamicSupervisor, is the right answer. The principle is that intensity should reflect how much failure you consider normal for that part of the system.
+
+<Callout title='Escalation is a feature' tone="blue">
+When a supervisor exhausts its restart intensity and gives up, it is not failing at its job. It is reporting that local recovery is not working and handing the problem to a wider scope, which resets more state. Well-designed trees use this escalation deliberately.
+</Callout>
+
+## Supervision trees: composing failure domains
+
+A single supervisor with a handful of children is useful. A tree of supervisors is transformative. Each supervisor is a child of another supervisor, up to the root supervisor of the application, and each level defines a failure domain. A crashed connection handler restarts alone. A crashed subsystem restarts as a group. A persistently failing subsystem escalates to its parent, which may restart it entirely, and so on. At every level, the recovery scope matches the severity of the failure, and the rest of the system is disturbed as little as possible.
+
+Consider a chat application. The root supervisor starts the database pool, the publish-subscribe system, a DynamicSupervisor for room processes, and the web endpoint, all one-for-one. Each chat room is a GenServer holding the room state and its recent messages, started dynamically when the first user joins. If one room process crashes, perhaps because of a malformed message that triggers a bug, only that room restarts; its state is rebuilt from the database, its users reconnect, and the other ten thousand rooms never notice. If the room supervisor itself somehow fails, the root supervisor restarts it, and rooms are recreated on demand. The failure domains mirror the product structure, which is exactly what you want.
+
+This compositional quality also shapes how you think about state. Because any process can restart at any time, state held only in a process memory must be either reconstructible or disposable. Caches are fine, because they can be rebuilt. Session state that exists nowhere else is dangerous, because a restart loses it. OTP design pushes you to keep authoritative state in durable storage, derive in-memory state from it on startup, and treat process memory as a performance optimization rather than a vault. Systems built this way are not only crash-resilient; they are easier to deploy, because restarting processes is a normal event rather than a catastrophe, and easier to scale, because state placement decisions have already been made explicit.
+
+It is worth emphasizing that supervisors themselves are simple and therefore reliable. A supervisor runs well-tested library code, holds little state, and does no application work. The probability of a supervisor itself crashing is low, and when it does, its parent restarts it and it restarts its children. This is the classic OTP pattern of separating the reliable control plane from the fallible data plane: workers may be buggy, but the machinery that recovers them is small, stable, and shared by every Elixir system on earth.
+
+## DynamicSupervisor: children that come and go
+
+Static supervisors start a fixed set of children known at boot. Many systems, however, need children created at runtime in response to events: a process per user session, per chat room, per game, per device connection, per job. For this, OTP provides DynamicSupervisor, which starts with no children and accepts requests to start new ones at any time, each from a child specification supplied by the caller.
+
+```elixir
+defmodule MyApp.RoomSupervisor do
+  use DynamicSupervisor
+
+  def start_link(init_arg) do
+    DynamicSupervisor.start_link(__MODULE__, init_arg, name: __MODULE__)
+  end
+
+  @impl true
+  def init(_init_arg) do
+    DynamicSupervisor.init(strategy: :one_for_one)
+  end
+
+  def start_room(room_id) do
+    spec = {MyApp.Room, room_id: room_id}
+    DynamicSupervisor.start_child(__MODULE__, spec)
+  end
+end
+```
+
+DynamicSupervisor supports only the one_for_one strategy, which makes sense: dynamically created children are typically independent instances of the same kind of thing, and restarting one should never disturb the others. Children of a DynamicSupervisor are usually temporary or transient, because when a session ends normally, nobody wants it resurrected. The supervisor still provides the essential guarantees: children are monitored, abnormal exits are handled according to their restart type, intensity limits protect against a child that crashes in a tight loop, and shutdown terminates all current children in an orderly fashion.
+
+DynamicSupervisor pairs naturally with Registry, Elixir built-in process registry, which maps names to process identifiers. A room process registers itself under its room id, and other code looks it up by that name rather than tracking pids manually. When the room restarts after a crash, it re-registers under the same name, and callers find the new process transparently. The combination of DynamicSupervisor for lifecycle and Registry for naming is the standard foundation for per-entity processes in Elixir, and it scales to very large numbers of entities because each process is cheap and the registry is built for concurrent access.
+
+A related pattern is the Task.Supervisor, a specialized supervisor for running short-lived asynchronous tasks under supervision. Instead of spawning bare tasks that might fail silently or take their caller down with them, you run them under a Task.Supervisor, which monitors them, logs failures, and can be configured with concurrency limits. Background jobs, parallel fan-out requests, and fire-and-forget side effects all belong under a task supervisor rather than in unsupervised spawns.
+
+
+## A worked example: a supervised counter service
+
+Theory is easier to trust after seeing the machinery move. Let us build a small but complete example: a counter service that maintains a count, persists it so restarts do not lose data, and deliberately crashes on a particular input so we can watch supervision recover it. The worker is a GenServer. On startup it loads its count from a simple store, here represented by a file or a database call. It handles increment requests, and it has a bug, or a deliberate trap, that raises when it receives a poison message.
+
+```elixir
+defmodule MyApp.Counter do
+  use GenServer
+
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+  end
+
+  def increment, do: GenServer.call(__MODULE__, :increment)
+  def value, do: GenServer.call(__MODULE__, :value)
+
+  @impl true
+  def init(_opts) do
+    count = MyApp.Store.load_count()
+    {:ok, %{count: count}}
+  end
+
+  @impl true
+  def handle_call(:increment, _from, state) do
+    new_count = state.count + 1
+    MyApp.Store.save_count(new_count)
+    {:reply, new_count, %{state | count: new_count}}
+  end
+
+  def handle_call(:value, _from, state) do
+    {:reply, state.count, state}
+  end
+
+  @impl true
+  def handle_cast(:poison, _state) do
+    raise "simulated crash"
+  end
+end
+```
+
+Now place the counter under a supervisor alongside a couple of siblings, using the one-for-one strategy. In a real application this supervisor would be one branch of the tree; here it stands alone for clarity.
+
+```elixir
+children = [
+  MyApp.Store,
+  MyApp.Counter,
+  MyApp.MetricsReporter
+]
+
+{:ok, _pid} =
+  Supervisor.start_link(children, strategy: :one_for_one, name: MyApp.CounterSupervisor)
+```
+
+With the system running, increment the counter a few times, then send the poison cast. The Counter process raises, logs a crash report showing the exception and the last message, and exits. The supervisor, which is linked to it and trapping exits, receives the exit signal, consults its strategy and the child restart type, permanent by default, and starts a fresh Counter process. The new process runs init, reloads the persisted count, registers under the same name, and begins answering calls. The Store and MetricsReporter processes are never touched. From a caller perspective, there may be a brief window where a call fails because the name is momentarily unregistered, which callers that care can handle with a retry, but the service as a whole has healed itself without human intervention.
+
+Now vary the experiment. Send the poison message four times in quick succession. Each crash triggers a restart, and after the fourth restart within five seconds, the supervisor exceeds its default intensity of three restarts in five seconds. It gives up, terminates the Store and MetricsReporter as well, and exits. If this supervisor were itself a child of the root supervisor, the root would restart the whole branch, resetting everything in it. If the poison message were somehow being replayed from a queue on every startup, the branch would crash-loop, escalate further, and eventually the application would stop, which is the correct outcome: a system that cannot make progress should fail loudly and visibly rather than spin silently. In practice, you would then fix the bug or quarantine the poison message, because supervision buys resilience against transient and isolated failures, not immunity from deterministic ones.
+
+The example also shows why state discipline matters. Because the counter persists every increment and reloads on init, the restart loses nothing. If the count lived only in process memory, each crash would reset it to zero, and supervision would have converted a crash into silent data loss. The supervisor guarantees a clean process; it does not guarantee your data. Designing workers so that init can rebuild state from a durable source is the programmer half of the bargain.
+
+<Callout title='Supervision guarantees a clean process, not your data' tone="amber">
+A restarted worker begins with fresh memory. If its state matters, persist it outside the process and reload it in init, or design the state to be safely disposable. Supervision plus reconstructible state is what makes recovery invisible.
+</Callout>
+
+## How supervisors interact with links, monitors, and exits
+
+Underneath the friendly API, supervision rests on two BEAM primitives: links and monitors. A link is bidirectional. When a linked process exits abnormally, the other process receives an exit signal and dies with the same reason, unless it traps exits. Supervisors trap exits and link to their children, which is how they learn about deaths. Workers generally do not trap exits, so they follow their supervisor into death during shutdown, and so that a crashing worker does not silently leave its own linked helpers running.
+
+A monitor is unidirectional and does not propagate death. The monitoring process receives a down message when the monitored process exits, whatever the reason, and otherwise continues unaffected. Monitors are the right tool when you want to observe a process you do not own: waiting for a task to finish, cleaning up when a client disconnects, or tracking whether a remote process is still alive. A common design error is linking to processes you merely want to observe, which couples your fate to theirs unnecessarily, or monitoring processes whose failure should restart you, which decouples fates that should be joined. The rule of thumb is simple: supervisors link, observers monitor.
+
+Exit reasons carry meaning, and OTP conventions give them a small vocabulary. The reason normal means the process finished its work. The reason shutdown means it was asked to stop as part of an orderly termination, and a tuple beginning with shutdown can carry detail. Any other reason indicates an abnormal exit: an exception, a kill, a bad return value from a callback. Restart types key off these distinctions. A transient child restarts on abnormal reasons but not on normal or shutdown, which lets a worker stop itself cleanly when its job is done, by returning a stop tuple from a callback, without being resurrected. Learning to stop processes with the right reason is part of writing workers that cooperate with their supervisors instead of fighting them.
+
+There is one more subtlety worth knowing: when a supervisor restarts a child, it calls the child start function again, and that function must return promptly with the new pid. Slow initialization in init blocks the supervisor, delaying the startup of subsequent children and the handling of other exits. For workers with expensive setup, the standard pattern is to return quickly from init and defer the heavy work to a continue callback, handle_continue, which runs after init but before other messages. The supervisor stays responsive, startup ordering is preserved, and the worker finishes initializing before serving requests.
+
+## Supervision in real systems: Phoenix, Ecto, and beyond
+
+If you have used Elixir in production, you have already relied on supervision everywhere, whether or not you wrote a supervisor yourself. A Phoenix web application is a supervision tree: the endpoint supervises the HTTP server, which supervises connection handlers, each request or websocket connection running in its own process. A crash in one request handler, caused by a bug triggered by one user input, kills that connection and nothing else. The other thousands of connections continue. This is a large part of why Phoenix applications are known for stability under load and for graceful behavior when individual requests go wrong.
+
+Ecto, the database library, runs its connection pool under supervision. Pool workers that lose their database connection are restarted and reconnect, and the pool as a whole survives transient database outages, recovering when the database returns. Background job systems such as Oban supervise their queue processors, so a crashing job does not take down the queue. Distributed systems built on Elixir, from chat platforms handling millions of concurrent users to telephony and messaging infrastructure, lean on supervision trees as their primary fault-tolerance mechanism, often combined with distribution across nodes so that even the loss of a whole machine is handled by restarting work elsewhere.
+
+The pattern generalizes beyond Elixir. The actor model, process isolation, and supervision hierarchies appear in Erlang obviously, but also in Akka on the JVM, in Erlang-inspired designs in other languages, and conceptually in the way Kubernetes restarts containers, except that Kubernetes operates at the coarse granularity of whole programs while OTP operates at the fine granularity of individual processes inside the program. Understanding OTP supervisors therefore teaches a transferable architectural idea: structure systems as trees of isolated components with explicit failure domains and automatic recovery, and reliability becomes a property of the structure rather than a hope pinned on bug-free code.
+
+## Common mistakes and how to avoid them
+
+The most common mistake is putting too much under one supervisor with the wrong strategy, or equivalently, building a flat tree when the failure domains are not flat. If a cache, a job processor, and a set of connection handlers all sit under one one-for-all supervisor because someone copied a template, a crash in any one of them restarts everything, turning small failures into large ones. The fix is to think in failure domains and nest supervisors accordingly, defaulting to one-for-one and justifying anything stronger.
+
+The second mistake is unsupervised processes. Code that spawns processes or starts GenServers outside the tree creates orphans that nobody restarts, nobody shuts down cleanly, and nobody can see in the tree. Every long-lived process should have a supervisor, and short-lived work should run under a Task.Supervisor. If you find yourself calling start_link in a request handler and hoping for the best, that is a design smell.
+
+The third mistake is state that cannot survive a restart, discussed earlier: authoritative data held only in process memory, or initialization that assumes it runs exactly once. Relatedly, side effects in init that are not idempotent, such as registering with an external service without handling the already-registered case, turn restarts into new failures. Init should be safe to run again, because it will run again.
+
+The fourth mistake is fighting the supervisor: catching every exception inside the worker to avoid crashing, thereby preserving corrupted state; raising restart intensity to silence crash loops; or implementing hand-rolled retry and restart logic inside workers that duplicates what the supervisor already does, badly. When a worker is in an unknown state, the correct move is to crash and let the supervisor rebuild it. When restarts are too frequent, the correct move is to fix the cause. Supervision works when you cooperate with it.
+
+Finally, there is the mistake of ignoring observability. Crash reports in logs, restart counts, and the shape of the tree are your primary signals that supervision is doing its job or that something is degrading. A worker restarting once a week because of a rare malformed input may be acceptable. The same worker restarting every hour is a bug asking to be fixed, even if users never notice. Resilience should not become an excuse for ignoring defects; it should buy you the time to fix them without an outage forcing your hand.
+
+<Callout title='Design the tree around failure domains' tone="green">
+Ask of every group of processes: should these restart together, or independently? Nest supervisors so the tree matches your answer. The supervision tree is your architecture diagram for failure, and it deserves the same care as the happy path.
+</Callout>
+
+## Frequently asked questions
+
+### What is the difference between a supervisor and a GenServer?
+
+A GenServer is a worker behaviour: a process that holds state and handles calls, casts, and other messages through callbacks you write. A supervisor is a manager behaviour: a process that starts, monitors, and restarts other processes according to a strategy, running library code rather than your callbacks. In a typical application, GenServers do the work and supervisors keep them alive, and supervisors themselves are supervised by other supervisors up to the root of the tree.
+
+### Does let it crash mean I should not handle errors in my code?
+
+No. Expected errors, such as invalid input, missing records, or normal error responses from other services, should be handled explicitly with error tuples and pattern matching. Let it crash applies to unexpected errors and impossible states, where continuing would mean operating on corrupted assumptions. Crashing fast in those cases, with a supervisor to restart the process cleanly, is safer than defensive code that tries to anticipate everything and still misses cases.
+
+### Which restart strategy should I choose?
+
+Start with one_for_one, which restarts only the crashed child, because most children are independent. Choose one_for_all when a group of processes is so tightly coupled that they must reset together to stay consistent. Choose rest_for_one when children form a dependency chain listed in start order, so a failure should restart the failed child and everything that depends on it, but nothing before it. When different groups need different strategies, nest supervisors rather than compromising.
+
+### What happens if a child keeps crashing immediately after restart?
+
+The supervisor enforces a restart intensity, by default three restarts within five seconds. If the child exceeds it, the supervisor terminates all its children and exits, escalating the failure to its own supervisor, which restarts the whole branch. This prevents infinite restart loops and signals that local recovery is not working, usually because of a deterministic bug or bad configuration that needs a human fix.
+
+### Can supervisors manage processes created at runtime, like one per user?
+
+Yes, that is what DynamicSupervisor is for. It starts with no children and starts new ones on demand from child specifications, typically one process per session, room, game, or connection. Combined with Registry for naming those processes, it is the standard pattern for per-entity processes in Elixir, and it scales to very large numbers of entities because BEAM processes are cheap and isolated.
+
+## Conclusion
+
+Elixir OTP supervisors turn failure from an exceptional catastrophe into a routine, managed event. Workers are isolated processes that handle the cases they understand and crash on the ones they do not. Supervisors, running small and reliable library code, watch those workers through links, restart them into clean state according to a declared strategy, enforce intensity limits so that hopeless loops escalate instead of spinning, and compose into trees whose structure mirrors the failure domains of the architecture. Child specifications make the whole arrangement declarative, DynamicSupervisor extends it to processes created at runtime, and ordered startup and shutdown come along for free.
+
+The deeper lesson is architectural. Reliability rarely comes from writing code that never fails; it comes from structuring systems so that failure is contained, observable, and automatically recovered. That idea, proven over decades in telecommunications and now available to every Elixir application through OTP, is why a crashed chat room, a poisoned request, or a lost database connection can be a non-event instead of an outage. Design your tree around failure domains, keep state reconstructible, cooperate with your supervisors instead of fighting them, and your system will do something most software never learns to do: heal itself.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the programming ideas in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy code into a clean, readable layout.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON samples into typed code for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions interactively.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — shrink JavaScript files for faster loading.
+- [Code Diff Checker](https://meridianparagon.com/code-diff-checker) — compare two versions of code and spot the changes.
