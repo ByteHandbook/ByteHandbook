@@ -1,0 +1,136 @@
+import { Callout } from '@/components/Callout';
+
+## The protocol nobody dares to block
+
+Imagine a building with a strict security desk. Every package leaving the building is inspected, every visitor is logged, and the doors are locked down tight — except for one small service hatch that everyone is allowed to use without questions, because the building simply cannot function without it. Requests go out through the hatch, answers come back, and nobody looks closely at what is written on the request slips. That hatch is DNS, the Domain Name System, and DNS tunneling is the art of smuggling arbitrary data through it.
+
+DNS is the internet's phone book: it translates human-friendly domain names into the IP addresses computers actually connect to. Nearly every network allows DNS traffic, because blocking it would break essentially everything. Firewalls that scrutinize web traffic, proxies that filter downloads, and captive portals that demand payment before granting internet access all tend to leave DNS alone. Attackers noticed this decades ago. If a compromised machine can ask DNS questions, and an attacker controls the server that answers questions for some domain, then the questions themselves can carry stolen data out, and the answers can carry commands back in. No direct connection between the victim and the attacker is ever required.
+
+This article explains how DNS tunneling works at a technical level: how data is encoded into queries and responses, why the protocol's design makes this possible, how the technique is used both by malware and by people bypassing restrictive networks, and — most importantly for defenders — how it is detected and stopped. Understanding the mechanism is what makes the defenses make sense.
+
+<Callout title="The one-sentence version" tone="green">
+DNS tunneling encodes data into the subdomain labels of DNS queries and into the records returned in DNS responses, turning the internet's name-lookup system into a covert two-way communication channel that slips past firewalls which allow DNS but block everything else.
+</Callout>
+
+![Illustration of data packets disguised as innocent DNS query bubbles traveling through a tunnel beneath a firewall gate toward a shadowy server](/images/how-dns-tunneling-works.jpg)
+
+## A quick refresher on how DNS resolution works
+
+To see where the tunnel hides, you need the normal picture first. When your computer wants to reach a website, it asks a recursive resolver — usually operated by your internet provider, your company, or a public service — to find the address. The resolver does the legwork: it asks a root server where to find the top-level domain, asks that domain's servers where to find the specific domain, and finally asks the domain's authoritative name server for the actual record. The answer travels back to your computer, which then connects to the address directly. Resolvers cache answers for a period set by the record's time-to-live, or TTL, so repeated lookups are fast.
+
+Two properties of this design matter for tunneling. First, the authoritative server for a domain is controlled by whoever registered the domain. Anyone can register a domain and run their own authoritative server, which means anyone can receive the queries that resolvers send on behalf of clients asking about that domain. Second, the query itself contains a name chosen by the asker. A resolver faithfully forwards the full name being asked about — including arbitrarily long, invented subdomains — all the way to the authoritative server, because that is its job. Put those together and you have a delivery service: a client anywhere on the internet can send a message to a server the attacker controls, simply by asking about a made-up subdomain of the attacker's domain, and the world's DNS infrastructure will carry it there for free.
+
+## Encoding data into questions
+
+A DNS name is a sequence of labels separated by dots, like the parts of a familiar hostname. Each label can be up to 63 characters, and the full name can be up to 253 characters. Labels are restricted to letters, digits, and hyphens in practice, which rules out sending raw binary. Tunneling software therefore encodes data into a text-safe alphabet first — commonly Base32 or a hexadecimal or Base64-like variant adjusted to the allowed character set — and chops the encoded stream into label-sized pieces.
+
+So instead of asking about a real host, the compromised machine asks about a name whose labels are chunks of encoded data: the first labels carry the payload, and the final labels identify the attacker's domain so the query routes to the right authoritative server. To a casual observer it looks like a lookup for some long, gibberish hostname. To the attacker's server, it is a parcel: strip the domain suffix, concatenate the labels, decode, and the original bytes reappear. Sequence numbers or session identifiers are typically embedded so the server can reassemble a stream that arrives as many separate queries, possibly out of order, and distinguish one victim's traffic from another's.
+
+The query type matters too. A standard address lookup returns a small answer, but DNS has many record types, and tunneling tools choose based on how much data each can carry and how innocuous it looks. Text records, known as TXT records, can return large amounts of arbitrary text, making them popular for the downstream direction. Null records, an obsolete type, can carry raw data in both directions and were favored by early tunneling tools precisely because nothing legitimate uses them — which also makes them a glaring detection signal today. More modern approaches stick to ordinary-looking address queries and accept lower throughput in exchange for blending in.
+
+## Encoding data into answers
+
+The return path works through the response. When the attacker's authoritative server receives a query, it does not merely acknowledge it; it crafts a reply whose record data encodes the next chunk of whatever it wants to send back — commands for malware, or the contents of a web page for someone tunneling their browsing. If the query asked for a TXT record, the answer text can carry a sizable payload. If it asked for an address record, the returned IP address itself is four bytes of data, and multiple addresses can be returned at once. CNAME records can encode data in a target hostname. Each query thus becomes a round trip: data up in the question, data down in the answer.
+
+This request-response rhythm shapes everything about the channel. The client must poll: it sends queries at intervals to check whether the server has anything for it, because DNS has no way for the server to initiate contact. Polling frequency trades responsiveness against visibility — query every second and commands arrive quickly but the traffic volume stands out; query every few minutes and the channel is quiet but sluggish. Caching is another obstacle: if a resolver caches an answer, repeated identical queries never reach the authoritative server, so tunneling software makes every query name unique and the server sets TTLs to zero or near-zero to prevent caching from swallowing the channel.
+
+## Why the bandwidth is low but sufficient
+
+DNS tunneling is slow. Each query carries at most a couple of hundred bytes of encoded payload, encoding inflates the data by roughly a third or more, and every round trip waits on resolver latency. Throughput is typically measured in kilobits per second, sometimes less — orders of magnitude below a normal connection. For streaming video, that is hopeless. For the things attackers actually need, it is plenty. Stolen credentials, encryption keys, documents compressed and trickled out over hours, and command-and-control instructions are all small. Malware does not need a fire hose; it needs a reliable drip that nobody notices.
+
+That reliability is the real attraction. DNS is almost never blocked outright, it works through captive portals before authentication in many hotels and airports, it traverses networks where direct outbound connections are forbidden and only a proxy is allowed, and it functions even when the victim machine has no direct internet route at all, as long as it can reach a resolver. Security products historically focused on web and email traffic, leaving DNS as the least monitored protocol on the network. Tunneling exploits exactly that blind spot.
+
+| Property | Normal DNS use | DNS tunneling |
+| --- | --- | --- |
+| Subdomain labels | Short, meaningful hostnames | Long, encoded, high-entropy strings |
+| Query volume per host | Modest, bursty with browsing | Sustained, regular polling |
+| Record types | Mostly A, AAAA, HTTPS | Often TXT, NULL, or unusual mixes |
+| Response sizes | Small and predictable | Larger, variable, data-bearing |
+| TTL values | Minutes to hours | Zero or near-zero |
+| Domains contacted | Many, diverse | One domain, thousands of subdomains |
+
+## A brief history: from research curiosity to malware staple
+
+DNS tunneling is not new. The concept was described in the late 1990s, and early tools demonstrated that a full IP tunnel could be squeezed through DNS, letting a laptop on a restricted network reach the open internet. For years it lived in the realm of penetration testers, privacy enthusiasts, and travelers defeating hotel paywalls. That changed as malware authors adopted the technique for command and control and data exfiltration. Banking trojans, espionage implants, and ransomware families have all been observed using DNS channels, precisely because the traffic blends into a protocol defenders were not watching. The point-of-sale malware era made the lesson concrete: card data was exfiltrated from retail networks through DNS queries, sailing past firewalls configured to block direct outbound connections from payment systems. Each public incident pushed DNS monitoring from a nice-to-have to a core defensive discipline.
+
+It is worth distinguishing tunneling from its cousins. DNS hijacking and cache poisoning attack the integrity of answers, redirecting victims to fraudulent sites. Domain generation algorithms, used by some malware, generate thousands of candidate domains to find a rendezvous point, but the communication then happens over normal connections. Tunneling is specifically about using the DNS protocol itself as the transport. The techniques can combine — malware might use generated domains and tunnel through them — but the defensive signals differ, and conflating them leads to monitoring the wrong things.
+
+## How defenders detect tunneling
+
+Detection works because tunneling traffic, however cleverly disguised, cannot fully imitate legitimate DNS. The statistical fingerprints are strong. Legitimate hostnames are short, pronounceable-ish, and drawn from a limited vocabulary; encoded payloads are long and look random, with high character entropy. Legitimate clients ask about many different domains; a tunneling client asks about thousands of unique subdomains of a single domain. Legitimate lookups repeat and get cached; tunneling queries are deliberately unique and uncacheable. Volume is another tell: a workstation issuing tens of thousands of DNS queries a day, or transferring megabytes through a protocol designed for tiny lookups, is announcing itself to anyone who measures.
+
+Modern detection layers several approaches. Signature and reputation systems flag known tunneling domains and tools. Behavioral analytics baseline each host's DNS patterns and alert on anomalies in query rate, label length, entropy, record-type mix, and response size. Machine learning classifiers trained on query features can separate encoded payloads from human-generated names with high accuracy. And passive DNS collection — recording query and response metadata across the network — gives analysts the raw material to hunt retrospectively once an indicator surfaces. The common thread is visibility: organizations that log DNS comprehensively find tunneling; organizations that do not, do not.
+
+<Callout title="You cannot defend what you do not log" tone="orange">
+The single most effective step against DNS tunneling is also the simplest: log DNS queries and responses centrally and actually look at them. Tunneling thrives in networks where DNS is treated as plumbing. The moment query volume, label length, and per-domain subdomain counts become visible metrics, most tunneling stands out immediately.
+</Callout>
+
+## How tunneling is prevented and contained
+
+Prevention starts with controlling the resolver path. If every device must use the organization's own resolvers, and firewalls block outbound DNS to anything else, then attackers lose the ability to query arbitrary external resolvers directly — though note carefully that tunneling still works through a legitimate resolver, because the resolver forwards queries to the attacker's authoritative server. Forcing resolver use is therefore necessary but not sufficient; it must be paired with inspection at the resolver. Protective DNS services and DNS firewalls apply policy at exactly that point: blocking newly registered and known-malicious domains, refusing suspicious record types from ordinary clients, and applying rate limits and payload analysis to catch encoded streams.
+
+Network segmentation shrinks the blast radius. Payment systems, industrial controllers, and other sensitive segments should have no general DNS access at all, or access only to an allowlist of domains they genuinely need. Egress filtering more broadly — default-deny outbound, with explicit allowances — removes the assumption that any internal host may talk to any external server. On the endpoint, modern detection tools watch for processes making unusual volumes of DNS requests or using their own built-in resolvers to bypass system settings, a trick malware uses to evade resolver-based controls. Encrypted DNS complicates the picture: DNS over HTTPS and DNS over TLS protect privacy from network observers, which is valuable for users, but they also blind network-level monitoring, so enterprises typically manage encrypted DNS deliberately — directing clients to approved encrypted resolvers where policy can still be applied — rather than letting applications choose their own.
+
+There is also a human layer. Tunneling is usually a symptom, not the initial intrusion: something already compromised the machine and installed the tunneling client. Phishing-resistant authentication, prompt patching, least-privilege accounts, and application allowlisting all reduce the chance that a tunneling implant ever gets a foothold. And when tunneling is found, the response must treat the channel as evidence: the queries themselves may contain the stolen data in encoded form, recoverable from logs, which helps scope the breach.
+
+## Legitimate uses and gray areas
+
+Not every tunnel is an attack. Security researchers use DNS tunneling to test whether defenses actually work. Some privacy tools and censorship-circumvention systems have used DNS as a transport of last resort in hostile network environments. A few legitimate products use DNS TXT records to publish verification tokens and configuration, which can superficially resemble tunneling signals and must be allowlisted thoughtfully rather than blocked blindly. The same properties that make DNS attractive to attackers — ubiquity, permissiveness, resilience — make it attractive to anyone whose traffic someone else wants to stop. Defenders do not need to resolve the philosophy; they need to know what normal looks like on their network and investigate what deviates.
+
+For individuals, the practical takeaways are simpler. On untrusted networks, a reputable VPN moves your traffic, including DNS, into an encrypted tunnel you control. Keeping devices updated and being skeptical of unexpected attachments and links addresses the malware that would do the tunneling. And if you run a home or small-office network, most modern routers and protective DNS services can log queries and block known-bad domains with a few minutes of configuration — visibility that turns an invisible channel into a monitored one.
+
+<Callout title="The defender's summary" tone="blue">
+DNS tunneling works because DNS is essential, permissive, and historically unmonitored. Force clients through resolvers you control, log and analyze the queries, block suspicious domains and record types, segment sensitive systems away from general DNS access, and treat anomalous DNS as a sign of compromise worth investigating — not as background noise.
+</Callout>
+
+## Anatomy of a tunneling session, step by step
+
+Walking through a single session ties the pieces together. It begins with registration: the operator registers a domain and delegates it to an authoritative name server they control, often with a wildcard configuration so that any subdomain, no matter how invented, resolves to that server. Nothing about this step is inherently suspicious — registering domains and running name servers is ordinary internet activity — which is part of what makes the technique durable. The infrastructure hides in plain sight among millions of legitimate domains.
+
+Next comes the client. On a compromised machine, the tunneling component starts polling. Its first queries typically announce the session: an identifier for the victim, perhaps basic system information, encoded into subdomain labels. The authoritative server decodes these, registers the session, and begins issuing instructions in its responses — sleep intervals, tasks to perform, data to collect. From the network's perspective, a workstation has begun asking a steady stream of questions about one obscure domain, each question unique, none of them ever repeated. From the operator's perspective, a reliable command channel has opened through a network that may block every other protocol.
+
+Exfiltration, when it happens, is patient. A stolen file is compressed, often encrypted, encoded into the DNS-safe alphabet, and sliced into label-sized chunks, each chunk becoming one or more queries. The server reassembles the chunks in order, acknowledges receipt through its responses, and requests retransmission of anything that went missing — because DNS traditionally runs over UDP, a connectionless protocol with no delivery guarantees, tunneling software must implement its own reliability: sequence numbers, acknowledgments, and retries, a miniature transport protocol reinvented inside name lookups. This engineering overhead is one reason throughput stays low, and also why tunneling traffic has such a distinctive rhythm: regular intervals, consistent query sizes, and a metronome-like persistence that human browsing never produces.
+
+The session ends in one of three ways. The operator goes quiet and the polling stops. The domain is taken down or blocklisted, and the channel dies with it. Or a defender notices the pattern in DNS logs, isolates the host, and begins incident response — at which point the logged queries become forensic gold, since the exfiltrated data may be sitting in them, encoded but recoverable. That last point deserves emphasis: unlike traffic inside an encrypted connection to an attacker server, tunneled DNS payloads pass through resolvers in readable form. Organizations that log DNS do not merely detect the tunnel; they can often reconstruct exactly what left through it.
+
+## The encrypted DNS complication
+
+The rise of encrypted DNS — DNS over HTTPS and DNS over TLS — adds a wrinkle that defenders are still absorbing. Encryption protects users from eavesdropping and tampering by network intermediaries, a genuine privacy win that browsers have rightly pushed. But it also means a network operator can no longer see queries that applications send to outside encrypted resolvers, and malware has already been observed abusing DNS over HTTPS to hide its lookups from enterprise monitoring. The answer is not to fight encryption, which users deserve, but to govern it: managed devices should be configured to use the organization's approved encrypted resolvers, where logging and policy still apply, and outbound connections to unknown encrypted-DNS endpoints should be treated as the policy violations they are. The principle is unchanged from the plaintext era — know your resolver path, and watch it — only the plumbing has moved.
+
+## Frequently asked questions
+
+### Is DNS tunneling illegal?
+
+The technique itself is a method, and methods are used by researchers, penetration testers with authorization, and people circumventing network restrictions, as well as by criminals. Using it to steal data, control malware, or bypass access controls on a network you do not own or have permission to test can violate computer crime laws and acceptable-use policies. Context and authorization determine legality.
+
+### Can a firewall stop DNS tunneling?
+
+A conventional firewall that merely allows port 53 traffic cannot, because tunneling queries are valid DNS. Effective control requires DNS-aware defenses: forcing clients to use managed resolvers, inspecting queries for encoded payloads and anomalous patterns, blocking known-malicious and newly registered domains, and restricting which record types ordinary clients may request. Segmentation that denies general DNS access to sensitive systems is also highly effective.
+
+### How much data can be stolen through DNS tunneling?
+
+Throughput is low — typically kilobits per second — but that is more than enough for credentials, keys, and documents trickled out over time. A single query can carry a couple of hundred bytes of encoded data in its subdomain labels, and TXT responses can return larger payloads. Over hours of quiet polling, megabytes can leave a network without any direct connection ever being made.
+
+### What is the difference between DNS tunneling and a VPN?
+
+A VPN is an authorized, encrypted tunnel that carries all of a device's traffic to a server the user chooses, protecting it from the local network. DNS tunneling is a covert channel that hides data inside DNS queries and responses to evade monitoring and restrictions. A VPN is a privacy and security tool; tunneling is a technique whose legitimacy depends entirely on who is using it and why.
+
+### How can I tell if a device on my network is tunneling?
+
+Look for a host issuing an unusually high volume of DNS queries, especially thousands of unique, long, random-looking subdomains under a single domain, heavy use of TXT or NULL record types, and responses much larger than typical lookups. Centralized DNS logging from your router, resolver, or a protective DNS service makes these patterns visible; without logs, tunneling is effectively invisible.
+
+## Conclusion
+
+DNS tunneling endures because it exploits a structural truth about the internet: name resolution is too essential to block and, for most of its history, too boring to watch. By encoding data into subdomain labels and smuggling replies inside record data, an attacker turns the world's resolvers into unwitting couriers, reaching a compromised machine that has no other path out and draining data from networks that believed their firewalls had sealed every exit. The bandwidth is meager, but secrets are small.
+
+The defense is equally structural. Visibility first: log DNS and treat it as the security telemetry it is. Control second: managed resolvers, protective DNS policy, record-type restrictions, and segmentation that keeps sensitive systems from resolving the whole internet. And fundamentals always: patch, authenticate strongly, and train people against the phishing that plants the implant in the first place. The service hatch cannot be bricked up — the building needs it — but it can absolutely be watched, and a watched hatch is a poor smuggling route.
+
+## Free tools to try
+
+These free tools from MeridianParagon help you explore DNS and strengthen your security basics:
+
+- [DNS Lookup](https://meridianparagon.com/dns-lookup) — inspect the records a domain publishes, including the TXT records tunneling abuses.
+- [SSL Checker](https://meridianparagon.com/ssl-checker) — verify a site's certificate and encryption configuration.
+- [Password Generator](https://meridianparagon.com/password-generator) — create strong, unique passwords that resist credential theft.
+- [What Is Cybersecurity](https://meridianparagon.com/blog/what-is-cybersecurity) — a primer on the field this article belongs to.
+- [What Is Phishing](https://meridianparagon.com/blog/what-is-phishing) — recognize the lures that plant tunneling malware in the first place.

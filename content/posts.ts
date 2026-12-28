@@ -1,3 +1,13 @@
+import HowDramRefreshAndRowhammerWork from './posts/how-dram-refresh-and-rowhammer-work.mdx';
+import HowZigbeeAndThreadMeshNetworksWork from './posts/how-zigbee-and-thread-mesh-networks-work.mdx';
+import HowAiAgentsUseTools from './posts/how-ai-agents-use-tools.mdx';
+import HowPetScannersWork from './posts/how-pet-scanners-work.mdx';
+import HowWebComponentsWork from './posts/how-web-components-work.mdx';
+import HowDnsTunnelingWorks from './posts/how-dns-tunneling-works.mdx';
+import HowCuckooHashingWorks from './posts/how-cuckoo-hashing-works.mdx';
+import HowAirportBaggageSystemsWork from './posts/how-airport-baggage-systems-work.mdx';
+import HowTypescriptTypeCheckerWorks from './posts/how-typescript-type-checker-works.mdx';
+import HowSparseAutoencodersInterpretModels from './posts/how-sparse-autoencoders-interpret-models.mdx';
 import HowCpusSpeculativelyExecute from './posts/how-cpus-speculatively-execute.mdx';
 import HowWifi7Works from './posts/how-wifi-7-works.mdx';
 import HowMultimodalModelsWork from './posts/how-multimodal-models-work.mdx';
@@ -199,6 +209,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-dram-refresh-and-rowhammer-work',
+    tags: ['dram', 'memory', 'rowhammer', 'computer architecture'],
+    title: 'How DRAM Refresh and Rowhammer Work: Leaky Capacitors and Memory Security',
+    description: 'Why DRAM cells must be refreshed thousands of times per second, how repeated row activations disturb neighboring cells, and how ECC, TRR, and activation counting defend modern memory.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dram-refresh-and-rowhammer-work.jpg', popular: 92, Content: HowDramRefreshAndRowhammerWork,
+  },
+  {
+    slug: 'how-zigbee-and-thread-mesh-networks-work',
+    tags: ['zigbee', 'thread', 'mesh networks', 'smart home'],
+    title: 'How Zigbee and Thread Mesh Networks Work: Low-Power Radios for the Smart Home',
+    description: 'IEEE 802.15.4 mesh networking explained: Zigbee clusters and coordinators, Thread IPv6 border routers, Matter, power budgets, and why these radios sip energy for years.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-zigbee-and-thread-mesh-networks-work.jpg', popular: 90, Content: HowZigbeeAndThreadMeshNetworksWork,
+  },
+  {
+    slug: 'how-ai-agents-use-tools',
+    tags: ['ai agents', 'function calling', 'llm', 'automation'],
+    title: 'How AI Agents Use Tools: Function Calling, Planning, and Guardrails',
+    description: 'How language models call APIs and tools, plan multi-step tasks, recover from errors, and stay inside guardrails that keep autonomous actions safe and auditable.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ai-agents-use-tools.jpg', popular: 95, Content: HowAiAgentsUseTools,
+  },
+  {
+    slug: 'how-pet-scanners-work',
+    tags: ['pet scan', 'medical imaging', 'physics', 'technology'],
+    title: 'How PET Scanners Work: Antimatter, Coincidence Detection, and Metabolic Imaging',
+    description: 'Positron emission tomography from tracer to image: annihilation photons, coincidence timing, attenuation correction, and how PET reveals metabolism rather than anatomy.',
+    category: 'Technology', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-pet-scanners-work.jpg', popular: 88, Content: HowPetScannersWork,
+  },
+  {
+    slug: 'how-web-components-work',
+    tags: ['web components', 'shadow dom', 'custom elements', 'web development'],
+    title: 'How Web Components Work: Custom Elements, Shadow DOM, and Templates',
+    description: 'Custom elements, shadow DOM encapsulation, templates and slots, styling boundaries, and form association — the native component model built into every browser.',
+    category: 'Web Development', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-web-components-work.jpg', popular: 91, Content: HowWebComponentsWork,
+  },
+  {
+    slug: 'how-dns-tunneling-works',
+    tags: ['dns', 'cybersecurity', 'data exfiltration', 'network security'],
+    title: 'How DNS Tunneling Works: Smuggling Data Through the Domain Name System',
+    description: 'How data hides inside DNS queries and responses, why the protocol makes an attractive covert channel, and how defenders detect and block tunneling traffic.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dns-tunneling-works.jpg', popular: 89, Content: HowDnsTunnelingWorks,
+  },
+  {
+    slug: 'how-cuckoo-hashing-works',
+    tags: ['hashing', 'data structures', 'algorithms', 'computer science'],
+    title: 'How Cuckoo Hashing Works: Worst-Case Constant-Time Lookups',
+    description: 'Two hash functions, displacement chains, and stash tables: how cuckoo hashing guarantees worst-case constant-time lookups where other schemes only promise average speed.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cuckoo-hashing-works.jpg', popular: 87, Content: HowCuckooHashingWorks,
+  },
+  {
+    slug: 'how-airport-baggage-systems-work',
+    tags: ['airports', 'automation', 'logistics', 'technology'],
+    title: 'How Airport Baggage Systems Work: Belts, Barcodes, and Sorting at Scale',
+    description: 'From check-in belt to aircraft hold: barcode and RFID tracking, tilt-tray sorters, make-up areas, and the software that routes millions of bags a day.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-airport-baggage-systems-work.jpg', popular: 86, Content: HowAirportBaggageSystemsWork,
+  },
+  {
+    slug: 'how-typescript-type-checker-works',
+    tags: ['typescript', 'type systems', 'programming', 'compilers'],
+    title: 'How the TypeScript Type Checker Works: Structural Types and Inference',
+    description: 'Structural typing, assignability and variance, inference and widening, generics, narrowing, and deliberate unsoundness inside the TypeScript compiler.',
+    category: 'Programming', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-typescript-type-checker-works.jpg', popular: 93, Content: HowTypescriptTypeCheckerWorks,
+  },
+  {
+    slug: 'how-sparse-autoencoders-interpret-models',
+    tags: ['interpretability', 'neural networks', 'ai safety', 'machine learning'],
+    title: 'How Sparse Autoencoders Interpret Models: Finding Features Inside Neural Networks',
+    description: 'Superposition hides features inside neurons; sparse autoencoders pull them apart. How SAEs train, what they found, and where interpretability still falls short.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sparse-autoencoders-interpret-models.jpg', popular: 90, Content: HowSparseAutoencodersInterpretModels,
+  },
   {
     slug: 'how-cpus-speculatively-execute',
     tags: ['cpu','speculative execution','out of order','spectre'],
