@@ -1,0 +1,153 @@
+import { Callout } from '@/components/Callout';
+
+## The first draft is rarely the best answer
+
+Ask a capable language model a hard question and its first answer is often fluent, confident, and subtly wrong. A proof skips the step that does not actually follow. A program passes the obvious test and fails on an empty input. An essay makes a strong opening claim and then drifts away from it. A plan for completing a task in a simulated environment repeats the same dead-end action three times. Human experts rarely work by producing one unreviewed draft. Writers revise, programmers run tests and read the failures, mathematicians check each inference, and anyone who has failed at a task carries a lesson into the next attempt. Two influential research frameworks, Self-Refine and Reflexion, ask whether a language model can be given the same habits without changing its weights at all — purely by structuring how it is prompted, what feedback it receives, and what it remembers between attempts.
+
+Both ideas appeared in 2023 and quickly became standard vocabulary in agent design, but they are often blurred together under the loose heading of self-correction. They are not the same mechanism, and the difference matters for anyone building a system. Self-Refine is an iterative editing loop inside a single task: generate a draft, critique it, revise it in light of the critique, and repeat until a stopping condition is met. Reflexion is a learning loop across attempts: act in an environment, observe whether the attempt succeeded or failed, write a verbal reflection explaining what went wrong and what to do differently, store that reflection in memory, and let it shape the next attempt. One resembles an author revising a manuscript; the other resembles a player who loses a game, thinks hard about why, and plays again with the lesson in mind. This article explains how each framework works in detail, what the original research demonstrated, why the approach helps, where it breaks down, and how to combine the two patterns responsibly in real systems.
+
+![An AI robot in profile looking into a glowing mirror while its reflection critiques a draft document with a magnifying glass and editing pencil, surrounded by circular feedback arrows and a memory notebook](/images/how-self-refine-and-reflexion-agents-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Self-Refine improves one output through repeated cycles of feedback and revision, while Reflexion improves future attempts by converting failure into a written lesson stored in memory; neither retrains the model, because all of the learning lives in prompts, feedback, and remembered text.
+</Callout>
+
+## Why a single forward pass leaves quality on the table
+
+A language model generates text one token at a time, each token conditioned on everything before it. That process has no built-in moment of reconsideration. Once the model commits to an approach in the opening sentences of a solution, the rest of the generation tends to elaborate that approach rather than question it, because continuing coherently is what the model was trained to do. Errors therefore compound: a wrong assumption early in a chain of reasoning produces a polished, internally consistent, incorrect conclusion. The model may even contain, in some sense, the knowledge needed to catch the mistake — ask it to review the same text as a critic and it will often spot the flaw it just made — but a single generation pass never gives it the opportunity to switch roles from author to reviewer.
+
+This asymmetry between generation and evaluation is the opening that self-critique methods exploit. Judging a finished draft is frequently easier than producing a correct one from scratch, in the same way that finding a bug in written code is often easier than writing bug-free code in one pass. A reviewer can compare the draft against the original instruction, check constraints one by one, look for internal contradictions, and name specific defects. Then a reviser, given both the draft and the list of defects, faces a much more constrained problem than the original author did: fix these identified problems while preserving what already works. Iterating that exchange moves the output through a sequence of improving versions, each step guided by explicit criticism rather than hope.
+
+There is a second, complementary observation. When an agent acts in an environment — running code, searching a database, navigating a simulated house, answering questions with tools — the environment provides feedback that no amount of introspection can supply: tests pass or fail, actions succeed or are rejected, answers are right or wrong. A bare agent that treats each attempt as independent throws that information away. An agent that reflects on failure and remembers the reflection can convert one expensive failure into guidance for every later attempt. That is learning, of a verbal and episodic kind, and it requires no gradient updates.
+
+## How Self-Refine works, step by step
+
+Self-Refine, introduced by Aman Madaan and colleagues in 2023, formalizes the draft-critique-revise loop using a single language model playing three roles, distinguished only by prompting. The first role is the generator, which produces an initial output for the task. The second role is the feedback provider, which reads the task and the current output and produces specific, actionable criticism. The third role is the refiner, which reads the task, the current output, and the feedback, and produces an improved version. The output of the refiner becomes the input to the feedback provider, and the cycle repeats for a fixed number of iterations or until the feedback indicates that no further improvement is needed.
+
+The quality of the feedback is the heart of the method, and the original work emphasizes that feedback must be specific enough to act on. A comment saying that a response could be better gives the refiner almost nothing. Feedback that identifies which requirement was missed, which sentence contradicts an earlier claim, which step of a calculation is unjustified, or which edge case the code mishandles gives the refiner a concrete repair list. In practice, feedback prompts are designed per task family: for dialogue responses, the critic might assess relevance, coherence, and whether the reply actually addresses the other speaker; for code, it might look for correctness, readability, and efficiency; for mathematical reasoning, it might check each step and flag the first unjustified one. Few-shot examples in the feedback prompt teach the model what useful criticism looks like, because models left to improvise often produce vague praise instead of diagnosis.
+
+The refiner's prompt matters just as much. It must instruct the model to address the feedback while preserving the parts of the draft that were already good, because an unconstrained rewrite can fix one problem while introducing two new ones or discarding correct work. Some implementations keep the full history of drafts and feedback in context, so the refiner can see what was already tried; others pass only the latest draft and its feedback, keeping the context shorter and the task focused. The original framework also includes a stopping condition: the feedback step can indicate that the output is satisfactory, or the system simply runs a predetermined number of rounds, since gains typically arrive in the first few iterations and then plateau or reverse.
+
+The reported results were striking for such a simple method. Across seven diverse tasks — including dialogue generation, code optimization, mathematical reasoning, and sentiment reversal — Self-Refine improved outputs by roughly twenty percent on average over the initial generation, using the same underlying model and no additional training or external feedback. The improvements were not magic; they came from the model catching its own omissions, tightening its reasoning, and repairing defects it could recognize when wearing the critic's hat. Just as important was the negative space in the results: on tasks where the model could not reliably recognize its own errors, refinement helped less, a limitation that returns later in this article.
+
+```python
+def self_refine(task, max_rounds=3):
+    draft = generate(task)
+    for _ in range(max_rounds):
+        feedback = critique(task, draft)
+        if feedback_says_done(feedback):
+            break
+        draft = revise(task, draft, feedback)
+    return draft
+```
+
+That small loop is the entire skeleton. Everything that determines whether it works in practice — the critic's rubric, the specificity of feedback, the stopping rule, the decision of what history to show the refiner — lives in prompt design and evaluation, not in the loop itself.
+
+## How Reflexion works, step by step
+
+Reflexion, introduced by Noah Shinn and colleagues in 2023, addresses a different situation: an agent that must act, possibly over many steps, in an environment that returns feedback. The framework has three components. The actor is the language model policy that chooses actions, typically in a reasoning-and-acting style where it thinks, acts, and observes results. The evaluator scores the outcome of a trial, using signals such as test results, task success, exact-match checking, or a heuristic judgment. The self-reflection component then takes the trajectory of the failed attempt and the evaluator's signal and produces a verbal reflection: a concise written analysis of what went wrong and what strategy to use next time. That reflection is stored in an episodic memory buffer and included in the actor's context on the next trial.
+
+The authors describe this as verbal reinforcement learning, and the analogy is instructive. In conventional reinforcement learning, an agent improves by adjusting numerical weights in response to reward signals, which requires many trials and expensive training infrastructure. In Reflexion, the reward signal is converted into language — a diagnosis and a plan — and the policy improves because that language becomes part of its context. A reflection might note that the agent searched the wrong rooms before checking the most likely location, that it repeated an action the environment had already rejected, or that its code failed because it did not handle duplicate values. On the next attempt, the actor reads its own past lessons before acting, which biases it away from the previous failure mode without any weight update.
+
+Memory management is a defining design choice. The buffer typically holds a small number of recent reflections, because context is finite and stale lessons can mislead. Reflections are written to be self-contained and forward-looking: not merely a complaint about the failure, but an instruction to the future self. The evaluator's design is equally consequential. Where a ground-truth signal exists, such as unit tests for code or a success flag in a simulated environment, reflection is anchored in reality. Where the evaluator is itself a model judging plausibility, the reflection can rationalize a wrong answer instead of correcting it, and the loop can reinforce errors.
+
+The original experiments covered three domains. In AlfWorld, a text-based simulated household environment, Reflexion substantially outperformed a strong reasoning-and-acting baseline, completing far more tasks within a small number of trials. In HotpotQA question answering, reflection improved accuracy over repeated attempts. Most famously, on the HumanEval code-generation benchmark, Reflexion reached about ninety-one percent pass-at-one, exceeding the roughly eighty percent reported for the base model at the time, by using test feedback and reflections about failing code. The pattern across domains was consistent: the largest gains came where feedback was concrete and the failure had a diagnosable cause that language could capture.
+
+<Callout title="Editing versus learning from experience" tone="orange">
+Self-Refine never needs an environment; its critic is the model itself, judging a draft against the task. Reflexion needs some signal from outside the draft — tests, task success, or an evaluator — and its product is not a better draft but a remembered lesson that changes the next attempt.
+</Callout>
+
+## The two frameworks side by side
+
+Placing Self-Refine and Reflexion next to neighboring techniques clarifies what each one is for. Chain-of-thought prompting improves a single generation by making reasoning explicit, but it contains no review step. Self-consistency samples several independent answers and takes a majority vote, which reduces variance but cannot fix a systematic misunderstanding shared by all samples. The reasoning-and-acting pattern, ReAct, interleaves thought with tool use inside one attempt, gathering information as it goes, but a plain ReAct agent starts each new attempt with no memory of the last failure. Fine-tuning and reinforcement learning from human feedback change the model's weights, producing durable improvement at the cost of training data, compute, and the risk of degrading other abilities. Self-Refine and Reflexion occupy the middle ground: no weight changes, but structured use of extra inference-time compute, either to polish one output or to accumulate lessons across attempts.
+
+| Approach | What repeats | Feedback source | What is remembered | Best suited for |
+| --- | --- | --- | --- | --- |
+| Chain-of-thought | Nothing; one pass | None | Nothing | Reasoning made explicit |
+| Self-consistency | Independent samples | Majority vote | Nothing | Answers with a checkable final value |
+| ReAct | Think, act, observe steps | Tool and environment results | Current trajectory only | Tasks needing external information |
+| Self-Refine | Draft, critique, revise cycles | The model as critic | Draft and feedback history | Writing, code polish, structured outputs |
+| Reflexion | Whole attempts or trials | Evaluator, tests, environment | Written reflections in episodic memory | Agents that can retry after failure |
+| Fine-tuning | Training over many examples | Curated data or reward model | Model weights themselves | Durable, broad capability change |
+
+In real systems the patterns combine. A coding agent might use ReAct to explore a repository and run tests, Reflexion to remember why the previous fix failed, and Self-Refine to polish the final explanation or commit message. A writing assistant might generate several candidates, refine the best one through critique cycles, and store reflections about recurring user preferences across sessions. The frameworks are best understood not as competing products but as two loop shapes — an inner editing loop and an outer learning loop — that can be nested.
+
+## Why self-critique helps, when it helps
+
+Several mechanisms explain the gains. The first is role separation. Prompting the model as a critic activates different behavior than prompting it as an author: the critic compares, checks constraints, and searches for defects, tasks at which models are often more reliable than open-ended generation. The second is decomposition. A vague goal such as writing a good answer becomes a checklist of specific requirements, each of which can be verified against the draft. The third is additional compute spent where it matters. Iterative refinement is a way of trading inference-time computation for quality, and unlike simply generating a longer answer, the computation is directed by explicit diagnosis. The fourth mechanism, specific to Reflexion, is credit assignment in language. A scalar failure signal says that something went wrong; a reflection hypothesizes what, where, and what to do instead, which is far more actionable guidance for the next attempt than a bare score.
+
+There is also a subtler benefit: externalizing intermediate judgments into text makes the process inspectable. A human reviewer can read the critic's feedback and the agent's reflections, see whether the diagnosis was sound, and intervene when it was not. That transparency is a genuine operational advantage over methods whose improvement is buried in weights or sampling statistics, and it is one reason these patterns are popular in production agent systems even where their raw accuracy gains are modest.
+
+## Where self-critique fails
+
+The failure modes are as instructive as the successes, and any honest account must dwell on them. The deepest limitation is correlated blindness. The critic is the same model as the author, with the same knowledge gaps and the same misconceptions. If the model believes a false fact, it will write that fact and then approve it on review. Research on intrinsic self-correction — correction without external feedback — has shown that models often fail to improve, and can even degrade, their answers on reasoning tasks when asked simply to reconsider, because they may talk themselves out of correct answers or reaffirm wrong ones with greater confidence. Self-Refine works best where the critic has a genuine advantage: checking form, completeness, consistency, style, and constraint satisfaction, rather than re-deriving hard truths the author already missed.
+
+A second failure mode is feedback that is vague, wrong, or misdirected. A critic that invents defects sends the refiner chasing phantom problems, and each revision risks damaging correct material. Over-iteration makes this worse: beyond a few rounds, outputs can drift, bloat, or oscillate between versions as successive critiques contradict each other. This is why stopping rules and iteration caps are not optional details. A third failure mode is sycophancy and self-preference: models tend to rate their own style of output favorably, so a critic may praise a fluent but wrong draft. Using a different model, a structured rubric, or concrete checks such as running code and verifying citations counteracts this by grounding the critique outside the author's preferences.
+
+Reflexion has its own characteristic failures. Reflections can be wrong diagnoses that entrench a bad strategy, especially when the evaluator's signal is noisy or the trajectory is long and the true cause of failure is ambiguous. Memory can accumulate stale or contradictory lessons, and because reflections sit in the context window, they consume budget and can distract the actor from the current task. There is also a risk of overfitting to the specific failed instance: a lesson that helps retry the identical task may not generalize, and in evaluation settings where the same task is retried, reported gains can overstate what would happen on fresh tasks. Finally, both frameworks cost more: every critique, revision, and reflection is another model call, multiplying latency and expense. The engineering question is never whether iteration helps in the abstract, but whether the measured improvement on your task justifies the multiplied cost.
+
+<Callout title="Ground the critic whenever you can" tone="green">
+Self-critique is strongest when the feedback is anchored in something checkable: unit tests, a schema validator, retrieved sources, a calculator, or a rubric with concrete criteria. Pure introspection, with no external anchor, is the weakest form and the most prone to confident self-approval.
+</Callout>
+
+## Designing a refinement loop that actually improves output
+
+Practical design starts with the critic's rubric. Enumerate the properties a good output must have — correctness criteria, required elements, format constraints, tone, length, edge cases — and ask the critic to evaluate each property separately and quote the offending passage when it finds a problem. Forced specificity is the single highest-leverage prompt decision. It also helps to instruct the critic to distinguish blocking defects from optional polish, so the refiner fixes what matters first and does not churn on taste.
+
+Next, protect what already works. The refiner should be told to make the smallest change that addresses the feedback, preserving correct content, structure, and voice. Keeping the previous draft available for comparison, and in some systems selecting between versions with a verifier or a scoring rubric rather than blindly accepting the latest, prevents regression. Version selection deserves emphasis: an iterative loop that always keeps the final draft assumes monotonic improvement, which is not guaranteed. Scoring each version and returning the best is a cheap safeguard.
+
+Stopping rules should combine a hard iteration cap with a quality signal. Common choices include stopping when the critic finds no blocking defects, when a verifier passes, when the score improvement between rounds falls below a threshold, or after two or three rounds regardless. For Reflexion-style memory, curate reflections aggressively: keep them short, deduplicate near-identical lessons, expire lessons tied to outdated conditions, and separate general strategy from task-specific detail. Where reflections persist across users or sessions, treat them as data requiring governance, because a poisoned or mistaken lesson can mislead every future attempt, and a lesson containing sensitive details can leak them into unrelated contexts.
+
+Evaluation must be designed before deployment, not after. Measure the base output, the refined output, and the cost of the loop on a representative task set, with human or verifier judgment that is independent of the critic. If refinement improves form but not correctness on your tasks, say so plainly and use it only where form matters. The literature's headline gains came from tasks chosen partly because critique could help; your mileage will depend on whether your critic can actually recognize the errors your generator makes.
+
+## Applications across code, writing, and agents
+
+Code is the most natural home for both patterns because it comes with executable ground truth. A generator writes a function, tests run, failures are fed back as critique, and the refiner repairs the code — a Self-Refine loop anchored by a compiler and test suite rather than by opinion. Reflexion adds memory across attempts, so the agent remembers that a particular library behaves unexpectedly or that a class of edge case keeps causing failures. Modern coding agents are, in effect, industrialized versions of these loops, with repository exploration, test execution, and reflection woven together.
+
+Writing and communication tasks suit Self-Refine because quality there is largely a matter of completeness, structure, clarity, and constraint satisfaction, all of which a critic can assess. Drafting a report against a brief, tightening an explanation for a particular audience, checking that every claim in a summary is supported by the source text, or ensuring a response addresses every part of a multi-part question are all cases where a critique pass catches omissions the authoring pass missed. The caution is factual accuracy: a critic can flag unsupported claims, but verifying them requires retrieval or sources, not introspection.
+
+For autonomous agents operating tools and environments, Reflexion's lesson memory is the key contribution. An agent that books travel, manages files, or operates software will fail in patterned ways, and converting each failure into a stored, readable lesson is cheaper and faster than retraining. Combined with human review of those lessons, it gives operators a lever they can actually inspect and edit: if the agent keeps making the same mistake, the reflection buffer shows what it believes it learned, and a person can correct the lesson directly. Few other learning mechanisms offer that degree of legibility.
+
+## The research landscape around self-correction
+
+Self-Refine and Reflexion did not arrive in isolation, and placing them in the wider landscape helps calibrate expectations. Constitutional AI, from Anthropic, uses a model to critique and revise its own responses against a written set of principles, then uses those revisions in training — self-critique in service of weight updates rather than inference-time loops. CRITIC showed that models correct themselves far more reliably when critique is grounded in external tools, such as search engines, calculators, and code interpreters, reinforcing the lesson that anchored feedback beats introspection. Tree-of-thoughts methods explore multiple reasoning paths and evaluate partial states, spending compute on search rather than revision. Verifier and process-reward models train separate judges to score answers or reasoning steps, giving the generator an external critic whose blind spots differ from its own. Multi-agent debate has several model instances argue toward an answer, which can surface errors that a single self-critic misses, at considerable cost.
+
+The critical literature is equally important. Studies of intrinsic self-correction found that without external feedback, models frequently fail to improve reasoning answers and sometimes make them worse, flipping correct answers to incorrect ones when prompted to reconsider. That finding does not invalidate Self-Refine or Reflexion; it delineates their territory. Refinement shines on tasks with checkable form, completeness, and constraints, and where feedback can be grounded. Reflection shines where an environment or evaluator supplies a trustworthy signal. Where neither condition holds — hard questions with no verifier and no environment — self-critique should be treated as a weak instrument, and better tools are retrieval, tools, trained verifiers, or human review.
+
+There is also a forward-looking question about training models to internalize these loops. If critique-and-revise behavior is valuable at inference time, it is natural to train models that spontaneously check their work, allocate more computation to hard problems, and learn from failure within an episode. Reasoning models that spend long internal chains verifying intermediate steps are, in one view, exactly that internalization. The explicit loops described here remain valuable even so, because they are controllable, inspectable, and applicable to any model, including ones whose internals you cannot change.
+
+## Frequently asked questions
+
+### What is the main difference between Self-Refine and Reflexion?
+
+Self-Refine improves a single output through cycles of critique and revision within one task, with the model acting as its own critic. Reflexion improves future attempts: after acting in an environment and receiving an evaluation, the agent writes a verbal reflection on the failure, stores it in episodic memory, and uses it to guide the next trial. One is editing; the other is learning from experience.
+
+### Do these methods retrain or fine-tune the model?
+
+No. Both frameworks leave the model's weights untouched. All improvement comes from how inference is structured: extra critique and revision calls in Self-Refine, and stored textual reflections included in context in Reflexion. That makes them cheap to adopt and easy to inspect, but also means the improvement disappears if the loop or the memory is removed.
+
+### Why does self-correction sometimes make answers worse?
+
+Because the critic shares the author's blind spots. If the model holds a misconception, it will generate from it and then approve the result. Critics can also invent defects, praise fluent but wrong text, or pressure the refiner into damaging correct material, and repeated rounds can drift or oscillate. Anchoring feedback in tests, tools, sources, or concrete rubrics, capping iterations, and keeping the best-scoring version rather than the last one all reduce the risk.
+
+### How many refinement iterations or reflection trials are worthwhile?
+
+In most reported systems, the first two or three refinement rounds capture the bulk of the gain, after which returns diminish and regression risk grows. Reflexion experiments typically used a handful of trials per task. The right number is an empirical question for your task and budget: measure quality and cost per round, and stop when improvement no longer justifies another model call.
+
+### Can Self-Refine and Reflexion be used together?
+
+Yes, and production agents often nest them. An outer Reflexion loop can store lessons across attempts at a task, while an inner Self-Refine loop polishes each attempt's output before it is evaluated. A coding agent, for example, might refine its patch against test feedback within an attempt and reflect on persistent failure patterns across attempts.
+
+## Conclusion
+
+Self-Refine and Reflexion rest on a simple, powerful observation: a language model that is given structured opportunities to review, revise, and remember will outperform the same model asked for a single unreviewed answer, provided the feedback it receives is specific and grounded. Self-Refine turns one model into author, critic, and editor in rotation, trading extra inference compute for drafts that better satisfy their requirements. Reflexion turns failure into written lessons held in episodic memory, giving agents a form of verbal reinforcement learning with no weight updates and full inspectability. Their limits are equally clear: a critic cannot reliably catch errors rooted in its own misconceptions, ungrounded introspection can entrench mistakes, and every loop multiplies cost. The craft lies in matching the loop to the task — concrete rubrics, executable checks, curated memory, firm stopping rules, and honest evaluation against the unrefined baseline. Done that way, an AI that critiques itself is not a gimmick but a disciplined engineering pattern, and one of the clearest demonstrations that how you structure a model's work can matter as much as the model itself.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy companions when you are drafting, refining, and polishing text with AI assistance:
+
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long articles and documents into clear, readable summaries.
+- [Grammar Checker](https://meridianparagon.com/grammar-checker) — catch grammar, spelling, and punctuation mistakes before you publish.
+- [Plagiarism Checker](https://meridianparagon.com/plagiarism-checker) — check whether your text overlaps with existing published content.
+- [Reading Time Calculator](https://meridianparagon.com/reading-time-calculator) — estimate how long an article takes to read at average speed.
+- [Gradient Descent and Optimisers](https://meridianparagon.com/blog/gradient-descent-and-optimisers) — a MeridianParagon guide to how models learn from error signals during training.

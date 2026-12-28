@@ -1,0 +1,185 @@
+import { Callout } from '@/components/Callout';
+
+## Sixteen cores, sixteen copies, one shared memory
+
+Imagine sixteen processor cores working on the same program. Each core has its own fast private cache, because waiting for main memory on every load would waste most of the machine's potential. Each cache quietly keeps copies of the data that core has used recently. Now one core updates a shared counter. Fifteen other cores may still be holding the old value in their private caches. If any of them reads that counter a moment later and sees the stale copy, the program does not merely become slow. It becomes wrong, in ways that are intermittent, timing dependent, and almost impossible to reproduce on demand.
+
+Cache coherence protocols exist to prevent exactly that failure. They are the set of hardware rules, messages, and per-line states that keep every core's view of shared memory honest, even though the physical reality is a crowd of private copies scattered across a chip, across chiplets, and sometimes across sockets. Coherence is invisible when it works. Programmers write ordinary loads and stores to shared variables, lock-free queues, reference counts, and flags, and the hardware makes those accesses behave as if there were one memory, not dozens of competing snapshots. This article explains how that illusion is maintained: what coherence actually guarantees, how the classic MESI family of states works, how snooping and directory protocols move ownership around, why transient states and message races make real designs far harder than textbook diagrams, and how coherence shapes the performance of multithreaded code through effects such as false sharing and line ping-ponging.
+
+![Illustration of multiple processor cores with private caches exchanging a highlighted cache line while stale copies in other cores are invalidated](/images/how-cache-coherence-protocols-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A cache coherence protocol tracks, for every cache line, who holds a copy and who is allowed to write it, and it forces a core to obtain exclusive ownership and invalidate everyone else's copy before modifying shared data, so no core ever reads a value that has already been replaced.
+</Callout>
+
+## Why private caches create a truth problem
+
+Caches exist because of locality. Programs reuse data, and they tend to touch neighboring data soon after. A private L1 cache next to each core can answer in a few cycles, while a trip to DRAM takes a few hundred. Without private caches, a modern multicore processor would be a collection of very fast engines all waiting at the same slow fuel pump. With private caches, each core mostly works from its own nearby copies, and the shared memory system only sees the misses.
+
+The price is replication. The same 64-byte cache line, the unit in which modern x86 and ARM processors move data between cache levels, can exist simultaneously in many private caches. Replication is wonderful for reading. If a thousand threads all read the same configuration table, each core can hold its own copy and read at full speed with no contention at all. Replication is dangerous for writing. The moment one copy changes, every other copy becomes a lie waiting to be believed.
+
+There are only a few possible responses to that danger. One option is to update every other copy whenever a write happens, which is called a write-update or write-broadcast approach. It keeps copies fresh, but it generates traffic for every store, including stores to data nobody else will read again, and a burst of writes to the same line can flood the interconnect. The dominant alternative is write-invalidate: before writing, a core makes sure it is the only holder, and all other copies are marked invalid. After that, it can write its private copy repeatedly at full speed, with no further messages, until another core asks for the line. Nearly every modern general-purpose processor uses some form of write-invalidate coherence, because most shared data is either read-mostly or written in phases by one core at a time, and invalidation traffic is paid once per change of ownership rather than once per store.
+
+It is worth pausing on the granularity. Coherence does not operate on individual variables, bytes, or words. It operates on whole cache lines, typically 64 bytes. That single fact explains a surprising amount of multithreaded performance behavior. Two variables that have nothing to do with each other logically can still be forced to travel together, invalidate each other, and fight over ownership simply because they happen to share a line. The protocol neither knows nor cares what your data structures mean. It sees addresses, lines, and states.
+
+## What coherence guarantees, precisely
+
+Textbooks usually define coherence with two invariants, and they are worth stating carefully because they are narrower than many programmers assume.
+
+The first is the single-writer, multiple-reader invariant. At any moment, for a given cache line, either one core may hold a writable copy and no other core holds a readable copy, or several cores may hold readable copies and none of them may write. Never both. This is the rule that makes a write safe: when a core modifies a line, it knows no one else can be looking at the old version.
+
+The second is the data-value invariant. The value returned by a read must be the value of the most recent write to that address, where most recent is defined by a serialization order that the hardware establishes for accesses to that one location. If core A writes a value and that write has completed in the coherence order, and core B later reads the same address, B must not receive an older value. Writes to a single location are seen by everyone in the same order. This property is sometimes described as writes to one address being globally ordered, even if different addresses are observed in different orders by different cores.
+
+Notice what is not promised. Coherence says nothing, by itself, about the relative order in which writes to different addresses become visible. If a producer writes data into a buffer and then sets a ready flag, coherence alone does not guarantee that a consumer who sees the flag will also see the buffer contents. That ordering question belongs to the memory consistency model, the contract between hardware and software about reordering, store buffers, fences, and atomic operations. Coherence is about one location at a time. Consistency is about many locations together. Confusing the two is a classic source of bugs in lock-free programming, and we will return to the distinction later.
+
+Coherence also does not promise that a write becomes visible instantly, or that main memory always holds the newest value. In a write-back cache hierarchy, the freshest copy of a line may live only in one core's private cache for a long time, while DRAM holds something stale. That is fine, as long as every request for that line is routed, directly or indirectly, to the core that holds the truth. The protocol's real job is not to keep memory updated. It is to make sure requests always find the current version, wherever it happens to be.
+
+## Ownership: the idea underneath everything
+
+Most coherence protocols can be understood through one concept: ownership. For each line, at most one cache is the owner, meaning it is responsible for supplying the current data and for answering requests. Other caches may hold shared, read-only copies, or no copy at all. When a core wants to read a line it does not have, it issues a request, and the data arrives either from memory, from a shared last-level cache, or from the current owner. When a core wants to write a line it does not exclusively own, it must first acquire ownership, which means collecting invalidations from every other holder and receiving the current data if it does not already have it.
+
+Ownership transfer is the expensive operation in shared-memory programming, and it is worth internalizing the cost scale. A hit in a private L1 cache takes roughly four cycles. Getting a line from another core on the same chip might take a few tens of cycles. Getting it from a core on another chiplet or socket can take well over a hundred. A contended lock, an atomic counter hammered by many threads, or a queue head pointer that bounces between cores is slow precisely because ownership of that one line keeps changing hands, and each handoff is a round trip through the interconnect with invalidations and acknowledgments attached.
+
+This is also why read-mostly sharing scales beautifully while write sharing does not. Reads can be replicated without limit. Writes must be serialized through ownership. Every scalability problem in shared-memory software, from a hot lock to a false-sharing accident, is at bottom a story about too many cores wanting to own the same line too often.
+
+<Callout title="A useful analogy" tone="blue">
+Think of a shared document in an office where everyone may keep a photocopy for reading. Anyone may read their copy at any time. But to edit the document, one person must collect and shred every other photocopy first, so nobody can accidentally read yesterday's version. Editing is then free and private until someone else needs the document, at which point the edited original is handed over or new photocopies are made. Cache coherence is that shredding rule, enforced by hardware at billions of operations per second.
+</Callout>
+
+## The MESI states
+
+The classic protocol is named MESI, after the four states a cache line can occupy in a private cache. Real processors use richer variants, but MESI contains the essential logic, and every extension is best understood as a refinement of it.
+
+| State | Meaning | Can read? | Can write? | Memory up to date? |
+| --- | --- | --- | --- | --- |
+| Modified | This cache holds the only copy, and it has been changed | Yes | Yes | No, this cache has the truth |
+| Exclusive | This cache holds the only copy, and it matches memory | Yes | Yes, silently becomes Modified | Yes |
+| Shared | Other caches may also hold copies; none may write | Yes | No, must upgrade first | Usually yes |
+| Invalid | The copy, if present at all, is stale and unusable | No | No | Not relevant |
+
+The Modified state is the ownership state in its strongest form. The line is dirty, meaning it differs from the next level of the hierarchy, and this cache is solely responsible for it. If another core requests the line, this cache must supply the data, and it may write the line back toward memory or hand responsibility to the requester. If the line is evicted, it must be written back, because discarding it would lose data.
+
+The Exclusive state is a quiet optimization with large practical value. It means this cache is the only holder, but the line is still clean. Because nobody else has a copy, the core may write without sending any messages at all, silently transitioning to Modified. Without an Exclusive state, a core that reads a line nobody else wants, then writes it, would have to broadcast an upgrade request just to invalidate copies that do not exist. Exclusive captures the common case of private data, which in many programs is most data, and lets it be written for free.
+
+The Shared state is the replicated read-only state. Many caches may hold the line in Shared, and reads proceed locally. A write requires an upgrade: the core asks for exclusive ownership, every other holder invalidates its copy and acknowledges, and only then may the store proceed. That acknowledgment requirement matters. The writer cannot simply fire off invalidations and start writing, because a slow invalidation might leave another core reading stale data after the write. The protocol must know that the old copies are gone, or at least that they can no longer be read, before the new value becomes the truth.
+
+The Invalid state means the line slot holds nothing usable. A read or write to an invalid line is a miss, and the cache must fetch the line in Shared or Exclusive or Modified form, depending on the intent and on what other caches hold.
+
+## A walk through everyday scenarios
+
+Consider three cores, A, B, and C, and one line containing a shared variable. Initially nobody holds it. Core A reads the variable. Its cache misses and requests the line. No other cache has it, so the line arrives from the shared last-level cache or memory, and A installs it in Exclusive. A reads again and hits locally. Now A writes the variable. Because the line is Exclusive, no messages are needed; the state becomes Modified and the store completes at cache speed. So far, coherence has cost nothing beyond the first miss, which is exactly the design goal for private or effectively private data.
+
+Next, core B reads the same variable. B misses and requests the line. The system must discover that A holds the only, modified copy. A supplies the current data, either directly to B or through the shared cache, and A's line transitions from Modified to Shared. B installs the line in Shared. Memory may also be updated at this point, depending on the design, so that the Shared copies match the next level. Now both cores can read freely.
+
+Now core B wants to write. Its line is Shared, so it issues an upgrade request, often called a read-for-ownership or invalidate request. A receives the invalidation, moves its copy to Invalid, and acknowledges. Once B knows it is alone, its line becomes Modified and the write proceeds. If A then reads the variable again, A misses, requests the line, B supplies the new value and drops to Shared, and the cycle repeats. Each change of writer costs a round trip. If A and B alternate writing in a tight loop, the line ping-pongs between them and throughput collapses to one write per interconnect round trip, no matter how fast the cores themselves are. That is not a malfunction. It is coherence doing its job, and the fix is in software: batch the work, partition the data, or stop sharing the line so frequently.
+
+
+## Snooping versus directories: how requests find the truth
+
+Every coherence protocol must answer one question on every miss: who, if anyone, holds this line, and in what state? There are two classic families of answers.
+
+In a snooping protocol, all caches watch, or snoop, a shared interconnect, historically a bus. When a core misses, it broadcasts its request, and every other cache checks whether it holds the line and responds accordingly. If a cache holds the line in Modified, it intervenes and supplies the data, and memory is told to stay quiet. Snooping is conceptually simple, and the broadcast naturally serializes requests: everyone sees the same requests in the same order on the bus, which makes correctness arguments comparatively clean. Its weakness is scale. Broadcasting every miss to every core costs bandwidth and energy, and each cache must spend tag-checking effort on requests that mostly do not concern it. Snooping worked beautifully for a handful of cores on a bus. It does not work for sixty-four cores across chiplets.
+
+In a directory protocol, a directory records, for each line, which caches hold copies and in what state. The directory is usually distributed, with entries near the shared last-level cache slices or near the memory controllers responsible for each address range. When a core misses, it asks the directory, and the directory forwards the request only to the caches that matter: the owner, if there is one, or the set of sharers who must invalidate. Traffic becomes point-to-point and proportional to actual sharing, which scales to large core counts and multiple sockets. The price is complexity. Directory entries consume storage, sharer lists must be maintained, and because messages now travel on a network with variable delays rather than a single ordered bus, races multiply. A request, an invalidation, an eviction, and a writeback concerning the same line can all be in flight at once, crossing each other in the network, and the protocol must produce a correct result for every interleaving.
+
+Modern processors are firmly in the directory camp, often with refinements that blur the line. A shared last-level cache can act as a natural directory point: if the LLC is inclusive, meaning anything in a private cache is also present in the LLC, then the LLC's tags effectively know which lines might be held privately, and a snoop filter can record which cores to bother. Intel has used snoop filters and directory-like structures in its server parts for years, and AMD's chiplet designs coordinate coherence across core complexes through the I/O die and its fabric. ARM's architecture defines coherence in terms of shareability domains, inner and outer, and its interconnects implement directory-based protocols such as the CHI specification, where a home node manages each line's state and sends targeted snoops. The names differ, but the pattern is the same: find the owner or the sharers, involve only them, and keep everyone else out of the conversation.
+
+| Approach | How holders are found | Traffic pattern | Scales to | Main cost |
+| --- | --- | --- | --- | --- |
+| Snooping | Every cache watches every request | Broadcast | A few cores | Bandwidth and tag checks for all |
+| Directory | A directory records sharers and owner | Point-to-point, targeted | Dozens to hundreds of cores | Directory storage and protocol complexity |
+| Snoop filter in LLC | Shared cache tracks likely holders | Mostly targeted, some filtering | Large chips and servers | Filter capacity and inclusivity trade-offs |
+
+## Beyond MESI: MOESI, MESIF, and friends
+
+MESI has an inefficiency that shows up constantly. When a core holds a line in Modified and another core wants to read it, classic MESI makes the owner drop to Shared and typically writes the dirty data back toward memory, so that the Shared copies are clean. But if the owner is likely to write again soon, and the reader is just peeking, that writeback is wasted work, and the eventual re-upgrade costs another round trip.
+
+The MOESI protocol, used in various forms by AMD, adds an Owned state. A line in Owned is dirty, other caches may hold Shared copies, and the owner remains responsible for supplying the current data and eventually writing it back. Sharing a modified line no longer forces a writeback to memory; the owner keeps responsibility while readers get their copies. This is especially valuable when data is produced by one core and consumed by others repeatedly, a pattern everywhere in pipelines and producer-consumer queues.
+
+Intel's MESIF adds a Forward state instead. Among several caches holding a line in Shared, one is designated the forwarder, responsible for responding to future requests for that line. Without a forwarder, a request for a widely shared line might be answered by memory even though copies sit in nearby caches, or several sharers might respond at once. The Forward state picks one responder, which keeps latency low and traffic tidy. When the forwarder evicts the line, responsibility passes to another sharer or falls back to memory.
+
+Other designs add states for lines that are shared and dirty in different combinations, or distinguish between clean exclusive and dirty exclusive in finer ways. The pattern to remember is that extra states are optimizations for common sharing patterns. They do not change the invariants. Single writer or multiple readers, and reads return the latest write. Every added state must still be proven to preserve those rules under every message race, which is why protocol design is one of the most verification-heavy parts of processor engineering.
+
+## Transient states and the races textbooks hide
+
+The four MESI states describe stable situations. Real protocols spend much of their life in between. When a core issues an upgrade request, it cannot write yet; it is waiting for invalidations to be acknowledged. Meanwhile, another core may issue its own request for the same line, an invalidation may arrive for a line that is being evicted, or a data response may cross an invalidation in the network. To handle this, real controllers implement many transient states: waiting for data, waiting for acknowledgments, holding a line that is being invalidated, and so on, along with rules for which incoming messages to accept, which to queue, and which to reject with a negative acknowledgment so the requester retries.
+
+Negative acknowledgments, or NACKs, are a pragmatic pressure valve. If a cache or directory is busy with a conflicting transaction on the same line, rather than queueing indefinitely it can tell the requester to try again later. That simplifies the state machine enormously, at the cost of retry traffic and the need to guarantee forward progress so that two cores do not NACK each other forever. Fairness mechanisms, ordering points at the home node, and careful prioritization keep livelock at bay.
+
+<Callout title="Why verification dominates protocol design" tone="amber">
+A coherence protocol is a distributed algorithm running in hardware, where messages can be delayed, reordered, and retried, and where a single missed race can corrupt data silently once in a billion operations. Designers therefore model protocols formally and check them with model checkers and theorem provers before silicon, because testing alone cannot explore the astronomical number of interleavings. When you trust a lock or an atomic counter, you are trusting that proof effort.
+</Callout>
+
+## Inclusion, the last-level cache, and where lines live
+
+Coherence interacts with cache hierarchy design through inclusion policy. In an inclusive hierarchy, any line present in a private cache is also present in the shared last-level cache. Inclusion makes coherence bookkeeping easy, because the LLC knows about every privately held line and can direct snoops, and evicting a line from the LLC forces back-invalidations of private copies, which keeps the invariant tidy. The cost is capacity: the LLC duplicates what private caches hold, so effective total capacity is less than the sum of the parts, and back-invalidations can evict lines that cores are actively using.
+
+In an exclusive hierarchy, a line lives in exactly one level, maximizing capacity but complicating the search for the current copy. Many modern designs are non-inclusive and non-exclusive, often abbreviated NINE: the LLC may or may not contain lines held privately, and coherence is maintained with directories or snoop filters that are somewhat decoupled from the data array. This gives designers freedom to size the LLC for capacity rather than for bookkeeping, at the cost of more intricate state tracking.
+
+For programmers, the visible consequence is that the effective cache available to a workload, and the latency of getting a line from another core versus from the LLC versus from memory, depend on these choices. A line produced by one core and consumed by another on the same chip may transfer cache-to-cache without ever reaching DRAM. The same transfer across sockets traverses an inter-socket link with far higher latency, which is why NUMA awareness, thread placement, and memory placement matter so much on servers. Coherence makes remote data correct. It does not make it close.
+
+## Coherence is not consistency
+
+Return now to the distinction flagged earlier, because it is the point where hardware behavior meets programming language rules. Coherence guarantees that writes to a single address are observed in a single global order and that a read returns the latest write in that order. Consistency, defined by a memory model, governs how accesses to different addresses may be reordered by the compiler, by out-of-order execution, by store buffers, and by the interconnect.
+
+Consider a flag pattern. A producer writes a payload, then writes a flag saying the payload is ready. A consumer reads the flag, sees it set, then reads the payload. Coherence alone permits a failure: the flag write could become visible to the consumer before the payload write does, because the two writes travel through different lines and the hardware is under no coherence obligation to order them relative to each other. Real systems solve this with ordering rules. Strongly ordered architectures such as x86 provide comparatively strict guarantees, often summarized as total store order, where stores become visible in program order. Weaker models, such as ARM's, allow more reordering for performance and require explicit barriers or acquire and release operations at synchronization points. Programming languages layer their own models on top, with atomics, mutexes, and fences compiling down to whatever instructions the architecture needs.
+
+The practical lesson is that coherence is necessary but not sufficient for correct concurrent programming. It ensures each shared variable behaves sensibly on its own. It does not turn a collection of shared variables into a transaction. Locks, atomics with proper ordering, and well-tested concurrency libraries exist to bridge that gap, and their implementations ultimately rely on coherence to make the underlying flag or counter itself trustworthy.
+
+## False sharing and other ways coherence bites
+
+The most famous performance pathology in this area is false sharing. Two threads on different cores repeatedly write two different variables that happen to lie in the same 64-byte line. Logically there is no sharing at all. Physically, each write requires exclusive ownership of the whole line, so ownership bounces between the cores, each write invalidating the other thread's copy and forcing a transfer. Throughput can drop by an order of magnitude or more compared with the same code with the variables padded onto separate lines.
+
+False sharing hides in innocent places: an array of per-thread counters, fields of a struct updated by different threads, the head and tail pointers of a queue, or reference counts sitting next to hot data. The standard defenses are padding and alignment, placing per-thread data on separate lines, using thread-local accumulation with occasional merging, and designing data structures so that fields written by different threads are physically separated. Many languages and libraries now expose cache-line alignment explicitly, precisely because this effect is so common and so costly.
+
+True sharing can bite just as hard. A single atomic counter incremented by many threads serializes on ownership transfers; each increment is effectively a round trip. Scalable designs replace one hot counter with per-core counters that are summed when read, shard locks, or use combining techniques where requests are batched. Read-mostly data should be replicated or kept in Shared state and protected from accidental writes, because a single stray write to a widely shared line invalidates every copy and causes a thundering refetch. Even atomic read-modify-write operations that do not change the value, such as a compare-and-swap that fails, may still acquire ownership and disturb everyone, which is why careful lock-free code reads first and only attempts the atomic when success is likely.
+
+## Coherence beyond the CPU: GPUs, chiplets, and CXL
+
+The coherence story no longer ends at the CPU cores. Graphics processors have their own caches and historically used weaker coherence, with explicit synchronization points between kernels. Modern integrated designs increasingly offer coherent shared memory between CPU and GPU, so a pointer can be passed back and forth without manual copying, which demands protocols that span very different kinds of agents with very different access patterns. A GPU with thousands of threads cannot participate in fine-grained invalidation traffic the way a CPU core does, so designs use a mix of coherence at synchronization boundaries, directory tracking at coarse granularity, and careful rules about which memory is coherent and which is merely shared.
+
+## How to write code that coherence likes
+
+The good news is that the rules for cooperating with coherence are simple to state, even if applying them well takes judgment.
+
+Keep shared writable data partitioned. If each thread mostly writes its own data, ownership stays put and writes are free. Combine results occasionally rather than continuously. Treat every shared write as potentially expensive and every shared read as cheap, and design accordingly: publish data once, let many cores read it, and avoid mutating widely shared structures in place when a new version can be swapped in with a single pointer update.
+
+Separate data written by different threads onto different cache lines, using alignment and padding where counters, queue indices, or per-thread state sit near each other. Prefer read-then-atomic patterns over blind atomic attempts. Use locks and atomics from well-tested libraries rather than inventing synchronization, because the ordering rules that sit on top of coherence are easy to get subtly wrong. And measure: hardware performance counters can report coherence-related events such as modified-line transfers and remote cache hits, turning a vague suspicion about sharing into a number you can act on.
+
+## Frequently asked questions
+
+### What is the difference between cache coherence and cache consistency?
+
+Coherence concerns a single memory location: it guarantees that writes to that location are seen in one global order and that a read returns the most recent write in that order. Consistency, or the memory model, concerns the ordering of accesses to different locations as observed by different cores, including what reordering the compiler and hardware may perform. Coherence makes each shared variable trustworthy; consistency rules, fences, and synchronization make multi-variable communication correct.
+
+### Why does a write require invalidating other caches instead of updating them?
+
+Invalidation is paid once per change of ownership, after which the writer can store repeatedly at full cache speed with no messages. Updating every copy on every store would generate traffic proportional to the number of stores and the number of sharers, including for data nobody reads again. Because most shared data is read-mostly or written in phases by one core, write-invalidate is far more efficient in practice, which is why modern processors use it.
+
+### What is false sharing, and how do I fix it?
+
+False sharing occurs when different threads write different variables that happen to share one 64-byte cache line. Each write needs exclusive ownership of the entire line, so ownership bounces between cores and performance collapses despite there being no logical sharing. The fix is to separate the variables onto different lines with padding or alignment, restructure per-thread data, or accumulate values thread-locally and merge them occasionally.
+
+### Does coherence mean main memory always has the latest value?
+
+No. With write-back caches, the newest copy of a line often exists only in one core's private cache in the Modified or Owned state, while DRAM holds an older version. Coherence guarantees that any request for that line is directed to the holder of the current value, not that memory is continuously updated. The dirty line is written back when it is evicted or when the protocol requires it.
+
+### Why do atomic counters scale poorly across many threads?
+
+Every atomic increment needs exclusive ownership of the counter's cache line. With many threads incrementing at once, ownership transfers from core to core, and each transfer costs an interconnect round trip with invalidations and acknowledgments. The counter becomes a serialization point. Scalable alternatives use per-core counters that are summed on read, sharding, or batching, so that the common case touches only private data.
+
+## Conclusion
+
+Cache coherence is the invisible contract that lets dozens of private caches pretend to be one shared memory. Its rules are compact: one writer or many readers, never both, and reads return the latest write to that address. Its implementation is anything but compact, involving per-line states such as Modified, Exclusive, Shared, and Invalid, refinements such as Owned and Forward, directory structures that track sharers across chiplets and sockets, transient states that absorb message races, and formal verification efforts that exist because a single overlooked interleaving can corrupt data silently.
+
+For programmers, coherence explains both the magic and the traps of shared-memory concurrency. Read sharing is nearly free, write sharing is serialized through ownership transfers, and the 64-byte line is the true unit of sharing whether your data structures acknowledge it or not. Design for partitioned writes, replicated reads, and lines that do not bounce, respect the ordering rules that sit above coherence, and the hardware will keep every core's view of memory honest at a speed that still feels, on reflection, slightly unreasonable.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the low-level ideas in this article:
+
+- [Data Size Converter](https://meridianparagon.com/data-size-converter) — convert between bytes, kilobytes, megabytes, and gigabytes when comparing cache lines, cache levels, and memory sizes.
+- [Speed Test](https://meridianparagon.com/speed-test) — measure your connection speed and reflect on how latency and bandwidth shape every distributed system, on chip or across the internet.
+- [Number Base Converter](https://meridianparagon.com/number-base-converter) — convert values between binary, decimal, and hexadecimal while exploring how addresses and tags are encoded.
+- [Binary Hex Text Converter](https://meridianparagon.com/binary-hex-text-converter) — translate text to and from binary and hex to see exactly what bytes move between caches.
+- [Unicode ASCII Converter](https://meridianparagon.com/unicode-ascii-converter) — look up the numeric codes behind characters, the same codes your cores load, compare, and share.

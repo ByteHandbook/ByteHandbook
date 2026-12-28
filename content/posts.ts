@@ -1,3 +1,13 @@
+import HowCacheCoherenceProtocolsWork from './posts/how-cache-coherence-protocols-work.mdx';
+import HowUnderwaterCommunicationWorks from './posts/how-underwater-communication-works.mdx';
+import HowProcessRewardModelsWork from './posts/how-process-reward-models-work.mdx';
+import HowNeuralRenderingWorks from './posts/how-neural-rendering-works.mdx';
+import HowCssScrollSnapWorks from './posts/how-css-scroll-snap-works.mdx';
+import HowClickjackingAttacksWork from './posts/how-clickjacking-attacks-work.mdx';
+import HowSegmentTreesWork from './posts/how-segment-trees-work.mdx';
+import HowAutomatedTrainsDriveThemselves from './posts/how-automated-trains-drive-themselves.mdx';
+import HowPythonDecoratorsWork from './posts/how-python-decorators-work.mdx';
+import HowSelfRefineAndReflexionAgentsWork from './posts/how-self-refine-and-reflexion-agents-work.mdx';
 import HowMemoryBandwidthHbmWork from './posts/how-memory-bandwidth-hbm-work.mdx';
 import HowSatellitePhoneNetworksWork from './posts/how-satellite-phone-networks-work.mdx';
 import HowMixtureOfAgentsModelsWork from './posts/how-mixture-of-agents-models-work.mdx';
@@ -309,6 +319,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-cache-coherence-protocols-work',
+    tags: ['cache coherence','mesi','multicore','cpu'],
+    title: 'How Cache Coherence Protocols Work: Keeping Every Core View of Memory Honest',
+    description: 'MESI states, snooping and directories: how multicore chips keep every core cache consistent without giving up speed.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cache-coherence-protocols-work.jpg', popular: 90, Content: HowCacheCoherenceProtocolsWork,
+  },
+  {
+    slug: 'how-underwater-communication-works',
+    tags: ['underwater communication','acoustics','ocean','modems'],
+    title: 'How Underwater Communication Works: Talking Through the Ocean',
+    description: 'Sound instead of radio: acoustic modems, optical links and the physics that makes underwater networking so hard.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-underwater-communication-works.jpg', popular: 90, Content: HowUnderwaterCommunicationWorks,
+  },
+  {
+    slug: 'how-process-reward-models-work',
+    tags: ['process reward models','rlhf','reasoning','llm'],
+    title: 'How Process Reward Models Work: Grading Every Step of a Reasoning Chain',
+    description: 'Rewarding each reasoning step instead of only the final answer: how process reward models train and guide better AI reasoning.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-process-reward-models-work.jpg', popular: 90, Content: HowProcessRewardModelsWork,
+  },
+  {
+    slug: 'how-neural-rendering-works',
+    tags: ['neural rendering','nerf','graphics','ai'],
+    title: 'How Neural Rendering Works: AI That Draws the Scene',
+    description: 'NeRFs, Gaussian splatting and learned shaders: how neural networks capture and render 3D scenes from photos.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-neural-rendering-works.jpg', popular: 90, Content: HowNeuralRenderingWorks,
+  },
+  {
+    slug: 'how-css-scroll-snap-works',
+    tags: ['css','scroll snap','carousel','web design'],
+    title: 'How CSS Scroll Snap Works: Carousels and Galleries Without JavaScript',
+    description: 'Scroll snap types, alignment and padding: building smooth carousels and galleries with pure CSS, no JavaScript required.',
+    category: 'Web Development', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scroll-snap-works.jpg', popular: 90, Content: HowCssScrollSnapWorks,
+  },
+  {
+    slug: 'how-clickjacking-attacks-work',
+    tags: ['clickjacking','web security','x-frame-options','csp'],
+    title: 'How Clickjacking Works: The Invisible Frame Over Your Click',
+    description: 'Transparent iframes, UI redressing and the headers that stop them: how clickjacking tricks users into clicking what they cannot see.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-clickjacking-attacks-work.jpg', popular: 90, Content: HowClickjackingAttacksWork,
+  },
+  {
+    slug: 'how-segment-trees-work',
+    tags: ['segment trees','data structures','range queries','algorithms'],
+    title: 'How Segment Trees Work: Range Queries at Logarithmic Speed',
+    description: 'Range sums, lazy propagation and interval trees: how segment trees answer range queries and updates in logarithmic time.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-segment-trees-work.jpg', popular: 90, Content: HowSegmentTreesWork,
+  },
+  {
+    slug: 'how-automated-trains-drive-themselves',
+    tags: ['automated trains','driverless metro','cbtc','transport'],
+    title: 'How Automated Trains Drive Themselves: Driverless Metros Explained',
+    description: 'CBTC signaling, grades of automation and platform safety: how driverless metros run themselves safely every day.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-trains-drive-themselves.jpg', popular: 90, Content: HowAutomatedTrainsDriveThemselves,
+  },
+  {
+    slug: 'how-python-decorators-work',
+    tags: ['python','decorators','functions','programming'],
+    title: 'How Python Decorators Work: Wrapping Functions With Behavior',
+    description: 'Closures, functools.wraps and decorator factories: how Python decorators add logging, caching and retries without touching function code.',
+    category: 'Programming', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-python-decorators-work.jpg', popular: 90, Content: HowPythonDecoratorsWork,
+  },
+  {
+    slug: 'how-self-refine-and-reflexion-agents-work',
+    tags: ['self-refine','reflexion','ai agents','llm'],
+    title: 'How Self-Refine and Reflexion Agents Work: AI That Critiques Itself',
+    description: 'Feedback loops and verbal reinforcement: how Self-Refine and Reflexion let language models critique and improve their own work.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-refine-and-reflexion-agents-work.jpg', popular: 90, Content: HowSelfRefineAndReflexionAgentsWork,
+  },
   {
     slug: 'how-memory-bandwidth-hbm-work',
     tags: ['hbm', 'memory bandwidth', 'gpu', 'dram'],

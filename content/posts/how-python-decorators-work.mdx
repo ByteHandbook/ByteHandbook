@@ -1,0 +1,225 @@
+import { Callout } from '@/components/Callout';
+
+## A function, wrapped in extra behavior
+
+Every experienced Python programmer eventually writes the same boilerplate around otherwise clean functions. A function that fetches a record also needs to log how long the fetch took. A function that handles a web request also needs to check that the caller is signed in. A function that computes something expensive also needs to remember previous answers so it does not repeat the work. A function that calls a flaky network service also needs to retry when the call fails. In each case the core logic is short and clear, while the surrounding behavior — timing, authorization, caching, retrying, validation, registration — is generic, repetitive, and easy to get subtly wrong when it is copied from place to place. Python decorators exist to separate those two concerns. A decorator takes a function, wraps it in additional behavior, and returns a new callable that looks and behaves like the original from the outside, except for the behavior that was added.
+
+That one sentence contains the whole idea, and yet decorators confuse many learners for months, usually because several distinct concepts arrive at once: functions as values, closures, the at-sign syntax, arguments passed through wrappers, metadata preservation, and decorators that themselves take arguments. None of those pieces is individually hard. The difficulty is seeing how they compose. This article builds the idea from the ground up. We will start with the fact that Python functions are ordinary objects that can be passed around and returned, then add closures, then write a first decorator by hand, then examine the syntax that makes it readable. After that we will cover the production details that separate a toy example from a decorator you can safely use in a large codebase: preserving names and signatures, accepting decorator arguments, decorating methods and classes, stacking several decorators in the right order, handling asynchronous functions, and avoiding the classic traps around shared state and import-time side effects. Finally, we will survey where decorators genuinely shine — web frameworks, caching, access control, testing, and registration systems — and where a different tool, such as a context manager or plain composition, is the better choice.
+
+![A glowing serpent coiled around a bright function core wrapped in translucent teal, amber, and violet layers with small orbiting icons for timing, security, caching, and logging](/images/how-python-decorators-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A decorator is a callable that receives a function and returns a replacement callable; writing the at-sign form above a function definition is exactly equivalent to defining the function and then immediately rebinding its name to the result of passing it through the decorator.
+</Callout>
+
+## Functions are objects, and that changes everything
+
+In many languages a function is a piece of syntax: you declare it, you call it, and that is all you can do with it. In Python a function is a value, in the same way that a number, a string, or a list is a value. When you define a function, Python creates a function object and binds a name to it. You can assign that object to another name, store it in a list or a dictionary, pass it as an argument to another function, and return it from a function. You can inspect its attributes, such as its name and its documentation string, and you can even attach new attributes to it. This property is often called first-class functions, and it is the foundation on which decorators, callbacks, sorting keys, event handlers, and much of Python's functional style all rest.
+
+Consider a small example. A function that greets someone can be assigned to a second name, and calling either name runs the same code. More importantly, a function can be handed to another function that decides when and how to call it. That is what happens every time you pass a key function to a sorting routine: you are not calling the key function yourself; you are giving the sorter a piece of behavior to apply to each element. Decorators push the same idea one step further. Instead of passing a function to be called later, you pass a function to be transformed now, and the transformation produces a new function that you call in its place.
+
+The second ingredient is the closure. When a function is defined inside another function, the inner function can refer to variables from the enclosing scope, and it keeps access to those variables even after the outer function has returned. This is not a copy of the values at definition time; it is a live reference to the enclosing variables, packaged into cells that travel with the inner function object. Closures are how a wrapper remembers which original function it is supposed to call, along with any configuration the decorator was given. If you understand first-class functions and closures, you already understand the machinery of decorators. Everything else is convention and care.
+
+```python
+def make_greeter(prefix):
+    def greet(name):
+        return prefix + ", " + name
+    return greet
+
+hello = make_greeter("Hello")
+print(hello("Ada"))        # Hello, Ada
+print(hello.__name__)      # greet
+```
+
+In this example the inner function closes over the prefix variable. Each call to the outer function creates a fresh environment, so two greeters built with different prefixes remain independent. A decorator is essentially this pattern with a specific job: the value being closed over is the original function, and the returned inner function adds behavior before, after, or around the call to that original.
+
+## Your first decorator, written two ways
+
+Suppose you want to know how long certain functions take to run. The naive approach edits every function to record a start time, compute a duration, and print or log the result. That pollutes the logic, and removing the instrumentation later means editing every function again. The decorator approach writes the timing behavior once, as a function that accepts the target function and returns a wrapper.
+
+```python
+import time
+from functools import wraps
+
+def timed(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return func(*args, **kwargs)
+        finally:
+            elapsed = time.perf_counter() - start
+            print(func.__name__, "took", round(elapsed, 4), "seconds")
+    return wrapper
+
+@timed
+def fetch_report(report_id):
+    time.sleep(0.2)
+    return {"id": report_id, "rows": 42}
+
+result = fetch_report(7)
+```
+
+Several details in this short program deserve attention because they recur in every well-written decorator. The wrapper accepts arbitrary positional and keyword arguments and forwards them unchanged, so it works for a function of any signature. It returns whatever the original function returns, because a wrapper that forgets the return statement silently turns every result into None, one of the most common beginner bugs. It uses a finally block so the timing message appears even when the wrapped function raises an exception, and it does not swallow that exception, so callers still see failures. And it applies the wraps helper from the functools module, which copies the original function's name, documentation, and other metadata onto the wrapper, a step whose importance becomes clear in the section on metadata below.
+
+The at-sign syntax is pure shorthand. Placing the decorator name above the function definition means Python defines the function, passes it to the decorator, and binds the function's name to whatever the decorator returns. You could write the same thing in two explicit steps — define the function, then reassign its name to the decorated version — and the result would be identical. This equivalence is worth internalizing because it explains both the power and the surprises of decorators. The name in your module no longer refers to the function you wrote; it refers to the wrapper. The original function still exists, reachable through the closure and through a special attribute that the wraps helper sets, but ordinary calls go through the added behavior. Decoration happens once, at definition time, which for module-level functions means at import time. The wrapper body, by contrast, runs on every call. Keeping those two moments separate in your mind — decoration time versus call time — prevents a whole family of misunderstandings, such as expecting decorator code to run per call or expecting wrapper code to run at import.
+
+<Callout title="Decoration time versus call time" tone="orange">
+Code in the decorator body outside the wrapper runs once, when the function is defined. Code inside the wrapper runs on every call. If a decorator opens a file, reads configuration, or registers the function in a table, that work happens at import time, with all the consequences that implies for startup speed and error handling.
+</Callout>
+
+## Arguments, return values, and exceptions
+
+A general-purpose wrapper must be transparent: it should accept everything the original accepts, pass it through faithfully, and return or raise exactly what the original would have, apart from the behavior it intentionally adds. The star-args and star-star-kwargs pattern achieves argument transparency, but it has a cost. Tools that inspect the wrapper see a generic signature rather than the real parameters, which affects help text, documentation generators, and frameworks that dispatch based on parameter names. The wraps helper mitigates this by copying metadata and by setting a wrapped attribute that signature-inspection tools follow, so in practice the standard library's inspection machinery reports the original signature. Some advanced libraries go further and generate a wrapper with a truly identical signature, but for most code the combination of generic forwarding and wraps is the accepted idiom.
+
+Transparency also means thinking about what the wrapper does with results and failures. A logging decorator should normally return the result untouched and let exceptions propagate, perhaps after recording them. A retry decorator deliberately intercepts exceptions, which is its purpose, but it must eventually re-raise the last failure rather than hiding it, and it should only retry failures that are plausibly transient. A caching decorator returns a stored result instead of calling the function, which changes observable behavior if the function has side effects or depends on changing external state. None of these are arguments against decorators; they are reminders that a wrapper is part of the function's contract. When you decorate a function, you are redefining what calling it means, and the redefinition should be deliberate, documented, and unsurprising to callers.
+
+Shared state deserves a mention here. A cache, counter, or registry created by a decorator is shared across every call, and in threaded programs it needs the same synchronization care as any other shared mutable data. Prefer the standard library's caching decorators over hand-rolled versions, because they already handle these concerns.
+
+## Preserving metadata with functools.wraps
+
+Without the wraps helper, every decorated function appears to be named wrapper, its documentation string vanishes, and its module and annotations are lost. That breaks more than cosmetics. Help systems show useless entries. Test frameworks and web frameworks that route or identify functions by name can misbehave. Debugging sessions show a stack full of identically named wrappers, making tracebacks hard to read. Pickling, which identifies functions by module and qualified name, can fail outright. The wraps decorator copies the standard metadata attributes from the original function to the wrapper and records the original under a dunder-wrapped attribute, which tools can follow to recover the true function and its signature.
+
+Using wraps is so universally expected that omitting it is considered a bug in code review. It costs one line, and it makes the wrapper a good citizen in every ecosystem that inspects callables. There are rare cases where you intentionally want a different name or documentation — for example, a decorator that generates a genuinely new operation — but even then you should set the metadata explicitly rather than leaving the wrapper's defaults in place. A related point concerns type annotations. Modern Python codebases rely on static type checkers, and a naive decorator erases the type information of the function it wraps, turning a precisely typed function into an untyped one from the checker's perspective. The typing module provides tools for expressing that a decorator preserves the parameter and return types of its argument, using parameter specification variables. Writing those annotations is more verbose, but in a typed codebase it is the difference between a decorator that cooperates with the checker and one that silently disables it for every function it touches.
+
+## Decorators that take arguments
+
+Sooner or later a decorator needs configuration. A retry decorator should know how many attempts to make and how long to wait between them. A logging decorator should know which logger to use and at what level. An authorization decorator should know which permission is required. The pattern for this is a decorator factory: a function that takes the configuration and returns the actual decorator, which then takes the function and returns the wrapper. That is three nested levels, and the presence of parentheses in the usage is the tell. When you write a decorator name without parentheses, Python passes the function directly to it. When you write the name with parentheses and arguments, Python first calls that factory with your arguments, then passes the function to the result.
+
+```python
+import time
+from functools import wraps
+
+def retry(attempts=3, delay=0.5):
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            last_error = None
+            for attempt in range(attempts):
+                try:
+                    return func(*args, **kwargs)
+                except Exception as error:
+                    last_error = error
+                    if attempt + 1 < attempts:
+                        time.sleep(delay)
+            raise last_error
+        return wrapper
+    return decorator
+
+@retry(attempts=5, delay=1.0)
+def fetch_from_service(url):
+    ...
+```
+
+Forgetting the parentheses, or adding them where the decorator does not expect them, produces confusing errors because the function object ends up in a parameter meant for configuration, or the configuration ends up where the function should be. Some libraries write decorators that work both ways, detecting whether the first argument is a callable and behaving accordingly. That convenience is pleasant for users but adds complexity and ambiguity, especially when the decorator's first configuration argument could itself be callable. In your own code, pick one style per decorator and document it clearly. Consistency beats cleverness, because every reader of the decorated function has to reason about which form they are looking at.
+
+The three-level structure also clarifies where state lives. Configuration captured by the factory is shared by every function decorated with that particular factory call, while state created inside the middle level belongs to one decorated function, and state created inside the wrapper belongs to one call. Placing a cache dictionary at the wrong level either shares it unexpectedly between functions or recreates it on every call so it never hits. When you review a decorator, tracing which level each variable lives at is the fastest way to understand its behavior.
+
+## Stacking decorators and the order of wrapping
+
+A function can carry several decorators, written as a stack of at-sign lines. Python applies them from the bottom up: the decorator closest to the function definition wraps it first, and each decorator above wraps the result of the one below. At call time the order reverses in effect, because the outermost wrapper runs first, decides whether and how to invoke the next layer, and so on down to the original function. Reading a stack therefore requires thinking in two directions — bottom-up for construction, top-down for execution.
+
+Order matters whenever the decorators interact. Consider a function protected by an authorization check, a cache, and a timing logger. If the cache sits outside the authorization check, a cached result might be returned to a caller who should never have received it, because the authorization wrapper never runs on a cache hit. If timing sits outside everything, it measures the full cost including authorization and cache lookup; if it sits inside, it measures only the core work. Neither is universally right, but the choice should be intentional. A useful mental model is to picture the stack as layers of an onion around the function, with the topmost decorator as the outermost layer that every call must pass through first. Security checks generally belong on the outside, so they cannot be bypassed by an inner shortcut. Caching generally belongs inside security but outside expensive computation. Logging and timing placement depends on what question you are trying to answer.
+
+```python
+@require_permission("reports:read")   # runs first on every call
+@timed                                 # measures cache plus computation
+@cache                                 # may answer without computing
+def quarterly_report(year, quarter):
+    ...
+```
+
+Stacking also multiplies the importance of transparency. Each layer must forward arguments, return values, and exceptions correctly, because a single layer that swallows a result or an exception breaks every layer around it. When a decorated function misbehaves, peeling the stack apart and testing layers individually — or calling the unwrapped original through the attribute that wraps records — is the systematic way to find the faulty layer.
+
+## Decorating methods, and decorators as classes
+
+Methods are functions stored on a class, and decorators apply to them with one wrinkle: the first argument is the instance, conventionally named self, and a generic wrapper forwards it along with everything else without needing to know what it is. That is why the star-args pattern is so convenient. Difficulties arise when a decorator needs to inspect or depend on the instance — for example, a decorator that caches per instance, or one that checks a permission attribute on the object. Then the wrapper must know that the first positional argument is the instance, which makes it unsuitable for plain functions, or it must detect the situation. Per-instance caching deserves special care, because storing results on the instance or in a dictionary keyed by the instance can keep objects alive longer than intended, creating memory leaks in long-running programs. Weak references and the standard library's method-aware caching helpers exist precisely to manage this.
+
+Decorators themselves can be implemented as classes. A class with an initializer that receives the function and a call method that adds behavior and delegates can serve as a decorator, and the resulting instance replaces the function. Class-based decorators are attractive when the decorator maintains substantial state or offers additional methods — a task registry, for instance, where the decorated object should also expose scheduling operations. The trade-off is that the replacement is no longer a function, which can surprise tools that expect one, and method decoration requires implementing the descriptor protocol so the object binds correctly when accessed through an instance. Function-based decorators handle that binding automatically because functions are descriptors. For most purposes the function form is simpler and more compatible; reach for a class when the state and interface genuinely justify it.
+
+The same mechanism can decorate classes themselves. A class decorator receives the class object and returns a replacement, usually the same class with modified attributes, added methods, or registered metadata. The dataclass decorator is the famous example: it reads the class's annotations and generates an initializer, a representation method, and comparison methods, saving a large amount of boilerplate. Registration decorators for plugins, serializers, and command handlers often work at class level too. Class decorators that return a completely different class can confuse inheritance and identity checks, so the conservative pattern — mutate or augment the class you were given and return it — is preferred unless there is a strong reason otherwise.
+
+## The built-in decorators you already use
+
+Python ships with several decorators that most programmers use long before writing their own, and recognizing them as decorators demystifies a lot of the language. The property decorator turns a method into a computed attribute, letting a class present a clean attribute interface while running code on access, and its setter and deleter companions complete the picture. The classmethod and staticmethod decorators change how a function binds when accessed through a class or instance: a class method receives the class as its first argument, which makes it ideal for alternative constructors, while a static method receives neither instance nor class and behaves like a plain function namespaced inside the class. The abstractmethod decorator marks methods that subclasses must implement, working together with the abstract base class machinery to prevent instantiation of incomplete classes.
+
+In the standard library, the functools module is the decorator toolkit. Its cache and lru_cache decorators memoize function results, with lru_cache adding a bounded size and eviction of the least recently used entries. The total_ordering decorator fills in the full set of comparison methods from a couple of definitions. The singledispatch decorator turns a function into a generic function that dispatches to different implementations based on the type of its first argument, which is a clean alternative to long chains of type checks. Context manager utilities, deprecation helpers in various libraries, and the dataclass decorator in its own module round out a picture in which decorators are not an exotic feature but one of Python's main mechanisms for reusable behavior.
+
+| Decorator | What it adds | Typical use |
+| --- | --- | --- |
+| property | Computed attribute access | Encapsulation with a clean interface |
+| classmethod | Receives the class, not the instance | Alternative constructors, factories |
+| staticmethod | No implicit first argument | Helper functions grouped in a class |
+| abstractmethod | Requires subclass implementation | Interfaces and template patterns |
+| functools.cache | Unbounded memoization | Pure functions with repeatable inputs |
+| functools.lru_cache | Bounded memoization with eviction | Expensive lookups with many possible inputs |
+| functools.singledispatch | Dispatch on argument type | Extensible operations over many types |
+| dataclasses.dataclass | Generated initializer and comparisons | Data-holding classes without boilerplate |
+
+## Where decorators earn their keep
+
+Web frameworks are the most visible home of decorators. In Flask, a route decorator registers a view function for a URL pattern; in Django, decorators guard views with login requirements, permission checks, and caching headers; in FastAPI, decorators declare endpoints together with their validation and documentation. The pattern works because a route handler is exactly a function plus metadata and cross-cutting behavior, and the decorator syntax keeps that metadata next to the function it describes instead of in a distant configuration file. Registration is the general form of this idea: a decorator records the function in a table keyed by a name, event, command, or file type, and some dispatcher later looks it up. Plugin systems, test collectors, command-line frameworks, and serialization registries all use it, and it has the pleasant property that adding a new handler means writing a function and decorating it, with no central list to edit and forget.
+
+Caching is the second great use, with the caveat that it only makes sense for functions whose result depends solely on their arguments. Memoizing a pure computation — parsing, rendering, mathematical functions, reference-data lookups — can turn an exponential algorithm into a linear one or remove repeated database and network work. Memoizing a function that reads changing state, returns mutable objects that callers then modify, or performs side effects creates stale-data bugs that are notoriously hard to trace, because the function simply does not run when you expect it to. The arguments must also be hashable, which rules out lists and dictionaries unless they are converted first. When those conditions hold, the standard library cache decorators are among the highest-value lines of code in Python.
+
+Access control and validation form a third family. A decorator can check authentication, authorization, feature flags, rate limits, or argument constraints before the wrapped function runs, and can refuse the call by raising an exception or returning an error response. Centralizing these checks in decorators keeps business logic free of repetitive guard clauses and makes the policy visible at the function definition, where reviewers will see it. The risk is the mirror image of the benefit: behavior that is invisible in the function body can surprise readers who jump straight to the implementation. A well-named decorator mitigates this, because the name at the top of the definition announces the policy. A cryptically named one hides it.
+
+Finally, decorators serve instrumentation and lifecycle concerns: timing, logging, tracing spans, metrics, deprecation warnings, and retry policies. These are behaviors you want applied uniformly, adjusted centrally, and removed or changed without touching every call site. That uniformity is the deepest argument for decorators. They turn a convention that every programmer must remember into a mechanism that is applied once, correctly, in one place.
+
+<Callout title="A decorator is a policy made visible" tone="green">
+The best decorators read as declarations at the top of a function: this endpoint requires a login, this computation is cached, this operation retries on failure, this handler answers to a particular route. If a decorator's name does not tell a reader what policy it enforces, rename it before you ship it.
+</Callout>
+
+## Asynchronous functions and generators need matching wrappers
+
+A wrapper must match the kind of callable it wraps. If the original function is asynchronous — defined with async and returning a coroutine when called — then a plain synchronous wrapper that calls it will receive a coroutine object rather than a result, and any timing or error handling in the wrapper will measure the creation of the coroutine, not its execution. Worse, exceptions raised during the actual work will surface elsewhere, outside the wrapper's protection. The fix is an asynchronous wrapper that awaits the original call, so the added behavior surrounds the real execution. The same logic applies to generator functions: a wrapper that simply calls a generator function gets a generator object back immediately, and code after the call runs before any item is produced. A correct wrapper for generators must itself be a generator that yields from the original, or must otherwise drive the iteration. Libraries that provide general-purpose decorators therefore inspect the wrapped callable and choose an appropriate wrapper form, or they document clearly which kinds they support. When you write a decorator for a codebase that mixes synchronous and asynchronous code, deciding this question explicitly, and testing both forms, is not optional polish; it is the difference between a decorator that works and one that silently does nothing.
+
+## Pitfalls that bite in production
+
+The first pitfall is import-time side effects. Because decoration happens when the module is imported, a decorator that performs network calls, reads files, or depends on application configuration being ready can break imports, slow startup, and create circular-import puzzles. Registration decorators are the honorable exception, since recording a function in a table is cheap and is the point. Anything heavier should be deferred until first call, or moved into explicit setup code.
+
+The second pitfall is hidden control flow. A decorator that catches exceptions, returns substitute values, calls the function multiple times, or does not call it at all changes the meaning of the function in ways that stack traces and casual reading will not reveal. Retry and cache decorators do this legitimately, but the behavior must be documented and the name must advertise it. A decorator that quietly swallows errors to return a default is a debugging trap for every future maintainer.
+
+The third pitfall is state leakage. Counters, caches, and registries held in closures persist for the life of the process. In tests, that persistence can make test order matter, with one test's cached result or registration leaking into the next. Well-designed decorators expose a way to inspect or clear their state — the standard cache decorators provide cache information and clearing methods — and test suites should use those hooks in fixtures. The fourth pitfall is performance blindness. A wrapper adds a function call and argument packing to every invocation. For most code that cost is negligible next to the work being wrapped, but in a tight inner loop called millions of times, layers of generic wrappers can dominate. Measure before optimizing, and remember that caching decorators usually save far more time than wrappers cost.
+
+The fifth pitfall is signature and introspection breakage, already discussed in connection with metadata, but worth restating as a production concern: frameworks that inspect parameters to inject dependencies, validate inputs, or generate documentation depend on accurate signatures. The wraps helper plus the wrapped attribute makes standard inspection work; if a framework still sees the generic wrapper, check whether it follows the wrapped chain, and consider a signature-preserving approach for that specific integration.
+
+## When a decorator is the wrong tool
+
+Decorators are for behavior that wraps a callable uniformly. When the added behavior needs to surround a block of code rather than a whole function, a context manager with the with statement is the right shape, because it makes the scope explicit at the call site. When the behavior varies per call in ways the caller should control, an explicit parameter or a separate function is clearer than a decorator with configuration flags. When the transformation is really about object structure — adding responsibilities to an object that persist across many method calls — composition or the classic decorator pattern from object-oriented design may fit better than function wrapping, despite the confusingly shared name. And when only one function needs the behavior and it will never be reused, writing the behavior inline is simpler than inventing a decorator abstraction for a single use. The test is reuse plus uniformity: if the same wrapping policy applies to many functions in the same way, a decorator pays for itself; if not, it is indirection without benefit.
+
+## Frequently asked questions
+
+### What is the difference between a decorator and a higher-order function?
+
+A higher-order function is any function that takes a function as an argument or returns one. A decorator is a specific use of that idea: it takes a function and returns a replacement intended to be used under the same name, adding behavior around the original. Every decorator is a higher-order function, but sorting with a key function or mapping a function over a list are higher-order uses that are not decorators.
+
+### Why does my decorated function report the wrong name and signature?
+
+Because the name now refers to the wrapper, whose name and documentation are its own unless you copy them over. Applying the wraps helper from functools inside your decorator copies the original metadata and records the original function so that inspection tools can recover the true signature. Omitting it is the usual cause of help text and frameworks seeing a generic wrapper.
+
+### When should a decorator take arguments, and why the extra nesting level?
+
+A decorator takes arguments when its behavior needs configuration, such as a retry count, a required permission, or a cache size. The extra nesting exists because Python calls the decorator expression first to obtain the actual decorator, then passes the function to that result. The factory level holds configuration, the decorator level holds the function, and the wrapper level handles each call.
+
+### Can decorators be applied to classes and methods, or only plain functions?
+
+All three. Methods work because the instance arrives as the first argument and a generic wrapper forwards it, though decorators that need the instance or cache per instance require extra care. Class decorators receive the class and return a replacement, usually the same class augmented with generated methods or registration metadata, as the dataclass decorator does.
+
+### How do I remove or bypass a decorator while debugging?
+
+If the decorator used the wraps helper, the original function is available through the wrapped attribute on the decorated object, and calling that bypasses the added behavior. For a stack of decorators, each layer records the next one down, so you can peel layers one at a time to find which layer misbehaves. In production code, prefer fixing the decorator over bypassing it.
+
+## Conclusion
+
+Python decorators work because functions are first-class objects and closures let a wrapper remember the function it wraps. The at-sign syntax is shorthand for rebinding a name to the result of passing the function through a callable, and everything else — argument forwarding, metadata preservation with wraps, decorator factories for configuration, stacking order, method and class decoration, asynchronous and generator wrappers — is the craft of making that replacement transparent, predictable, and safe. Used well, decorators turn scattered conventions into declared policy: routes registered, permissions enforced, results cached, failures retried, and operations timed, all visible at the top of the function definition and implemented once in one place. Used carelessly, they hide control flow, leak state, and break introspection. The difference lies in respecting the contract: forward everything faithfully, preserve metadata, name the policy clearly, keep decoration cheap, and test the wrapper as rigorously as the function it wraps. Master those habits and decorators stop being a mysterious syntax and become what they were designed to be — one of the cleanest ways in any language to give a function new behavior without touching its logic.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy companions while you write, format, and review Python and other code:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy code into a clean, consistent, readable layout.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON data into typed code structures for your language of choice.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text in real time.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — shrink JavaScript files by removing unnecessary characters for faster loading.
+- [Code Diff Checker](https://meridianparagon.com/code-diff-checker) — compare two versions of code and highlight exactly what changed.
