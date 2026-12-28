@@ -1,3 +1,13 @@
+import HowHeterogeneousComputingWorks from './posts/how-heterogeneous-computing-works.mdx';
+import HowWaveEnergyConvertersWork from './posts/how-wave-energy-converters-work.mdx';
+import HowMajorityVotingAndEnsemblesWork from './posts/how-majority-voting-and-ensembles-work.mdx';
+import HowNeuralRadianceFieldsWork from './posts/how-neural-radiance-fields-work.mdx';
+import HowCssScrollStateQueriesWork from './posts/how-css-scroll-state-queries-work.mdx';
+import HowXxeAttacksWork from './posts/how-xxe-attacks-work.mdx';
+import HowWaveletTreesWork from './posts/how-wavelet-trees-work.mdx';
+import HowAutomatedDeliveryVansWork from './posts/how-automated-delivery-vans-work.mdx';
+import HowCsharpPatternMatchingWorks from './posts/how-csharp-pattern-matching-works.mdx';
+import HowLeastToMostPromptingWorks from './posts/how-least-to-most-prompting-works.mdx';
 import HowChipletArchitecturesWork from './posts/how-chiplet-architectures-work.mdx';
 import HowTidalEnergyTurbinesWork from './posts/how-tidal-energy-turbines-work.mdx';
 import HowSelfConsistencySamplingWorks from './posts/how-self-consistency-sampling-works.mdx';
@@ -339,6 +349,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-heterogeneous-computing-works',
+    tags: ['heterogeneous computing', 'gpu and npu', 'unified memory', 'sycl and cuda'],
+    title: 'How Heterogeneous Computing Works: CPU, GPU, and NPU as One Team',
+    description: 'Heterogeneous computing combines CPU, GPU, NPU, and DSP specialists with unified memory and smart scheduling to deliver far more performance per watt than any single processor type.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 33, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-heterogeneous-computing-works.jpg', popular: 90, Content: HowHeterogeneousComputingWorks,
+  },
+  {
+    slug: 'how-wave-energy-converters-work',
+    tags: ['wave energy', 'renewable energy', 'ocean engineering', 'power take-off'],
+    title: 'How Wave Energy Converters Work: Electricity From Ocean Swell',
+    description: 'Wave energy converters capture the slow, powerful oscillation of ocean waves with point absorbers, oscillating water columns, attenuators, and other designs, then convert that motion into electricity through power take-off systems built to survive storms.',
+    category: 'Technology', date: '2026-12-28', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wave-energy-converters-work.jpg', popular: 90, Content: HowWaveEnergyConvertersWork,
+  },
+  {
+    slug: 'how-majority-voting-and-ensembles-work',
+    tags: ['machine learning', 'ensemble methods', 'majority voting', 'large language models'],
+    title: 'How Majority Voting and Ensembles Work: Many Weak Models, One Strong Answer',
+    description: "How majority voting turns many imperfect models into a stronger decision, covering Condorcet's jury theorem, bagging, boosting, stacking, calibration, and LLM self-consistency.",
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 31, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-majority-voting-and-ensembles-work.jpg', popular: 90, Content: HowMajorityVotingAndEnsemblesWork,
+  },
+  {
+    slug: 'how-neural-radiance-fields-work',
+    tags: ['neural radiance fields', 'computer graphics', '3d reconstruction', 'volumetric rendering'],
+    title: 'How Neural Radiance Fields (NeRF) Work: Scenes as Functions',
+    description: 'How Neural Radiance Fields learn a scene as a continuous density-and-color function and render new viewpoints through volumetric ray marching, from positional encoding and Instant-NGP hash encoding to the comparison with 3D Gaussian splatting.',
+    category: 'Technology', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-neural-radiance-fields-work.jpg', popular: 90, Content: HowNeuralRadianceFieldsWork,
+  },
+  {
+    slug: 'how-css-scroll-state-queries-work',
+    tags: ['css', 'container queries', 'web development', 'scroll snap'],
+    title: 'How CSS Scroll-State Queries Work: Styling Stuck and Snapped Elements',
+    description: 'Learn how CSS scroll-state container queries style descendants based on stuck, snapped, and scrollable states, with fallbacks for browsers that do not support them yet.',
+    category: 'Web Development', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scroll-state-queries-work.jpg', popular: 90, Content: HowCssScrollStateQueriesWork,
+  },
+  {
+    slug: 'how-xxe-attacks-work',
+    tags: ['xxe', 'xml security', 'web security', 'ssrf'],
+    title: 'How XXE Attacks Work: When XML Parsers Trust Too Much',
+    description: 'Understand how XML external entity injection leads to file disclosure, SSRF, blind exfiltration, and billion laughs denial of service, and how to harden parsers against it.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-xxe-attacks-work.jpg', popular: 90, Content: HowXxeAttacksWork,
+  },
+  {
+    slug: 'how-wavelet-trees-work',
+    tags: ['data structures', 'wavelet tree', 'succinct structures', 'range queries'],
+    title: 'How Wavelet Trees Work: Range Queries in Logarithmic Time',
+    description: 'How wavelet trees and wavelet matrices use rank and select on bitvectors to answer range counting and k-th smallest queries in logarithmic time and near-entropy space.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 33, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wavelet-trees-work.jpg', popular: 90, Content: HowWaveletTreesWork,
+  },
+  {
+    slug: 'how-automated-delivery-vans-work',
+    tags: ['autonomous vehicles', 'delivery', 'robotics', 'logistics'],
+    title: 'How Automated Delivery Vans Work: Parcels Without a Driver',
+    description: 'How automated delivery vans combine perception, route planning, curb-side locker handover, remote assistance, and regulation to deliver parcels without a driver.',
+    category: 'Technology', date: '2026-12-28', readTime: 34, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-delivery-vans-work.jpg', popular: 90, Content: HowAutomatedDeliveryVansWork,
+  },
+  {
+    slug: 'how-csharp-pattern-matching-works',
+    tags: ['c#', 'pattern matching', '.net', 'programming languages'],
+    title: 'How C# Pattern Matching Works: Switch Expressions and Beyond',
+    description: 'A deep guide to C# pattern matching covering type, property, relational, logical, and list patterns, switch expressions, exhaustiveness checking, and how the compiler lowers patterns to ordinary tests and branches.',
+    category: 'Programming', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-csharp-pattern-matching-works.jpg', popular: 90, Content: HowCsharpPatternMatchingWorks,
+  },
+  {
+    slug: 'how-least-to-most-prompting-works',
+    tags: ['prompt engineering', 'large language models', 'ai reasoning', 'decomposition'],
+    title: 'How Least-to-Most Prompting Works: Easy Subproblems First',
+    description: 'An in-depth explanation of least-to-most prompting, covering decomposition into ordered subproblems, sequential solving, compositional generalization, and how it compares with chain-of-thought prompting.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-least-to-most-prompting-works.jpg', popular: 90, Content: HowLeastToMostPromptingWorks,
+  },
   {
     slug: 'how-chiplet-architectures-work',
     tags: ['chiplets','computer architecture','packaging','processors'],

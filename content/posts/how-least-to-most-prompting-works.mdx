@@ -1,0 +1,194 @@
+import { Callout } from '@/components/Callout';
+
+## Solve the easy part first, then build on it
+
+Ask a large language model a hard, multi-step question in one breath and it will often produce an answer that sounds confident and is quietly wrong. The failure is rarely a lack of knowledge. More often, the model tries to hold too many intermediate results in its head at once: it must parse the problem, identify the relevant quantities, compute them in the right order, and keep track of which sub-answer feeds which later step, all while generating text left to right with no scratch paper except its own output. Humans facing the same problem do something smarter. They break it down. They solve the smallest piece first, write the result down, then use that result to solve the next piece, climbing from the least complex subproblem to the most complex one until the original question becomes the final, almost easy step.
+
+Least-to-most prompting turns that human strategy into a prompting technique. Introduced in a 2022 research paper by Denny Zhou and colleagues at Google, it instructs a language model to decompose a complex problem into a sequence of simpler subproblems, ordered from easiest to hardest, and then solve them one at a time, with each solution available as context for the next. The method sounds almost too simple, yet it produced striking results: on a benchmark of compositional generalization, where models must combine familiar pieces in unfamiliar ways, least-to-most prompting dramatically outperformed both standard prompting and chain-of-thought prompting, in some settings turning near-zero accuracy into strong performance with the same underlying model. This article explains how the technique works, why ordering subproblems from least to most matters, how it differs from chain-of-thought and related methods, where it helps most, and how to apply it well in practice.
+
+![A large glowing puzzle cube being decomposed into a staircase of progressively larger solved blocks ascending toward a checkmark, illustrating least-to-most prompting](/images/how-least-to-most-prompting-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Least-to-most prompting asks a language model to break a hard problem into subproblems ordered from easiest to hardest, solve them sequentially while feeding each answer into the next step, and arrive at the original problem as the final step, which makes multi-step reasoning far more reliable than asking for the whole answer at once.
+</Callout>
+
+## The problem: compositional questions break one-shot answers
+
+Many real questions are compositional: the answer depends on combining several facts or operations, each simple on its own, in a structure the model may never have seen in exactly that arrangement. "Which city is the birthplace of the author of the novel that the film released in 1999 was based on?" requires identifying a film, finding its source novel, finding the novel's author, and finding that author's birthplace. Each step is a lookup a good model can do. Chained together in one shot, the model must perform all four lookups silently, in the right order, without confusing which entity belongs to which step. Errors compound: get the novel slightly wrong and every downstream step is answering a different question, fluently.
+
+This is the phenomenon researchers call the compositional generalization gap. Models learn the pieces from training data, and they learn many combinations, but the space of possible combinations is effectively infinite, so test questions routinely require assembling pieces in novel structures. Standard few-shot prompting, where the prompt shows a few example question-answer pairs and then asks the target question, gives the model no mechanism to slow down and assemble carefully. It must produce the final answer directly, pattern-matching the surface form of the examples. On easy questions that works. On compositional questions, accuracy collapses, sometimes to nearly zero, even for very large models.
+
+Chain-of-thought prompting, which asks the model to reason step by step before answering, was the first big remedy, and it helps enormously. But it has a structural weakness that least-to-most prompting was designed to fix. In chain-of-thought, the decomposition is implicit: the model invents its reasoning path on the fly, inside a single generation, and the examples in the prompt demonstrate reasoning for problems of a particular difficulty. When the target problem is harder than the examples, requiring more steps or a different structure, the model tends to imitate the length and shape of the demonstrated chains rather than genuinely planning a longer one. It runs out of road. Least-to-most prompting separates the two jobs, planning the decomposition and executing it, and makes both explicit.
+
+## How least-to-most prompting works: two stages
+
+The technique has two stages, and keeping them distinct is the key to understanding it.
+
+In the first stage, decomposition, the model is prompted with a few examples that show a complex problem being broken into subproblems, and then it is given the target problem and asked to produce its subproblem list. Crucially, the subproblems are ordered from least to most complex, and each subproblem is phrased so that it can be answered given the answers to the previous ones. The output of this stage is a plan: a sequence of smaller questions that, answered in order, lead to the original answer as the last step.
+
+In the second stage, sequential solving, the model answers the subproblems one at a time. For each subproblem, the prompt includes the original problem, the subproblems solved so far with their answers, and the current subproblem to solve. The model's answer is then appended to the context, and the process repeats until the final subproblem, which is the original question restated, is answered using everything accumulated. Because each solving step sees the previous answers as given facts, the model never has to recompute or remember them implicitly; the context window becomes the scratch paper.
+
+A miniature example makes the mechanics concrete. Suppose the question is: "A library has 4 shelves with 18 books each. A class borrows 25 books, then the library buys 3 boxes of 12 new books. How many books are on the shelves now, assuming the borrowed books are not returned and the new books are shelved?" A least-to-most decomposition might be:
+
+```text
+Decomposition:
+1. How many books are on the shelves at the start?
+2. How many books remain after the class borrows 25?
+3. How many new books arrive in 3 boxes of 12?
+4. How many books are on the shelves after adding the new books
+   to the remaining books? (the original question)
+
+Sequential solving:
+1. 4 shelves × 18 books = 72 books.
+2. 72 − 25 = 47 books remain.
+3. 3 × 12 = 36 new books.
+4. 47 + 36 = 83 books on the shelves.
+```
+
+Nothing here is mathematically hard, and that is the point. Each subproblem is a single operation with its inputs already resolved. The difficulty of the original was never arithmetic; it was bookkeeping, tracking which quantity was which. Decomposition externalizes the bookkeeping into the prompt, where both the model and a human reader can inspect it. Scale the example up to a question with ten dependent steps, entities that must be disambiguated, or quantities that must be derived from other derived quantities, and the value of the scratch paper grows accordingly.
+
+## Why "least to most" ordering matters
+
+The name is not decoration. Ordering subproblems from least to most complex, so that each subproblem depends only on earlier, easier ones, is what makes sequential solving work. If the decomposition listed the hardest step first, the model would face the original difficulty immediately, with no scaffolding. By starting with subproblems that can be answered directly from the problem statement, the method ensures that when a harder subproblem arrives, its prerequisites are already sitting in the context as established facts. The model at each step solves a problem that is only slightly harder than the previous one, which is precisely the regime where language models are reliable.
+
+There is a useful analogy to curriculum learning and to how good textbooks teach: master the lemma before the theorem that uses it. It also mirrors how the decomposition examples in the prompt should be chosen. The original paper's few-shot examples for decomposition were deliberately simple, showing the pattern of breaking down and ordering, rather than demonstrating hard problems. The model generalizes the decomposition strategy to harder targets even though the examples are easy, because what it learns from the examples is the procedure, not the content. This is one of the most interesting findings of the research: a handful of simple decomposition examples sufficed for the model to decompose problems far more complex than any example shown.
+
+The ordering also creates a natural error-containment property. If a sub-answer is wrong, later steps inherit the error, which is a real risk discussed below, but the error is localized and visible in the transcript. A human reviewer, or an automated checker, can find the first wrong step and fix it, rather than staring at a single fluent paragraph that went wrong somewhere invisibly. In production systems, that auditability is often worth as much as the accuracy gain.
+
+## What the original research showed
+
+The paper "Least-to-Most Prompting Enables Complex Reasoning in Large Language Models" evaluated the method on several benchmarks, and the headline results came from compositional generalization tasks. On SCAN, a benchmark where models translate navigation commands into action sequences and must generalize to longer command combinations than seen in the examples, standard prompting and chain-of-thought both struggled badly as command length grew, while least-to-most prompting maintained high accuracy, reportedly reaching around 99 percent on a length-generalization split where chain-of-thought managed only a small fraction. On a last-letter concatenation task, where the model must take the last letters of words in a list and join them, a task that is trivial for humans and surprisingly hard for models because it requires careful sequential bookkeeping, least-to-most again generalized to longer lists far better than the alternatives. On math word problems and compositional question answering, the method matched or beat chain-of-thought, with the largest gains on the hardest problems.
+
+Two lessons from those results generalize beyond the benchmarks. First, the bottleneck on compositional tasks is often the reasoning procedure, not the model's knowledge or raw capability; changing only the prompt, with the same model, moved accuracy from near failure to near success. Second, generalization improves when the prompt teaches a strategy that scales. Chain-of-thought examples implicitly teach "produce a chain like these," which caps the effective difficulty at roughly the examples' difficulty. Least-to-most examples teach "decompose, order, and solve sequentially," a strategy whose cost grows gracefully with problem size. The model still has to execute each step correctly, but it no longer has to invent the overall plan and execute it simultaneously in one forward pass of text.
+
+## Least-to-most versus chain-of-thought and friends
+
+Prompting techniques form a family, and least-to-most is best understood against its relatives. The table below compares the main approaches on the dimensions that matter in practice: whether decomposition is explicit, how the reasoning is structured, what it costs, and where it tends to win.
+
+| Technique | Decomposition | Structure | Cost profile | Strengths |
+| --- | --- | --- | --- | --- |
+| Standard few-shot | None | Question directly to answer | Cheapest, one short generation | Simple, factual, single-step tasks |
+| Chain-of-thought | Implicit, invented during generation | One linear reasoning trace | One longer generation | Broad improvement on multi-step problems |
+| Least-to-most | Explicit, produced as a separate first stage | Ordered subproblems solved sequentially, answers fed forward | Several generations, growing context | Compositional and harder-than-examples problems |
+| Tree-of-thoughts | Explicit, branching | Search over multiple reasoning paths with evaluation | Many generations, highest cost | Problems needing exploration and backtracking |
+| Self-consistency | Implicit, sampled repeatedly | Many independent chains, majority vote | Many generations | Reducing variance on problems with a checkable answer |
+
+The practical reading of this table is that least-to-most and chain-of-thought are complements more than rivals. Chain-of-thought is cheaper and simpler, and for problems whose difficulty resembles your examples, it is usually enough. Least-to-most earns its extra calls when the problem is compositional, when its difficulty exceeds your examples, when intermediate answers need to be inspected or verified, or when the same decomposition skeleton will be reused across many similar problems. The techniques also combine: each subproblem in a least-to-most sequence can itself be solved with a short chain-of-thought, and self-consistency sampling can be applied to the final step or to fragile intermediate steps. Modern reasoning models internalize much of this behavior, having been trained to decompose and check their own work, but explicit least-to-most prompting remains valuable when you need control over the steps, when you are using a smaller or non-reasoning model, or when the decomposition itself is a deliverable that a human will review.
+
+<Callout title="A common misconception" tone="orange">
+Least-to-most prompting is not just "chain-of-thought with extra steps." The defining features are the separate decomposition stage and the ordering of subproblems from easiest to hardest, with each answer explicitly fed into the next prompt. A single long reasoning trace, however detailed, does not get the same generalization benefit, because the plan and the execution are still entangled.
+</Callout>
+
+## Designing good decompositions
+
+The quality of the decomposition determines the quality of everything downstream, so it deserves deliberate design whether the model generates it or you write it yourself. Several principles recur in successful applications.
+
+First, each subproblem should be independently answerable given the previous answers. If a subproblem secretly requires two lookups and a computation, it is not yet decomposed enough; split it until each step does one thing. Second, subproblems should name their inputs explicitly. "How many books remain after borrowing?" is weaker than "Starting from 72 books, how many remain after 25 are borrowed?" because the explicit version survives being copied into a fresh prompt without the surrounding story. In the sequential solving stage, each subproblem is presented with the accumulated context, but explicitness still reduces the chance that the model grabs the wrong number from a growing transcript. Third, the final subproblem should be the original question, so the chain demonstrably terminates at the goal rather than at some adjacent quantity. Fourth, keep the decomposition as short as the problem allows. Every extra step is an extra generation, extra latency, and an extra opportunity for a small error to enter the transcript. Decompose to the level where each step is reliable, and no further.
+
+When the model generates the decomposition, the few-shot examples in the decomposition prompt carry the design. Choose examples from the same task family, show clean least-to-most ordering, and keep them simple enough that the pattern is unmistakable. When the task family is fixed and well understood, consider writing the decomposition template yourself and letting the model fill in the specifics, or even hard-coding the subproblem sequence in application code and using the model only for the solving steps. That hybrid, deterministic scaffolding with model-filled steps, is often the most robust production design: the plan cannot wander, each step can be validated, and failures are attributable to a specific step.
+
+## A worked example: compositional question answering
+
+Consider a question in the style of compositional QA benchmarks: "What is the capital of the country where the composer of the opera that premiered in 1875 with the famous 'Habanera' aria was born?" A one-shot answer requires chaining four facts correctly. Least-to-most prompting separates them:
+
+```text
+Decomposition prompt (few-shot examples omitted for brevity):
+Q: What is the capital of the country where the composer of the
+   opera that premiered in 1875 with the famous "Habanera" aria
+   was born?
+Subproblems:
+1. Which opera premiered in 1875 and contains the "Habanera" aria?
+2. Who composed that opera?
+3. In which country was that composer born?
+4. What is the capital of that country?
+
+Sequential solving:
+1. The opera is Carmen.
+2. Carmen was composed by Georges Bizet.
+3. Bizet was born in France.
+4. The capital of France is Paris.
+```
+
+Each step is a single, checkable lookup. If the model had stumbled, say by naming the wrong opera, the transcript would show exactly where, and a retrieval system or a human could correct that one step and rerun the rest. Notice also how the decomposition converts a question with nested relative clauses, the grammatical form that most reliably confuses one-shot answering, into a flat sequence of simple questions. Much of the method's power comes from that flattening: compositional structure is moved out of the sentence and into the procedure.
+
+The same pattern applies far beyond trivia. Debugging a failing system decomposes into isolating the failing component, checking its inputs, checking its configuration, and only then forming a hypothesis. Planning a data migration decomposes into inventorying tables, mapping schemas, estimating volumes, and sequencing cutover steps. Writing a long document decomposes into outlining, drafting sections in dependency order, and assembling. In each case, asking the model for the finished artifact in one generation invites the same bookkeeping failures, and the same remedy applies.
+
+## Where least-to-most prompting helps most, and where it does not
+
+The method shines when three conditions hold: the problem is genuinely compositional, with intermediate results that later steps depend on; the subproblems are individually within the model's competence; and the ordering from easy to hard is reasonably natural. Math word problems with several dependent quantities, multi-hop questions over documents, code generation for functions with layered requirements, symbolic manipulation tasks, and planning problems with prerequisites all fit. It is also valuable when the intermediate steps have independent worth, for teaching, auditing, or compliance, because the transcript is a readable record of how the answer was reached.
+
+It helps little, and can hurt, in other situations. For single-step factual recall, decomposition adds cost and latency with nothing to decompose. For problems where the difficulty is a single hard insight rather than many easy steps, splitting does not manufacture the insight. For creative tasks, rigid decomposition can flatten the result, although outlining first is still often useful. And when subproblems cannot be ordered so that each depends only on earlier ones, because the dependencies are genuinely cyclic or the right decomposition is unknown until partway through, a more exploratory method such as tree-of-thoughts, or an agent loop that can revise its plan, fits better. Least-to-most assumes a plan can be stated up front; when that assumption fails, forcing it produces confident, well-organized wrong answers.
+
+Cost deserves explicit attention. Sequential solving means multiple model calls, or one long generation that simulates them, and the context grows with each answered subproblem. For a five-step decomposition, expect roughly five times the generation cost of a one-shot answer, plus the decomposition call. That is cheap insurance for a hard, high-value question and wasteful for a million easy ones. Production systems often route: try the cheap method first, and escalate to least-to-most when confidence is low, when the question matches compositional patterns, or when a verifier rejects the first answer. Routing keeps the average cost sane while reserving the heavy machinery for problems that need it.
+
+<Callout title="Errors compound, so verify the steps" tone="blue">
+Sequential solving feeds each answer into the next step, which means an early mistake poisons everything after it. The defense is to verify sub-answers where you can: check arithmetic with a calculator tool, check facts against retrieval, validate formats with code, and let the model revise a step before building on it. Decomposition makes verification possible step by step; take advantage of it.
+</Callout>
+
+## Implementing least-to-most in practice
+
+A practical implementation has four moving parts. The decomposition prompt contains a few examples of problems broken into ordered subproblems, followed by the target problem. The solving prompt contains the original problem, the solved subproblems with answers, and the next subproblem, with instructions to answer just that subproblem. The orchestration code, whether a script, an agent framework, or a careful human pasting into a chat window, loops the solving step until the subproblems are exhausted and returns the final answer. And the validation layer checks intermediate answers where checks exist.
+
+In code, the loop is short. The following sketch uses a generic `ask_model` function so the structure is visible without tying it to any particular provider's API:
+
+```python
+def least_to_most(problem, decompose_prompt, solve_prompt, ask_model):
+    # Stage 1: decompose into ordered subproblems.
+    decomposition = ask_model(decompose_prompt.format(problem=problem))
+    subproblems = parse_numbered_list(decomposition)
+
+    # Stage 2: solve sequentially, feeding answers forward.
+    solved = []
+    for subproblem in subproblems:
+        context = "\n".join(
+            f"Q: {q}\nA: {a}" for q, a in solved
+        )
+        answer = ask_model(solve_prompt.format(
+            problem=problem,
+            context=context,
+            subproblem=subproblem,
+        ))
+        solved.append((subproblem, answer.strip()))
+
+    return solved[-1][1], solved
+```
+
+The details that separate a demo from a dependable system are mostly in the prompts and the parsing. Ask for subproblems as a numbered list, one per line, so parsing is trivial and failures are obvious. Instruct the solving step to answer only the current subproblem, briefly, so answers stay clean inputs for later steps. Cap the number of subproblems to prevent runaway decompositions on simple inputs, and fall back to a direct answer when the decomposition comes back with a single trivial step. Log the full transcript; when an answer is wrong, the transcript is your debugging tool, and aggregated transcripts show which step types fail most often, which tells you where to add verification or better examples.
+
+It is also worth deciding, per application, who owns the decomposition. Letting the model decompose is flexible and handles novel problems, at the price of occasional malformed or misordered plans. Supplying the decomposition yourself, as a template with slots, is rigid but predictable, and it lets domain experts encode the correct procedure once. Many strong systems blend the two: the model proposes a decomposition, code validates its shape, and only then does solving begin. That validation can be as simple as checking that the final subproblem restates the original goal and that no subproblem references a later one.
+
+## Frequently asked questions
+
+### How is least-to-most prompting different from chain-of-thought prompting?
+
+Chain-of-thought asks the model to reason step by step inside a single generation, with the decomposition invented on the fly and implicitly shaped by the examples. Least-to-most prompting makes decomposition an explicit first stage, orders the subproblems from easiest to hardest, and solves them sequentially with each answer fed into the next prompt. The practical consequence is better generalization to problems harder than the examples, because the method teaches a scalable procedure rather than a chain length to imitate, at the price of more model calls.
+
+### How many few-shot examples does least-to-most prompting need?
+
+Surprisingly few. The original research used a small number of simple decomposition examples, and the model generalized the strategy to much harder problems. In practice, three to five clean examples from your task family, showing tidy least-to-most ordering, are a good starting point. Example quality matters more than quantity: subproblems should each do one thing, name their inputs, and end with the original question. If decompositions come back malformed, fix the examples before adding more of them.
+
+### Does least-to-most prompting still matter with modern reasoning models?
+
+Yes, though the balance has shifted. Reasoning models are trained to decompose and self-check internally, so for many problems they achieve similar benefits without explicit prompting. Explicit least-to-most remains valuable when you need the intermediate steps to be visible, verifiable, or reusable; when you are using a smaller, cheaper, or non-reasoning model; and when the decomposition encodes domain procedure that should not be reinvented on every call. Think of it as moving the reasoning structure from inside the model, where you cannot inspect it, into your application, where you can.
+
+### What are the main failure modes of least-to-most prompting?
+
+Three stand out. A bad decomposition, with subproblems in the wrong order or a missing step, dooms the chain no matter how well each step is solved. An early wrong sub-answer propagates, because later steps treat it as given. And over-decomposition wastes cost and adds error opportunities on problems that were never compositional. The mitigations match the failures: validate the decomposition's shape, verify sub-answers with tools or retrieval where possible, and route simple problems to cheaper methods instead of decomposing everything.
+
+### Can least-to-most prompting be combined with retrieval or tools?
+
+Very effectively. Each subproblem is a natural unit for retrieval, since a focused sub-question makes a better search query than the original compositional question, and for tool use, since arithmetic, code execution, and database lookups can verify or produce individual sub-answers. This combination, decompose first and ground each step, is the backbone of many question-answering and agent systems: the decomposition supplies the plan, and retrieval and tools keep each step honest.
+
+## Conclusion
+
+Least-to-most prompting works because it respects how both humans and language models actually succeed at hard problems: not in one leap, but by climbing. By separating decomposition from solving, ordering subproblems from least to most complex, and feeding each answer forward as established context, it converts compositional questions that defeat one-shot answering into sequences of steps the model can reliably perform. The research record, from length generalization on symbolic tasks to multi-hop question answering, shows that the procedure matters as much as the model, and that a few simple examples can teach a strategy that scales to problems far harder than the examples themselves. The costs are real: more calls, more latency, and error propagation that demands verification. But when a problem is genuinely compositional and the answer matters, solving the easy part first is not a trick. It is the method.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy when you are drafting, checking, and refining prompts and their step-by-step outputs:
+
+- [Case Converter](https://meridianparagon.com/case-converter) — normalize the capitalization of prompt text and headings in seconds.
+- [Slug Generator](https://meridianparagon.com/slug-generator) — turn a working title into a clean URL slug for your notes or posts.
+- [Number to Words](https://meridianparagon.com/number-to-words) — spell out quantities when a subproblem reads better in words than digits.
+- [Text Repeater](https://meridianparagon.com/text-repeater) — repeat a prompt template line as many times as your test set requires.
+- [Keyword Density Checker](https://meridianparagon.com/keyword-density-checker) — check how often key terms appear across a long prompt or transcript.

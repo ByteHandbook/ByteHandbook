@@ -1,0 +1,174 @@
+import { Callout } from '@/components/Callout';
+
+## A scene stored inside a neural network
+
+Take a few dozen photographs of a coffee mug on a table, walking around it as you shoot. A traditional 3D reconstruction pipeline would try to recover the mug's surface as a mesh of triangles, texture it, and hope the result survives being viewed from an angle you never photographed. A Neural Radiance Field, or NeRF, does something stranger and, when it works, far more convincing. It trains a neural network to be the scene. The network takes a point in space and a viewing direction as input and answers two questions: how much light-blocking matter is at this point, and what color light leaves this point toward the viewer. Train that network so that images rendered from it match your photographs, and afterward you can render the mug from any viewpoint, including ones no camera ever occupied, with realistic reflections, soft shadows, and fine detail that mesh pipelines routinely smear away.
+
+NeRF was introduced by Ben Mildenhall and colleagues in 2020, and it detonated across computer graphics and computer vision because it reframed 3D reconstruction as learning a continuous volumetric function rather than estimating explicit geometry. Within a few years it spawned an entire research ecosystem: faster variants, dynamic scenes, large-scale city reconstruction, relighting, editing, and a rival representation, 3D Gaussian splatting, that now shares the stage. This article explains how the original method works from first principles: the radiance field itself, the volumetric rendering equation that turns the field into pixels, the positional encoding that lets a small network represent sharp detail, the sampling strategy that makes training feasible, and the hash encoding of Instant-NGP that cut training from hours to seconds. It closes with an honest comparison against Gaussian splatting and the limitations that still define the frontier.
+
+![A vintage camera and potted plant reconstructed as a glowing volumetric particle field, orbited by translucent camera viewpoints casting light rays through the scene](/images/how-neural-radiance-fields-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A Neural Radiance Field represents a scene as a learned continuous function that maps any 3D point and viewing direction to a density and a color, and it is trained by rendering images through differentiable volumetric ray marching until the renders match a set of input photographs with known camera poses.
+</Callout>
+
+## From photographs to a field: the inverse rendering setup
+
+NeRF is an inverse rendering method. Forward rendering starts with a scene description and produces images; inverse rendering starts with images and recovers a scene description that could have produced them. The inputs are a set of images of a static scene plus, for each image, the camera's pose, meaning its position and orientation in a shared coordinate frame, and its intrinsic parameters such as focal length. Those poses usually come from structure-from-motion software such as COLMAP, which detects matching features across images and solves for camera positions and a sparse point cloud simultaneously. Pose accuracy matters enormously, because NeRF's training signal is purely photometric: if the poses are slightly wrong, the network is asked to explain inconsistent images, and it responds with blur, ghosting, and floating artifacts. Much of the practical craft of NeRF is really the craft of capturing good input: many overlapping views, a static scene, consistent exposure, and sharp, well-exposed frames.
+
+The scene representation itself is a function, conventionally written F, that maps a 3D location and a 2D viewing direction to a volume density and an RGB color. Density, often denoted sigma, describes how likely a ray of light is to terminate at that point; think of it as the opacity of a tiny cloud of matter. Color describes the light emitted or reflected from that point toward the viewer. The crucial design choice is that density depends only on position, while color may also depend on viewing direction. That asymmetry encodes physics: where matter is cannot depend on where you stand, but how bright it looks can, which is how the representation captures specular highlights, reflections, and other view-dependent effects that a textured mesh struggles with. A glossy tabletop in a NeRF genuinely changes its highlight as you move, because the network learned a directional color function at those points.
+
+The function F is implemented as a multilayer perceptron, an MLP, in the original paper a modest network of eight fully connected layers with 256 units each for the density and feature computation, followed by a smaller head that combines features with the viewing direction to produce color. There is no voxel grid, no mesh, no point cloud in the representation; the scene is the weights of the network, a few megabytes of numbers. This is what "neural field" means generally, and NeRF is the member of that family that represents radiance. The continuity of the MLP is a feature: the field is defined everywhere, interpolates smoothly between observed viewpoints, and can be queried at arbitrary resolution. It is also a limitation, because a single smooth function must represent everything from empty air to the sharp edge of a leaf, which is why the encoding of the input coordinates, discussed below, turns out to be decisive.
+
+## Volumetric rendering: turning a field into a pixel
+
+To render one pixel, NeRF casts a ray from the camera through that pixel into the scene and integrates the field along the ray. This is classical volume rendering, the same mathematics used for decades to render clouds, smoke, and medical scans, now made differentiable so gradients can flow back into the network. The continuous formulation says that the color of the ray is the integral over distance of three factors multiplied together: the transmittance, which is the probability that light has survived from the camera to that point without being absorbed; the density at the point; and the color at the point. Transmittance itself is an exponential of the accumulated density along the path so far, which is the Beer-Lambert law of absorption wearing a new hat.
+
+In practice the integral is approximated by sampling points along the ray. For each sample segment, the density is converted into an opacity alpha using the segment length: alpha equals one minus the exponential of negative sigma times delta, where delta is the distance to the next sample. The pixel color is then the sum over samples of transmittance times alpha times color, where transmittance is the product of one-minus-alpha over all earlier samples. This is exactly front-to-back alpha compositing, the same operation image editors use to stack translucent layers, applied to dozens or hundreds of samples along each ray. A small worked example makes the mechanics tangible. Suppose three samples along a ray have opacities 0.1, 0.8, and 0.9, with colors red, green, and blue in simplified form. The first sample contributes 0.1 of its color and lets 0.9 of the light through. The second contributes 0.9 times 0.8, which is 0.72, of its color, and lets 0.18 through. The third contributes 0.18 times 0.9, about 0.16, of its color. The pixel is dominated by the second sample, the first surface the ray meaningfully hits, with a slight haze from the first and a faint contribution from behind. When training adjusts densities, it is adjusting these weights, pushing matter to accumulate where the photographs demand a surface and to evaporate where rays must pass through empty space.
+
+The following code implements the compositing step exactly as NeRF does, given densities and colors at sampled points. It is short, and it is worth reading because almost everything else in the method exists to feed this function good samples and to optimize through it.
+
+```python
+import numpy as np
+
+def composite_ray(sigmas, colors, deltas):
+    """Alpha-composite samples along one ray.
+
+    sigmas: (N,) volume densities at sample points
+    colors: (N, 3) RGB colors at sample points
+    deltas: (N,) distance to the next sample
+    Returns the rendered RGB color and total opacity.
+    """
+    # Convert density over each segment into opacity.
+    alphas = 1.0 - np.exp(-sigmas * deltas)
+
+    # Transmittance: fraction of light surviving to each sample.
+    transmittance = np.cumprod(
+        np.concatenate([[1.0], 1.0 - alphas[:-1]]))
+
+    # Weight of each sample in the final pixel.
+    weights = transmittance * alphas
+
+    color = np.sum(weights[:, None] * colors, axis=0)
+    opacity = np.sum(weights)
+    return color, opacity
+
+# A ray that passes through faint haze, hits a solid green
+# surface, and would have reached a blue wall behind it.
+sigmas = np.array([0.05, 4.0, 2.0])
+colors = np.array([[1.0, 0.2, 0.2],
+                   [0.2, 0.9, 0.3],
+                   [0.2, 0.3, 1.0]])
+deltas = np.array([0.5, 0.5, 0.5])
+print(composite_ray(sigmas, colors, deltas))
+```
+
+Training closes the loop. For each step, the system picks a batch of rays from the input images, renders their colors through the current network, compares them with the true pixel colors, and backpropagates the squared error into the MLP weights. No depth supervision, no masks, no geometry labels are required; the only signal is that rendered pixels should match photographed pixels. Yet geometry emerges, because the only way to satisfy many viewpoints simultaneously is to put density where surfaces actually are. A blob of density placed in the wrong location might explain one image but will occlude or tint others incorrectly, so multi-view consistency sculpts the field. This emergence is the conceptual heart of NeRF: 3D structure as the unique explanation for a set of 2D observations, found by gradient descent through a physics-based rendering model.
+
+## Positional encoding: teaching an MLP to see detail
+
+Feed raw coordinates into an MLP and a well-documented pathology appears: the network learns low-frequency functions easily and high-frequency detail very slowly, a bias sometimes called spectral bias. A NeRF trained on raw xyz inputs produces waxy, over-smoothed scenes in which edges blur and textures melt, no matter how long it trains. The fix, borrowed from the transformer literature's treatment of sequence position, is positional encoding: before entering the network, each coordinate is expanded into a set of sine and cosine features at geometrically increasing frequencies. A single number x becomes a vector containing sin and cos of x, 2x, 4x, and so on up to a maximum frequency, typically 2 to the power of 9 for position in the original paper, yielding 63 input dimensions for a 3D point. The viewing direction gets a lower-frequency encoding, since view-dependent effects are usually smoother than geometry.
+
+Why this works is intuitive once seen. The MLP no longer has to synthesize sharp variation from smooth inputs through many layers of composition; the high-frequency basis functions are handed to it directly, and learning becomes closer to choosing coefficients for a Fourier-like expansion. The network can now represent a crisp edge by combining high-frequency components, and a smooth region by ignoring them. Positional encoding is arguably the single most important ingredient in the original paper after volumetric rendering itself, and the general lesson, that the representation of coordinates determines what a neural field can express, echoes through everything that followed, including the hash encoding that later replaced it. There is a cost: high frequencies let the network fit noise and pose errors as well as detail, and they make the field less smooth between views, which is one reason later work such as mip-NeRF replaced point samples with cone-shaped frustum integrals to control aliasing when rendering at different scales.
+
+<Callout title="Why not just use a bigger network?" tone="orange">
+Spectral bias is not mainly a capacity problem; a much larger MLP fed raw coordinates still learns detail slowly and unevenly. Encoding the coordinates into a rich feature basis changes the optimization landscape itself, which is why a small network with good encoding beats a large network without it, a pattern that recurs across neural field research.
+</Callout>
+
+## Sampling: spending computation where the matter is
+
+Rendering a single image the naive way is expensive. A modest 800 by 800 image has 640,000 pixels; sampling 192 points per ray means about 123 million MLP evaluations per frame, and training needs thousands of iterations over batches of rays. The original NeRF took a day or two on a high-end GPU to train one scene, and rendering was far from real time. Sampling strategy is where much of the efficiency is won or lost, because most of space is empty and most samples along a ray contribute nothing.
+
+The original method uses two passes per ray. First, a coarse network is evaluated at points distributed by stratified sampling: the ray is divided into equal bins and one sample is drawn randomly within each bin, which guarantees coverage while jittering positions so the network cannot overfit to a fixed sample lattice. The coarse weights reveal roughly where matter lies along the ray. Then a fine network is evaluated at additional samples drawn from a distribution proportional to those weights, concentrating computation near surfaces. Both networks are trained, with the loss applied to both renders. This hierarchical sampling is importance sampling in the Monte Carlo sense: spend evaluations where the integrand is large.
+
+Later systems attacked the cost from several directions at once. Occupancy grids and density grids cache where matter is, so rays can skip empty space entirely without querying the network. Proposal networks learn to predict the weight distribution cheaply and guide sampling for a more expensive final network. Contraction mappings warp unbounded outdoor scenes into a bounded volume so distant background can be represented without wasting samples, an idea central to mip-NeRF 360, which also added regularization that suppresses the floating artifacts and background collapse that plagued early NeRFs on 360-degree captures. Distortion losses encourage weights along a ray to concentrate into compact intervals, producing cleaner surfaces and better depth. Each advance kept the core equation intact and improved how samples are chosen, how space is parameterized, or how the field is regularized, which says something about how right the original formulation was.
+
+## Instant-NGP: hash encoding and the end of overnight training
+
+The variant that changed expectations most dramatically arrived in 2022 from NVIDIA: Instant Neural Graphics Primitives, or Instant-NGP. Its key idea replaces positional encoding with a multiresolution hash encoding. Space is covered by grids at several resolutions, from coarse to very fine. Each grid vertex stores a small learned feature vector. To encode a point, the system looks up the surrounding vertices at each resolution, interpolates their features, and concatenates the results across levels into a feature vector that feeds a much smaller MLP. The twist is storage: at fine resolutions the grid would be astronomically large, so vertices are stored in a hash table of fixed size, and many spatial locations share entries through hash collisions. That sounds like a flaw, but the optimization resolves it gracefully: collisions in empty space do not matter, and where collisions do matter, gradients from the more important location dominate and the network learns to disambiguate using the other resolution levels.
+
+The effect on speed was startling. Because the encoding itself carries most of the scene's information in its learned features, the MLP can shrink to a couple of hidden layers, and training a NeRF dropped from hours to seconds or minutes on a consumer GPU, with rendering fast enough to be interactive. An occupancy grid prunes empty space so rays skip most samples. Instant-NGP reframed the design space: a neural field is an encoding plus a decoder, and the encoding can be a learned spatial data structure rather than a fixed Fourier basis. Much subsequent work explores that space, including voxel grids with learned features, triplanes that project 3D points onto three 2D feature planes, and tensor factorizations, all trading memory, speed, and quality differently. The pure MLP NeRF remains the cleanest formulation, but practical systems almost always use some form of explicit spatial features to buy speed.
+
+## 3D Gaussian splatting: the explicit rival
+
+In 2023, 3D Gaussian splatting, from Kerbl and colleagues, offered a different answer to the same problem and reset expectations again. Instead of a neural field queried along rays, the scene is represented explicitly as millions of 3D Gaussians: soft ellipsoidal blobs, each with a position, a covariance describing its shape and orientation, an opacity, and color coefficients expressed as spherical harmonics so appearance can vary with viewing direction. Rendering projects these Gaussians onto the image plane and alpha-composites them in depth order using a tile-based rasterizer, the same broad technique games use, rather than marching rays through a network. Training optimizes the Gaussian parameters directly against the input photographs, periodically splitting Gaussians that cover under-reconstructed detail and pruning ones that become transparent or oversized, a process called adaptive density control. Initialization typically comes from the sparse point cloud that structure-from-motion already provides.
+
+The practical contrast is sharp. Gaussian splatting renders in real time at high resolution on ordinary GPUs, trains in minutes, and produces crisp detail, which is why it rapidly became the default for interactive novel-view synthesis. Its costs are memory, since millions of Gaussians with dozens of parameters each can reach hundreds of megabytes per scene, and a tendency toward artifacts in under-observed regions, where elongated splats can look convincing from training views and dissolve into streaks from new ones. NeRF-style fields, especially with hash or grid encodings, are more compact, interpolate more smoothly, and connect naturally to editing, relighting, and generative models that operate on continuous fields, but even fast variants rarely match splatting's raw rendering speed. The table below summarizes the trade-offs as they stand in the mid-2020s; the boundary keeps moving, and hybrid methods increasingly borrow from both.
+
+| Property | Original NeRF (MLP) | Instant-NGP style NeRF | 3D Gaussian splatting |
+| --- | --- | --- | --- |
+| Scene representation | MLP weights, a few MB | Hash-grid features plus small MLP | Millions of explicit 3D Gaussians |
+| Input encoding | Fourier positional encoding | Multiresolution hash encoding | Positions initialized from SfM points |
+| Rendering method | Ray marching with alpha compositing | Ray marching with occupancy pruning | Tile-based rasterization of splats |
+| Training time | Hours to a day | Seconds to minutes | Minutes |
+| Rendering speed | Slow, seconds per frame | Interactive | Real time, often over 100 fps |
+| Memory footprint | Very small | Small to moderate | Large, often hundreds of MB |
+| View-dependent effects | Directional color from MLP | Directional color from MLP | Spherical harmonic coefficients |
+| Typical artifacts | Blur, floaters, slow convergence | Hash collision noise, grid artifacts | Streaks and pop-in from new views |
+| Editing and composition | Natural in field space | Feasible | Possible but more cumbersome |
+
+It is worth being precise about what the two approaches share, because the rivalry obscures it. Both are optimized by differentiable rendering against photographs with known poses. Both represent the scene as a volumetric, semi-transparent medium rather than a hard surface, which is why both handle hair, foliage, reflections, and soft boundaries better than classical meshes. Both inherit the same dependence on capture quality and pose accuracy. The difference is where the scene's information lives: in the weights of a function evaluated on demand, or in an explicit cloud of primitives rasterized directly. That is an engineering trade-off between compactness and speed, not a disagreement about the underlying model of light transport.
+
+<Callout title="Neither method recovers true geometry by default" tone="blue">
+Density fields and Gaussian clouds are optimized to reproduce images, not to be correct surfaces. Extracting a clean mesh requires extra steps, such as marching cubes over the density field or regularizing Gaussians toward flat disks, and the result is an approximation whose quality depends on how well the capture constrained the scene.
+</Callout>
+
+## Beyond the static scene: dynamics, scale, and editing
+
+The original NeRF assumes a frozen world, and much of the follow-up literature relaxes that assumption. Dynamic NeRFs add time as an input or learn a deformation field that warps points from each moment back to a canonical scene, enabling reconstructions of moving people and objects from video. Large-scale methods partition cities into blocks, use appearance embeddings to absorb lighting changes between photographs taken at different times, and handle unbounded backgrounds through scene contraction. Generative NeRFs learn priors over scenes so that a plausible 3D object can be produced from a single image or a text prompt, connecting radiance fields to the diffusion model ecosystem. Semantic NeRFs distill features from image foundation models into the field, so the scene can be queried by language, asking where the chair is in 3D rather than in one photograph. Relighting variants factor the field into material and illumination so the scene can be rendered under new lighting.
+
+Editing exposes both the power and the awkwardness of field representations. Because a NeRF is a function, operations like cropping a region, compositing two scenes, or stylizing appearance can be expressed as transformations of that function or fine-tuning of its weights, and research systems demonstrate all of these. But a user who wants to move the mug two inches to the left discovers that there is no mug object in the representation, only density that behaves like one from the photographed viewpoints. Segmentation of the field, extraction of meshes, and conversion to splats are active bridges between the neural representation and the object-based workflows of games and film. The direction of travel is toward representations that keep NeRF's image quality while recovering the manipulability of explicit geometry, which is one reason Gaussian splatting, whose primitives can be selected, moved, and deleted, attracted practitioners so quickly.
+
+## Limitations that still bite
+
+Honest appraisal matters because NeRF demos are seductive. The method needs many images with accurate poses; a handful of casual snapshots usually yields a blobby result, and pose estimation itself fails on textureless, reflective, or repetitive scenes, which are often exactly the scenes one wants to capture. Thin structures such as wires, railings, and hair are hard for volumetric sampling to hit and for smooth fields to represent, so they break up or vanish. Highly specular and transparent surfaces violate the assumption that appearance is a stable function of position and direction, because reflections show the rest of the environment and refraction bends rays in ways the straight-ray model ignores. Moving objects, changing light, and auto-exposure differences between frames all violate the static-scene assumption and produce ghosts and floaters, the wispy density blobs that hover in reconstructions where the optimizer parked unexplained evidence.
+
+There is also a generalization gap. A NeRF is trained per scene, from scratch, and knows nothing about objects in general; show it a new mug and it must learn that mug from photographs like the first. Feed-forward methods that predict a radiance field or a set of Gaussians from a few images in one network pass are closing this gap, trading some per-scene fidelity for enormous speed and the ability to handle sparse views, and they represent one of the most active fronts in the field. Scale ambiguity persists throughout: photographs alone do not determine absolute size, so a NeRF of a toy house and a NeRF of a real house can be identical until some external measurement pins the scale. And the representation stores appearance, not physics, so it cannot tell you what the mug weighs, whether it is hollow, or how it would break. For visualization those limits may not matter; for robotics and simulation they define the remaining work.
+
+Capture practice mitigates more of this than algorithms do. Experienced practitioners shoot many overlapping frames with locked exposure and focus, move slowly to avoid motion blur, include varied heights and distances, avoid mirrors and moving crowds where possible, and verify that structure-from-motion registered every frame before training begins. A failed NeRF is very often a failed capture or a failed pose estimation wearing a neural costume. That mundane truth is worth remembering amid the mathematics: the field can only explain the evidence it is given, and it will explain bad evidence with confident, photorealistic wrongness.
+
+## Why NeRF matters beyond graphics
+
+Step back and the significance of NeRF is larger than a better way to orbit a virtual mug. It demonstrated that a continuous function represented by a neural network, trained through a differentiable physical model, could serve as a scene representation competitive with a century of explicit geometry. That idea, neural fields, has since been applied to shapes, materials, weather, medical imaging, audio, and robot perception, anywhere a continuous signal needs a compact, queryable, differentiable representation. For robotics and autonomous vehicles, radiance fields offer a way to build photorealistic simulators from logged sensor data, replaying rare scenarios from new viewpoints to test perception systems. For telepresence and digital twins, they promise captured places that can be revisited from arbitrary angles rather than replayed along a fixed camera path. For content creation, they collapse the distance between photographing something and having a 3D asset of it.
+
+The method also clarified a general recipe that now recurs across machine learning: choose a representation, choose a differentiable forward model that turns the representation into observations, and optimize the representation until predicted observations match real ones. The physics in the forward model, here volumetric light transport, does the heavy lifting of constraining the solution, while the network provides flexibility. Wherever a trustworthy forward model exists, from optics to acoustics to medical scanners, the same pattern applies. NeRF's enduring contribution may be less the specific architecture, which has already been substantially replaced by hash encodings and splats, than the demonstration of how far that recipe can go.
+
+<Callout title="The capture is the model" tone="green">
+In practice, the quality ceiling of a NeRF is set before training starts, by the number and sharpness of the photographs, the accuracy of the camera poses, and the stillness of the scene. Better algorithms approach that ceiling faster; they do not raise it.
+</Callout>
+
+## Frequently asked questions
+
+### How many photographs does a NeRF need?
+
+For an object-centric capture, a few dozen well-overlapping images from varied angles is a common working range, and more, sharper images with accurate poses generally help up to the point where returns flatten. Forward-facing scenes, where the camera moves in a small region looking one way, can work with fewer. The real requirements are overlap between consecutive views, coverage of the viewpoints you later want to render, a static scene, and successful pose estimation; fifty blurry frames with failed poses are worth less than twenty sharp ones that register cleanly.
+
+### What is the difference between NeRF and photogrammetry?
+
+Photogrammetry reconstructs explicit geometry, usually a textured mesh, by matching features across images and triangulating surface points. It produces an asset that fits existing 3D pipelines but struggles with reflections, transparency, thin structures, and fine detail, often yielding melted or hole-ridden surfaces. NeRF instead learns a volumetric function optimized to reproduce the images, which captures view-dependent appearance and soft detail far better but does not directly produce a mesh and is harder to edit as objects. Gaussian splatting sits between them in spirit: explicit primitives, but optimized by differentiable rendering like NeRF.
+
+### Why does a NeRF need camera poses, and where do they come from?
+
+Training compares rendered pixels with photographed pixels, so the system must know exactly where each photograph was taken to cast the right rays. Poses usually come from structure-from-motion software such as COLMAP, which matches features across images and solves for camera positions and orientations. Some newer methods estimate poses jointly with the field, which helps when structure-from-motion fails, but inaccurate poses remain a leading cause of blurry, ghosted reconstructions.
+
+### Is 3D Gaussian splatting replacing NeRF?
+
+For real-time novel-view synthesis, largely yes: splatting trains in minutes and renders at interactive or better frame rates, which made it the practical default for many applications. NeRF-style fields retain advantages in compactness, smooth interpolation, and integration with editing, relighting, and generative methods, and fast hash-encoded variants remain competitive where memory matters. The two are best understood as points on a spectrum between implicit functions and explicit primitives, with hybrid methods borrowing from both, rather than as a winner and a loser.
+
+### Can a NeRF be turned into a 3D model for games or printing?
+
+Approximately. A mesh can be extracted by evaluating the density field on a grid and running marching cubes to get a surface, then baking colors into a texture. The result is usable but often loses the view-dependent effects and fine detail that made the NeRF attractive, and it may need cleanup of floaters and holes. Gaussian splats can likewise be converted or rendered directly in engines that support them. For faithful appearance, rendering the field or splats themselves remains better than converting to a classical mesh.
+
+## Conclusion
+
+A Neural Radiance Field turns a set of photographs into a continuous, learned model of how light occupies a scene: an MLP, fed positionally encoded coordinates, predicts density and view-dependent color at any point, and differentiable volumetric rendering composites those predictions along rays into pixels whose mismatch with the input images trains the whole system. Geometry and appearance emerge together because multi-view consistency leaves the optimizer no other explanation. Positional encoding gave the small network access to fine detail, hierarchical sampling made the computation tractable, and hash encoding in Instant-NGP collapsed training from hours to seconds by moving scene information into learned spatial features. Gaussian splatting then showed that explicit primitives, rasterized rather than ray-marched, could deliver real-time rendering at the cost of memory, and the field now lives on the spectrum between those poles. The limitations are equally clear: dependence on capture quality and pose accuracy, difficulty with transparency, specularity, thin structures, and motion, and a representation that stores appearance rather than objects or physics. None of that diminishes the central achievement. NeRF proved that a scene could be a function, learned end to end through the physics of image formation, and that proof reshaped how computer graphics and vision think about representing the 3D world.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy companions when you are preparing photographs for reconstruction and checking the images a radiance field renders:
+
+- [Image Resizer](https://meridianparagon.com/image-resizer) — resize capture frames or rendered views to the dimensions your pipeline expects.
+- [Image Cropper](https://meridianparagon.com/image-cropper) — crop frames to remove distractions at the edges before reconstruction.
+- [Compress Image to KB](https://meridianparagon.com/compress-image-to-kb) — shrink image files to a target size for sharing captures and renders.
+- [Image Compare](https://meridianparagon.com/image-compare) — compare a rendered novel view against a reference photograph side by side.
+- [Background Remover](https://meridianparagon.com/background-remover) — isolate a subject from its background when preparing object-centric captures.

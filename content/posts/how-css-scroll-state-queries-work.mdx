@@ -1,0 +1,339 @@
+import { Callout } from '@/components/Callout';
+
+## The header knows it is stuck, but CSS never did
+
+Every front-end developer has built the same small interaction. A site header sits transparently over a hero section, then, the moment it sticks to the top of the viewport, it gains a background, a border, and a soft shadow so the navigation stays readable over the content sliding underneath. The design intent is trivial. The implementation, historically, was not. CSS could make the header sticky with `position: sticky`, but CSS had no way to ask the obvious follow-up question: is this element stuck right now? So developers reached for JavaScript. They added scroll listeners, compared `window.scrollY` against a threshold, toggled a class, and hoped the threshold still matched the layout after the next redesign, the next font load, or the next marketing banner inserted above the header.
+
+The same gap showed up in carousels, where the currently snapped card should look active while its neighbors recede, and in scrollable panels, where a fade or an arrow should hint that more content waits below the fold. In each case the browser already knew the answer. The layout engine computed the sticky offset, chose the snap position, and tracked the scrollable overflow on every frame. That knowledge simply was not exposed to the stylesheet. CSS scroll-state queries close that gap. They extend container queries so that descendants of an element can be styled according to whether that element is stuck, snapped, or scrollable in a particular direction, with no scroll listener, no sentinel element, and no class toggling.
+
+This article explains how scroll-state queries work, what the three core states mean, how the container model shapes the markup you write, and where the feature's limits are. Browser support is still uneven, so a large part of using this feature well is designing a fallback that looks intentional in browsers that ignore the queries entirely. We will also compare the declarative approach with the IntersectionObserver patterns it replaces, because the older technique is not going away overnight, and knowing exactly what each tool is good at will help you choose deliberately rather than by habit.
+
+![Illustration of a browser window with a pinned sticky header, a snap-scrolling row of cards with one highlighted card, and scroll direction indicators](/images/how-css-scroll-state-queries-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+CSS scroll-state queries let you style the descendants of an element based on that element's scrolling state — whether a sticky element is currently stuck, whether a snap target is currently snapped, or whether a scroll container can still scroll in a given direction — using `@container scroll-state(...)` rules instead of JavaScript scroll listeners.
+</Callout>
+
+## The problem: scroll state lived outside the stylesheet
+
+To appreciate why this feature matters, it helps to remember how awkward the workarounds were. The classic sticky-header shadow used a scroll event listener. Scroll events fire at a high rate, so responsible code wrapped the handler in `requestAnimationFrame`, compared the new scroll position with the previous one, and only touched the DOM when the state actually changed. That is a fair amount of machinery for a box shadow, and it embeds an assumption — the pixel threshold at which the header becomes stuck — that duplicates information already present in the layout. When the header height changes responsively, or a promo bar appears above it, the JavaScript threshold and the real sticky point drift apart, and the shadow appears too early, too late, or not at all.
+
+The more elegant workaround was IntersectionObserver with a sentinel: an invisible one-pixel element placed just above the header, observed so that when it scrolls out of view, the header must be stuck. This avoided scroll listeners and stayed in sync with layout automatically, which made it the recommended technique for years. But it still required JavaScript for a purely presentational state, extra markup whose only job was to be watched, and careful root-margin tuning. It also answered only one question — has this point scrolled past? — and said nothing about snap positions or remaining scrollable distance. For carousels, developers computed which card was centered by reading scroll positions and card offsets, then managed an active class by hand. For "more below" indicators, they compared `scrollTop`, `clientHeight`, and `scrollHeight` on every scroll event and resize. Each pattern re-derived, in script, facts the browser was already tracking internally.
+
+Scroll-state queries move those facts into CSS, where the styling decision lives. The state change and the style change become one declarative rule. There is no threshold to keep in sync because the query is evaluated against the actual layout. There is no class to toggle because the cascade handles it. And because the browser evaluates the query as part of style recalculation, the visual update is synchronized with scrolling rather than chasing it a frame behind.
+
+## The mental model: containers, descendants, and state
+
+Scroll-state queries are container queries, so the mental model from size container queries carries over, with one twist. In a size query, you mark an element as a container with `container-type: inline-size`, and its descendants can respond to the container's width. In a scroll-state query, you mark an element with `container-type: scroll-state`, and its descendants can respond to the container's scrolling state. The query itself is written inside the `@container` at-rule, with the condition wrapped in a `scroll-state()` function:
+
+```css
+.site-header {
+  position: sticky;
+  top: 0;
+  container-type: scroll-state;
+}
+
+@container scroll-state(stuck: top) {
+  .site-header-inner {
+    box-shadow: 0 8px 24px rgb(15 23 42 / 0.12);
+    background: rgb(255 255 255 / 0.92);
+  }
+}
+```
+
+Three details in this small example carry most of the feature's behavior. First, the element whose state is queried — the sticky header — is the container. Second, the element that changes appearance — `.site-header-inner` — is a descendant of the container. A container cannot style itself through its own query, exactly as with size container queries. This is the rule that trips up almost everyone on first contact: writing `@container scroll-state(stuck: top) { .site-header { ... } }` does nothing, because `.site-header` is the container, not a descendant of one. The practical consequence is that scroll-state patterns usually need one wrapper level: the outer element carries the sticky positioning and the container declaration, and an inner element carries the visual treatment that changes. In many codebases that inner element already exists, because headers commonly wrap a centered content row inside a full-width bar. When it does not, adding a wrapper div is the honest price of the feature.
+
+Third, the condition is a feature–value pair, `stuck: top`, inside `scroll-state(...)`. The wrapper function exists to distinguish scroll-state conditions from size conditions and style conditions within the same `@container` syntax. You can combine conditions with `and`, `or`, and `not`, just as in media queries, so `@container scroll-state(stuck: top) and scroll-state(scrollable: bottom)` is a legal way to require two states at once, although in practice most rules test a single state.
+
+### Naming containers and combining container types
+
+When several ancestors are scroll-state containers, an unnamed query resolves against the nearest one. That is usually what you want, but nested scrollers — a sticky toolbar inside a scrollable panel inside a page with its own sticky header — can make "nearest" ambiguous to a human reader even when the browser resolves it deterministically. Giving the container a name with `container-name` and referencing that name in the query makes the intent explicit and immune to intermediate wrappers being added later:
+
+```css
+.toolbar {
+  position: sticky;
+  top: 0;
+  container-type: scroll-state;
+  container-name: toolbar;
+}
+
+@container toolbar scroll-state(stuck: top) {
+  .toolbar-inner {
+    border-bottom-color: rgb(15 23 42 / 0.16);
+  }
+}
+```
+
+An element can also be more than one kind of container at once. `container-type: scroll-state inline-size` makes the same element answer both scroll-state queries and inline-size queries, which is useful for a component that adapts its layout to its width and its chrome to its stuck state. Be aware of the side effects, though: size containment from `inline-size` changes how the element sizes itself, because its inline size can no longer depend on its contents. The `scroll-state` value alone does not impose that containment, so a sticky header that only needs state queries should declare only `scroll-state` and keep its normal sizing behavior. Add size containment only when you actually intend to query size, and test the layout afterward.
+
+<Callout title="The container cannot style itself" tone="orange">
+The single most common scroll-state mistake is trying to restyle the sticky, snapped, or scrolling element directly. The query styles descendants of the container, never the container itself. Structure your markup with an inner element that carries the changing background, shadow, scale, or opacity, and put `container-type: scroll-state` on the outer element whose state you are querying.
+</Callout>
+
+## The three core states
+
+The feature defines three core descriptors — `stuck`, `snapped`, and `scrollable` — each answering a different question about a different kind of element. A fourth descriptor, `scrolled`, which reports the direction of the most recent scroll, arrived later in Chromium and is discussed separately below. The table summarizes the core three; the following sections take each in turn.
+
+| Descriptor | Container element | Example query | Matches when |
+| --- | --- | --- | --- |
+| `stuck` | A `position: sticky` element | `scroll-state(stuck: top)` | The element is currently held against the named edge by its sticky constraint |
+| `snapped` | A scroll snap target | `scroll-state(snapped: x)` | The element is the one snapped into place along the named axis |
+| `scrollable` | A scroll container | `scroll-state(scrollable: bottom)` | The container has overflow content the user can still scroll toward in that direction |
+
+### stuck: is the sticky element pinned right now?
+
+The `stuck` descriptor applies to elements with `position: sticky`. Its values name the edge the element is stuck to: `top`, `right`, `bottom`, and `left`, plus the logical equivalents `block-start`, `block-end`, `inline-start`, and `inline-end`, and `none` for "not stuck to any edge." A sticky header with `top: 0` matches `stuck: top` from the moment its natural position would have scrolled above the viewport edge and the sticky constraint takes over, and it stops matching if it scrolls back down or if its containing block ends and pushes it away. That last case is worth dwelling on: a sticky element inside a short parent section eventually gets carried off by the end of its parent, and during that exit it is arguably still offset by the constraint. The query reflects the browser's own determination of the stuck state, which is precisely the advantage over a scroll-position threshold — the stylesheet and the layout engine agree by construction.
+
+Logical values matter for international layouts. A sidebar stuck with `inset-inline-start: 0` in a right-to-left document sticks to the right edge physically, but `stuck: inline-start` describes it correctly in both directions, while `stuck: left` would silently fail in RTL. If your sticky positioning uses logical properties, query with logical values to match. The same advice applies to the other descriptors.
+
+Typical uses go beyond the header shadow. A sticky table header can gain a stronger bottom border only while stuck, so it does not look oddly separated when the table is at rest. A sticky "add to cart" bar can compress its padding and shrink its product thumbnail once stuck, reclaiming vertical space. A sticky section label in a long settings page can change background to signal that you are now inside that section. In each case the pattern is identical: outer sticky container, inner visual layer, one query.
+
+```css
+.section-label {
+  position: sticky;
+  top: 4rem; /* below the site header */
+  container-type: scroll-state;
+}
+
+.section-label-inner {
+  padding: 0.75rem 1rem;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+@container scroll-state(stuck: top) {
+  .section-label-inner {
+    background: #1e293b;
+    color: #f8fafc;
+  }
+}
+```
+
+### snapped: which card is the carousel showing?
+
+The `snapped` descriptor applies to scroll snap targets: children of a scroll container that has `scroll-snap-type`, where each child declares `scroll-snap-align`. Its values name an axis — `x`, `y`, `block`, `inline`, or `both` — plus `none`. A card matches `snapped: x` when it is the element the scroller has snapped to along the horizontal axis. Note the precise semantics: the query is about being the snap target the container settles on, evaluated as scrolling happens, not merely about being visible. In a carousel where three cards are partially visible, typically one is the snapped one, and that is the one your design usually wants to emphasize.
+
+The markup pattern mirrors the sticky case. The snap target itself is the container, and an inner element receives the emphasis:
+
+```css
+.carousel {
+  display: flex;
+  gap: 1rem;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+}
+
+.carousel-item {
+  scroll-snap-align: center;
+  container-type: scroll-state;
+  flex: 0 0 70%;
+}
+
+.carousel-card {
+  opacity: 0.55;
+  scale: 0.96;
+  transition: opacity 200ms ease, scale 200ms ease;
+}
+
+@container scroll-state(snapped: x) {
+  .carousel-card {
+    opacity: 1;
+    scale: 1;
+  }
+}
+```
+
+Two cautions belong here. First, the dimmed default state is a design decision with accessibility consequences: if a browser does not support scroll-state queries, every card stays at 55 percent opacity forever, which looks broken rather than gracefully degraded. The safer structure is to make the default state fully readable and treat the emphasis as enhancement, or to gate the dimming behind `@supports` so unsupported browsers never apply it. Second, animating `scale` and `opacity` on snap changes is pleasant, but users who prefer reduced motion should not get the movement; wrap the transition in a `prefers-reduced-motion: no-preference` media query. Scroll snapping itself can also be disorienting for some users, which is a reason to prefer `proximity` over `mandatory` in many content carousels — and with proximity snapping, remember that the scroller may rest between targets, in which case no card matches `snapped` and your design must look fine in that in-between state too.
+
+### scrollable: is there more content in that direction?
+
+The `scrollable` descriptor applies to scroll containers and answers whether the user can still scroll toward a given direction: `top`, `right`, `bottom`, `left`, the logical edge values, the axis values `x`, `y`, `block`, and `inline`, and `none`. A chat pane matches `scrollable: bottom` while unread content sits below the visible area and stops matching when the user reaches the end. A horizontally scrolling tab strip matches `scrollable: right` while more tabs hide off the right edge. This is the state behind "scroll for more" fades, edge shadows, and overflow arrows, and it is the hardest of the three to fake well in JavaScript, because correct answers require tracking content size, container size, and scroll position through every resize and content mutation.
+
+The container here is the scroll container itself, and the styled descendant is typically an indicator. Because descendants of a scroll container live inside the scrolling content, an indicator that must stay fixed to the visible edge usually needs sticky positioning inside the scroller, or the query needs to target a page-level scroller whose descendants include fixed elements. The page-level case is the classic back-to-top button: make the root scroller the container, and reveal the button only when the page can be scrolled back toward the top — that is, when the user has scrolled down at all.
+
+```css
+html {
+  container-type: scroll-state;
+  container-name: page;
+}
+
+.back-to-top {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms ease;
+}
+
+@container page scroll-state(scrollable: top) {
+  .back-to-top {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+```
+
+Wait — think through the semantics before copying that pattern. `scrollable: top` matches whenever there is content above the current scroll position that the user can scroll back to, which becomes true after the slightest scroll. Many designs want the button only after a meaningful distance, such as one viewport height. Scroll-state queries deliberately do not expose scroll distance or progress; they expose discrete states. If your design needs a threshold, a percentage, or a progress bar, that is still JavaScript territory, or the separate scroll-driven animations feature, which maps scroll progress to animation timelines. Knowing the boundary keeps you from bending a state query into a measuring instrument it is not.
+
+For an inner panel, the fade indicator pattern looks like this: the panel is the container, and a sticky-positioned gradient strip at its bottom edge appears only while more content waits below.
+
+```css
+.pane {
+  overflow-y: auto;
+  max-height: 24rem;
+  container-type: scroll-state;
+  container-name: pane;
+}
+
+.pane-fade {
+  position: sticky;
+  bottom: 0;
+  height: 3rem;
+  margin-top: -3rem;
+  background: linear-gradient(to bottom, transparent, rgb(255 255 255 / 0.95));
+  opacity: 0;
+  pointer-events: none;
+}
+
+@container pane scroll-state(scrollable: bottom) {
+  .pane-fade {
+    opacity: 1;
+  }
+}
+```
+
+One subtlety: `scrollable` concerns user-scrollable overflow. A container with `overflow: hidden` has clipped content but no user scrolling, so it does not match — the query is about what the user can do, not merely about what is clipped. That distinction is exactly right for affordance design: never show a "scroll for more" hint for content the user cannot reach by scrolling.
+
+### A note on scrolled, the newer descriptor
+
+Chromium later added a fourth descriptor, `scrolled`, which reports the direction of the most recent scroll — the state behind headers that hide while scrolling down and reappear while scrolling up. It shipped after the original three, so its support footprint is narrower, and it should be treated as an extra enhancement rather than part of the baseline feature. If you use it, gate it carefully and make sure the header remains reachable when the query never matches. The rest of this article focuses on the original three descriptors, which are the ones with the widest implementation and documentation coverage.
+
+
+## Browser support, stated carefully
+
+Scroll-state queries are a Chromium-first feature. They shipped in Chrome and Edge 133, and Chromium-based browsers that track those releases have picked them up since. As of this writing they are not Baseline: Firefox and Safari have not shipped them, so a meaningful share of real-world traffic — particularly iPhone and iPad users, where every browser uses WebKit — will ignore these rules completely. Support tables move, and the honest advice is to check the current status on MDN or Can I Use before planning a launch around the feature, rather than trusting any article's snapshot, including this one. What will not change quickly is the design implication: scroll-state queries are, for now, a progressive enhancement. The page must look finished and behave correctly in a browser where every `@container scroll-state(...)` block is simply dropped.
+
+That constraint sounds limiting but is actually clarifying, because it forces the right architecture. The base styles describe a complete, readable interface: a header with a legible background at all times, carousel cards at full opacity, a panel whose content is obviously scrollable through native scrollbars or visible cut-off content. The scroll-state rules then refine that interface where supported: the header gains separation only when stuck, the snapped card gains emphasis, the fade appears only while it is truthful. If the refinement is the only thing making the interface understandable, the design is not ready for this feature yet.
+
+## Fallbacks that look intentional
+
+There are three layers of fallback, and mature implementations use them in combination.
+
+The first layer is simply writing base styles that stand on their own, as described above. In an unsupported browser, `container-type: scroll-state` is an unknown value and the declaration is dropped; the `@container` blocks with `scroll-state()` conditions do not match. Nothing breaks, nothing throws, and no JavaScript error appears. The failure mode is silence, which is why the base design carries the responsibility.
+
+The second layer is `@supports`, for cases where the enhancement changes the default state rather than adding to it. The carousel example earlier dimmed non-snapped cards by default; that dimming should only exist where the query can undim the snapped card. Feature-detect the container type and put the de-emphasis inside the supports block:
+
+```css
+.carousel-card {
+  /* Fully readable everywhere by default */
+  opacity: 1;
+}
+
+@supports (container-type: scroll-state) {
+  .carousel-card {
+    opacity: 0.55;
+    scale: 0.96;
+  }
+
+  @container scroll-state(snapped: x) {
+    .carousel-card {
+      opacity: 1;
+      scale: 1;
+    }
+  }
+}
+```
+
+The third layer is a JavaScript fallback for states that genuinely matter to comprehension or conversion, using IntersectionObserver or a scroll listener to toggle the same visual states in browsers without support. This is legitimate, but weigh the cost honestly. Maintaining two implementations of one visual state doubles the testing surface, and the two will drift: the CSS version reacts to true stuck state, the JavaScript version to a sentinel or threshold, and edge cases will differ between browsers in ways users can see. A common middle path is to ship the CSS enhancement, accept the plainer but correct experience elsewhere, and reserve JavaScript fallbacks for the one or two states where analytics or user testing shows the enhancement actually changes behavior. A header shadow almost never clears that bar. A "more content below" indicator on a checkout panel might.
+
+<Callout title="Design the unsupported state first" tone="blue">
+Because Firefox and Safari do not yet support scroll-state queries, the version of your interface without them is the version many users will see. Build that version to be complete and polished, then layer scroll-state refinements on top. If removing every `@container scroll-state(...)` block makes the design look broken, the base styles need work before the enhancement does.
+</Callout>
+
+## Scroll-state queries versus IntersectionObserver
+
+IntersectionObserver remains an excellent tool, and scroll-state queries do not replace it wholesale. They overlap on exactly one job — reacting to scroll-related state — and differ in almost every characteristic that matters for choosing between them.
+
+| Concern | Scroll-state queries | IntersectionObserver |
+| --- | --- | --- |
+| Where the logic lives | Entirely in CSS | JavaScript plus a class or style change |
+| What it reports | Discrete states: stuck, snapped, scrollable | Visibility ratios and threshold crossings of observed elements |
+| Sticky header shadow | Direct: `stuck: top` is the true state | Indirect: a sentinel element approximates it |
+| Snapped card emphasis | Direct: `snapped: x` names the target | Indirect: compute from scroll position and offsets |
+| Remaining scroll distance | Boolean per direction only | Not directly; needs scroll metrics |
+| Scroll progress or thresholds | Not available | Available with thresholds and geometry math |
+| Triggering non-style behavior | Impossible; styling only | Anything: analytics, lazy loading, data fetching |
+| Browser support | Chromium 133 and later; not Baseline | Universal in modern browsers |
+| Extra markup | An inner wrapper element | A sentinel element, often |
+
+The decision rule that falls out of the table is simple. If the reaction is purely visual and the state is exactly stuck, snapped, or scrollable, the CSS query is the cleaner implementation where supported, with the base design as fallback. If the reaction involves behavior — loading more items, firing an analytics event, pausing a video, fetching data — or if it needs thresholds, ratios, or distances, IntersectionObserver is the right tool regardless of CSS support. And if the visual state is critical in every browser today, IntersectionObserver with a sentinel is the pragmatic choice until support broadens, possibly with the CSS query layered in so supporting browsers get the exact state while the script covers the rest. What you should avoid is the worst hybrid: a scroll listener doing per-frame geometry math to maintain a shadow. That pattern was already the weakest option before scroll-state queries existed.
+
+There is also a performance angle. Scroll listeners that read layout properties such as `offsetTop` or `scrollHeight` inside the handler can force synchronous layout and cause jank on low-end devices, which is why the `requestAnimationFrame` dance existed. IntersectionObserver moved that work off the main thread's critical path by delivering callbacks asynchronously. Scroll-state queries go one step further: the browser already knows the state during style recalculation, so there is no callback, no class change, and no extra style invalidation beyond the elements whose matched rules actually change. For a header shadow this is a small win; multiplied across a page full of sticky labels, snapped rails, and scrollable panes, it removes a whole category of scroll-adjacent scripting.
+
+## Pitfalls that waste an afternoon
+
+Several failure modes recur often enough to deserve a checklist.
+
+**Styling the container itself.** Covered above, but it bears repeating because it produces total silence: no error, no partial effect. If a scroll-state rule does nothing, first confirm the styled element is a descendant of the element carrying `container-type: scroll-state`.
+
+**An ancestor breaking sticky.** Sticky positioning fails when any ancestor has `overflow: hidden`, `overflow: auto`, or `overflow: scroll` in a way that creates an unexpected scroll container, and transforms or filters on ancestors can also interfere with fixed and sticky descendants. If the header never sticks, the query is innocent; debug the sticky positioning first with the query removed. The same applies to snap: if `scroll-snap-type` is on the wrong element or the items lack `scroll-snap-align`, nothing ever snaps and `snapped` never matches.
+
+**Querying the wrong container.** With nested containers, an unnamed query binds to the nearest ancestor container, which may not be the one you meant after a refactor adds a wrapper. Named containers cost one extra declaration and remove the ambiguity. Name any container whose state matters to components that might be moved.
+
+**Expecting distance or progress.** There is no `scrollable: bottom 200px` and no percentage. Designs that need "show after 600 pixels" or a reading progress bar need JavaScript or scroll-driven animations. Trying to approximate thresholds by stacking state queries produces fragile hacks.
+
+**Forgetting the in-between states.** Proximity snapping can rest between cards; a sticky element can be pushed by its parent's end; a pane can be exactly full, matching neither `scrollable: top` nor `scrollable: bottom` in a useful way. Design and test the resting states, not just the two extremes in the mockup.
+
+**Animating layout properties on state change.** Changing padding or height when a header sticks changes the header's size, which can shift the stuck threshold and, in the worst case, oscillate: the header sticks, shrinks, unsticks, grows, sticks again. Prefer visual properties that do not affect layout — shadow, background, border color, opacity, transform on the inner element — and if you must change size, change it on the inner element in a way that keeps the container's box stable, then test at slow scroll speeds around the threshold.
+
+**Hiding content behind state.** An indicator that starts at `opacity: 0` and `pointer-events: none` must become usable when shown, and keyboard and screen-reader users need an equivalent path that does not depend on scroll state at all. A back-to-top button that only exists visually after scrolling should still be reachable and labeled; a fade hint is decoration and should be hidden from assistive technology. State-driven styling must never be the only way to discover or operate a control.
+
+## Accessibility and motion considerations
+
+Scroll-state changes are visual state changes, and they inherit the usual obligations. Color and shadow changes must preserve contrast in both states; a header that is transparent over a hero and solid when stuck needs its text legible in both, including over the busiest hero image you will ever ship. Emphasis that relies solely on opacity or scale should not be the only signal of which carousel item is current — the snapped card is also the one in the snap position, which spatial layout already communicates, but dot indicators or a counter driven by real state help users who cannot perceive the emphasis. Transitions triggered by state changes should respect `prefers-reduced-motion`: keep the end states, drop or shorten the movement. And because these queries react to scrolling, test with keyboard-only navigation; tabbing through a snap carousel or a sticky toolbar should produce sensible focus visibility in every state, including states a mouse user reaches by scrolling.
+
+## Testing a feature half your browsers ignore
+
+Testing strategy follows from the support picture. In a Chromium browser, verify each state transition directly: scroll slowly through the sticky threshold, snap each carousel card, and scroll each pane to both ends, checking that indicators appear and disappear exactly when they should. Resize the viewport and repeat, because sticky offsets and snap positions are layout-dependent. Then test in Firefox or Safari with the expectation of graceful absence: the header is always legible, cards are never stuck dimmed, no indicator lies about scrollable content, and nothing overlaps. Finally, test the awkward geometries: content shorter than the pane, a carousel with one item, a sticky element whose parent is barely taller than itself, and zoomed text at 200 percent. These are the cases where state queries reveal assumptions, and they are cheaper to find in testing than in a bug report. Automated visual regression tests can capture the stuck and snapped states by scrolling programmatically before the screenshot, which is worth doing for a design system component that many pages depend on.
+
+## When to reach for scroll-state queries
+
+Use them when three conditions hold: the reaction is purely presentational, the state you need is exactly stuck, snapped, or scrollable in a direction, and the design remains complete without the enhancement. Sticky header and toolbar chrome, sticky table headers, snapped card emphasis, scrollable pane fades, and overflow hints on tab strips all fit. Reach for IntersectionObserver when behavior, thresholds, or universal support are required. Reach for scroll-driven animations when the visual change should track scroll progress continuously rather than flip at a state boundary. These three tools are complementary layers of the modern scroll platform, and the craft is in assigning each job to the layer that expresses it most directly.
+
+The deeper shift is worth naming. For years, scroll position was something JavaScript sampled and CSS reacted to secondhand, through classes. Scroll-state queries, alongside scroll-driven animations and scroll snap, make scrolling a first-class input to the stylesheet itself. The browser's layout engine always knew when the header stuck; now the stylesheet knows too, in the same declarative language as the shadow it controls. That is a small feature with an outsized effect on code quality: fewer listeners, fewer thresholds, fewer sentinels, and visual states that cannot drift out of sync with the layout they describe.
+
+## Frequently asked questions
+
+### What is a CSS scroll-state query?
+
+It is a container query that styles descendants of an element based on that element's scrolling state. You mark the element with `container-type: scroll-state`, then write rules inside `@container scroll-state(...)` using the `stuck`, `snapped`, or `scrollable` descriptors. For example, `@container scroll-state(stuck: top)` matches descendants of a sticky element while it is stuck to the top edge of its scroll container. No JavaScript is involved; the browser evaluates the state as part of styling.
+
+### Why does my scroll-state rule not apply to the sticky element itself?
+
+Because container queries style descendants of the container, never the container itself. The sticky element carries `container-type: scroll-state`, so the element that changes appearance must be inside it. Wrap the header's contents in an inner element, put the background and shadow on that inner element, and target it in the query. This is the most common reason a first attempt appears to do nothing.
+
+### Which browsers support scroll-state queries?
+
+Chromium-based browsers from Chrome and Edge 133 onward support the core `stuck`, `snapped`, and `scrollable` descriptors. Firefox and Safari have not shipped the feature yet, so it is not Baseline and must be treated as progressive enhancement. Check MDN or Can I Use for the current status before relying on it, and always design the unsupported experience to look complete rather than broken.
+
+### Can scroll-state queries replace IntersectionObserver?
+
+Only for purely visual reactions to the exact states they expose. If you need thresholds, visibility ratios, scroll distance, or any non-styling behavior such as lazy loading or analytics, IntersectionObserver is still the right tool, and it works in every modern browser. Many production pages will use both: CSS queries for stuck and snapped chrome where supported, and IntersectionObserver for behavior and for states that must work everywhere today.
+
+### How do I provide a fallback for unsupported browsers?
+
+Start with base styles that form a complete interface without any scroll-state rules. Where the enhancement changes a default — such as dimming non-snapped carousel cards — gate that default behind `@supports (container-type: scroll-state)` so unsupported browsers never apply a state they cannot undo. Reserve JavaScript fallbacks for the rare states where the enhancement is important enough to justify maintaining two implementations.
+
+## Conclusion
+
+CSS scroll-state queries give the stylesheet direct knowledge of three facts it always needed and never had: whether a sticky element is stuck, whether a snap target is snapped, and whether a scroll container can still move in a given direction. The model is compact — mark the element as a `scroll-state` container, style its descendants inside `@container scroll-state(...)`, and name containers when nesting makes intent ambiguous. The constraints are equally clear: the container cannot style itself, there are no distances or thresholds, and support is currently Chromium-only, so the base design must stand on its own and `@supports` should guard any default that only the query can reverse. Used within those bounds, the feature deletes a familiar pile of scroll listeners, sentinels, and class toggles, and replaces approximations with the browser's own account of the layout. That is exactly what a platform feature should do.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy companions while you build and polish scroll-aware interfaces:
+
+- [CSS HTML JS Formatter](https://meridianparagon.com/css-html-js-formatter) — tidy up the markup and stylesheets behind your sticky headers and carousels so state rules stay readable.
+- [Tailwind Color Shades](https://meridianparagon.com/tailwind-color-shades) — generate a full shade scale for header backgrounds that must stay legible in both stuck and unstuck states.
+- [Color Picker](https://meridianparagon.com/color-picker) — pick and convert exact colors for shadows, fades, and snapped-card emphasis.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — shrink production stylesheets once your container queries and fallbacks are final.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — build the soft edge fades that hint at more scrollable content below or beside a panel.

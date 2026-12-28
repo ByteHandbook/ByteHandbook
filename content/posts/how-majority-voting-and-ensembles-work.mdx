@@ -1,0 +1,223 @@
+import { Callout } from '@/components/Callout';
+
+## Many imperfect judges can outperform one good judge
+
+Ask one weather forecaster whether it will rain tomorrow and you get one opinion, shaped by one set of habits and blind spots. Ask twenty forecasters who studied the same sky in somewhat different ways, then take the majority view, and something interesting happens: the group is often right more often than its typical member, sometimes more often than its best member. Machine learning exploits the same effect. An ensemble is a collection of models whose individual predictions are combined, most simply by majority vote, into a single final prediction. The idea sounds almost too elementary to matter in an era of enormous neural networks, yet ensembles remain one of the most reliable ways to squeeze extra accuracy out of a problem. They won many of the great machine learning competitions of the 2010s, they sit inside random forests and gradient-boosted trees that still dominate tabular data, and they have reappeared in a new form inside large language models, where sampling the same model many times and voting on the answer, a technique called self-consistency, measurably improves reasoning.
+
+The reason voting works is not magic, and it is not guaranteed. It rests on a precise mathematical bargain: if each voter is better than chance, and if the voters' mistakes are not perfectly correlated, then the majority can be much better than the average voter. Break either condition and voting can just as easily amplify a shared error into a confident wrong answer. This article unpacks that bargain. It starts with the eighteenth-century jury theorem that first formalized it, explains why diverse errors cancel, and then walks through the three great families of ensemble methods, bagging, boosting, and stacking, before turning to calibration, the question of whether a vote share means what it appears to mean, and to majority voting over language model samples, where the voters are not different models at all but different runs of the same model.
+
+![Many diverse glowing AI models and decision trees casting colored streams of votes that converge into one large confident decision panel](/images/how-majority-voting-and-ensembles-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Majority voting and ensembles work because individually decent models make partly independent mistakes, so combining many predictions cancels much of the random error while preserving the shared signal, provided the members are accurate enough and diverse enough for the cancellation to beat their correlation.
+</Callout>
+
+## Condorcet's jury theorem: the math of the majority
+
+The oldest formal statement of the voting effect comes from the Marquis de Condorcet, who asked in 1785 how likely a jury is to reach the correct verdict. His model is deliberately simple. Suppose there are n voters, each independently correct with probability p, deciding a yes-or-no question by majority rule. If p is greater than one half, the probability that the majority is correct rises with n and approaches certainty as the jury grows. If p is less than one half, the majority becomes more reliably wrong as voters are added. If p equals one half exactly, the jury size changes nothing. The theorem is a direct consequence of the binomial distribution: the number of correct votes follows that distribution, and the majority is correct whenever correct votes exceed half of n.
+
+The numbers are more dramatic than intuition suggests. A single voter who is right 60 percent of the time is barely better than a coin flip weighted in your favor. Put 21 such independent voters together and the majority is right about 83 percent of the time. With 101 voters it is right about 98 percent of the time. Even voters who are only right 55 percent of the time produce a majority that is right roughly 84 percent of the time once there are about a hundred of them. This is the law of large numbers doing quiet work: the fraction of correct votes concentrates near p, and once n is large, that fraction almost never dips below one half when p sits above it. The following short program computes the exact majority accuracy for a few jury sizes so the shape of the effect is concrete.
+
+```python
+from math import comb
+
+def majority_accuracy(n, p):
+    """Probability that a majority of n independent voters,
+    each correct with probability p, is correct.
+    n is assumed odd so there are no ties."""
+    total = 0.0
+    for k in range(n // 2 + 1, n + 1):
+        total += comb(n, k) * p**k * (1 - p) ** (n - k)
+    return total
+
+for p in (0.55, 0.60, 0.70):
+    row = [majority_accuracy(n, p) for n in (1, 5, 11, 21, 51, 101)]
+    print(f"p = {p:.2f}: " + "  ".join(f"{a:.3f}" for a in row))
+
+# The same jury, but now every voter copies the first voter's
+# mistakes half the time: independence is gone, and so is
+# most of the benefit. Correlation is the tax on voting.
+```
+
+Two assumptions carry the entire result, and both are fragile in practice. The first is competence: each voter must beat chance on the actual distribution of questions, not just on average in some easier setting. A model that is 90 percent accurate overall but systematically wrong on a rare, important slice of cases contributes a confident wrong vote exactly where it matters. The second is independence: Condorcet's voters err on their own. Real models trained on the same data with similar architectures tend to err together, on the same hard or ambiguous examples, for the same underlying reasons. When errors are perfectly correlated, a hundred voters are really one voter repeated a hundred times, and the majority accuracy equals the single accuracy no matter how large the ensemble grows. Everything in ensemble design is, at bottom, an attempt to keep competence high while pushing correlation down.
+
+There is also a subtlety about what majority means when there are more than two classes. With several possible answers, the usual rule is plurality: the answer with the most votes wins, even if it holds well under half. Plurality voting can behave oddly when similar answers split the vote, a phenomenon familiar from elections. In classification this shows up when two near-duplicate classes divide support and a third, less plausible class wins with a small bloc. Soft voting, described below, mitigates this by pooling probabilities rather than hard choices, which is one reason it usually beats hard voting in practice.
+
+## Why errors cancel: bias, variance, and correlation
+
+A useful way to see why ensembles help is the bias-variance decomposition of prediction error. A model's error on new data comes from three sources: bias, the systematic error from assumptions that are too simple; variance, the sensitivity to the particular training sample the model happened to see; and irreducible noise in the data itself. A deep decision tree, for example, has low bias because it can carve the feature space into very fine regions, but high variance because small changes in the training data produce very different trees. Averaging many such trees keeps the low bias while canceling much of the variance, because the idiosyncratic wiggles of individual trees point in different directions. This is the core mechanism behind bagging and random forests.
+
+For averaged predictors there is a clean formula that captures the trade-off. If each of n models has error variance sigma squared and the pairwise correlation between model errors is rho, the variance of the average prediction is rho times sigma squared plus (1 minus rho) times sigma squared divided by n. Read it slowly, because it is the whole subject in one line. The second term shrinks as you add models, which is the part voting can fix. The first term does not shrink at all: it is the correlated component of error, the floor that no amount of additional similar models can break through. With uncorrelated errors, rho equals zero and averaging a hundred models cuts variance a hundredfold. With rho equal to 0.5, even infinitely many models only halve the variance. With rho equal to 1, nothing improves. Ensemble engineering is therefore mostly correlation engineering: find ways to make members disagree in their errors while agreeing on the truth.
+
+Diversity, the practical name for low error correlation, can be manufactured from several directions. Different algorithms see the data differently: a linear model, a tree ensemble, and a neural network carve the same problem along different inductive biases, so their mistakes differ. Different training data helps: bootstrap resampling, cross-validation folds, or training on different time windows produces members that have literally seen different evidence. Different features help: random forests consider only a random subset of features at each split, which decorrelates the trees far more than bagging alone. Different hyperparameters, random seeds, and initializations help, especially for neural networks, where the same architecture trained from different starting points lands in different solutions. Different objectives and losses help too. The art is to push diversity up without pushing individual competence down too far, because the formula rewards both: a committee of diverse but weak members can lose to a committee of strong, moderately correlated ones. The sweet spot is usually members that are each genuinely good and wrong in different ways.
+
+<Callout title="Diversity is not disagreement for its own sake" tone="orange">
+Randomly guessing models disagree maximally and vote terribly, because competence collapsed. Useful diversity means members agree on the easy structure of the problem and disagree mainly where the evidence is genuinely ambiguous, so that their errors, not their knowledge, are what cancel.
+</Callout>
+
+## Hard voting, soft voting, and weighted votes
+
+The simplest combination rule is hard voting: each model outputs a class label, and the label with the most votes wins. It needs nothing from the models except their final answer, which makes it applicable even to systems that expose no probabilities. Its weakness is that it throws information away. A model that is 51 percent sure and a model that is 99 percent sure cast identical votes, and a model whose second choice is the correct answer contributes nothing toward it.
+
+Soft voting keeps the probabilities. Each model outputs a probability distribution over classes, the distributions are averaged, and the class with the highest average probability wins. This usually performs better, because confidence information survives the combination and near-miss support accumulates instead of being discarded. Soft voting does, however, assume the probabilities from different models are comparable, which is not automatic. One model may output sharply peaked distributions while another outputs cautious ones; averaging then effectively gives the overconfident model more influence. Calibration, discussed later, is the discipline of making those numbers mean the same thing across models.
+
+Weighted voting adds a third knob: members known to be more reliable get larger weights. Weights can be set from validation accuracy, from theoretical formulas such as log-odds weighting under independence assumptions, or learned by an optimizer on held-out data. The risk is overfitting the weights to the validation set, especially when members are highly correlated, in which case many weight combinations perform identically in validation and diverge in production. A robust practice is to keep weights simple, regularized, and estimated on data the members never trained on. In the limit, learning how to combine members becomes its own modeling problem, which is exactly what stacking formalizes.
+
+Regression ensembles use the same ideas with averages instead of votes, and one variant deserves mention: the median. Averaging is optimal when errors are roughly Gaussian, but a single wild member can drag a mean far off. The median of member predictions is robust to a minority of broken or miscalibrated members, at a small cost in efficiency when everything behaves. Trimmed means and other robust aggregators sit between the two. The choice of aggregation rule is a statement about how much you trust your worst member.
+
+## Bagging: diversity from resampled data
+
+Bagging, short for bootstrap aggregating, was introduced by Leo Breiman in 1996 and remains the cleanest illustration of the variance-cancellation idea. The recipe has three steps. First, draw many bootstrap samples from the training set, each the same size as the original but sampled with replacement, so each sample contains about 63 percent of the original examples, some repeated, and omits the rest. Second, train one model on each bootstrap sample, typically a high-variance, low-bias learner such as an unpruned decision tree. Third, combine by majority vote or averaging. Because each tree saw a slightly different dataset, the trees differ, and averaging cancels the parts of their behavior that were artifacts of particular samples.
+
+Random forests, Breiman's later refinement, add a second source of randomness: at each split in each tree, only a random subset of features is considered. This sounds like it should hurt, and individual trees do get slightly weaker, but the trees become much less correlated, and the formula above says correlation is the term that matters. The result is one of the most dependable algorithms in applied machine learning: it needs little tuning, handles mixed feature types, and rarely embarrasses itself. Bagging also provides a free validation mechanism. Each example is left out of roughly a third of the bootstrap samples, so it can be predicted by the trees that never saw it; these out-of-bag predictions give an honest estimate of generalization error without a separate validation set.
+
+Bagging's limitation follows from its mechanism. It reduces variance, not bias. If the base learner is systematically too simple, for example shallow stumps on a problem that needs deep interactions, bagging a thousand of them produces a very stable, confidently mediocre ensemble. Bagging also does little when the base learner is already stable: averaging many nearly identical linear models trained on overlapping samples changes almost nothing, because there was little variance to cancel. The method shines exactly where the base learner is powerful but jittery.
+
+## Boosting: diversity from sequential correction
+
+Boosting takes the opposite approach to bagging. Instead of training members independently in parallel, it trains them one after another, each new member focusing on the mistakes of the ensemble so far. The final prediction is a weighted vote of all members, with weights reflecting how much each contributed. Where bagging mainly attacks variance, boosting mainly attacks bias: it can turn a collection of very weak learners, each barely better than chance, into a strong classifier. That transformation is exactly Condorcet's theorem with an adaptive twist, because the sequential focus manufactures members whose errors are usefully different from those already in the committee.
+
+AdaBoost, the classic algorithm from Freund and Schapire, makes the mechanism explicit. Every training example starts with equal weight. Train a weak learner, measure its weighted error, and give it a voting weight proportional to the log of its odds of being right. Then increase the weights of the examples it got wrong and decrease the weights of the ones it got right, so the next learner is forced to pay attention to the hard cases. Repeat, and combine by weighted majority vote. The theory is beautiful: as long as each weak learner beats chance on the reweighted distribution, the training error of the ensemble falls exponentially fast. The practical weakness is equally clear: AdaBoost chases hard examples relentlessly, so mislabeled examples and outliers, which are hard because they are wrong, receive enormous weight and can distort the ensemble. Noise is boosting's natural enemy.
+
+Gradient boosting generalizes the idea by viewing the ensemble as a function being optimized by gradient descent in function space. Each new tree is trained not on reweighted examples but on the residuals, technically the negative gradient of the loss, of the current ensemble. A shrinkage factor, the learning rate, scales each tree's contribution, so the ensemble improves in many small steps rather than a few large ones. Modern implementations such as XGBoost, LightGBM, and CatBoost add regularization, histogram-based split finding for speed, careful handling of missing values and categorical features, and second-order gradient information. On structured tabular data, gradient-boosted trees remain, as of the mid-2020s, the method to beat, frequently outperforming deep learning while training on a laptop. That staying power is a reminder that ensembling is not a legacy trick; it is a load-bearing part of contemporary practice.
+
+Boosting's knobs all trade bias against variance and noise sensitivity. Deeper trees and more rounds reduce bias but eventually memorize noise. A lower learning rate with more rounds usually generalizes better than a higher rate with fewer, at the cost of training time. Subsampling rows or columns per tree, borrowed from bagging and random forests, injects randomness that decorrelates members and often improves generalization, a hybrid sometimes called stochastic gradient boosting. Early stopping on a validation set is the standard guardrail: keep adding trees while validation performance improves, stop when it turns. The ensemble that results is a weighted vote, but the weights and members were co-designed by the sequential process, which is why boosting ensembles cannot be understood member by member the way bagged ones can.
+
+## Stacking: learning how to combine
+
+Stacking, or stacked generalization, asks why the combination rule should be fixed at all. If different members are trustworthy in different regions of the input space, a learned combiner could route around each member's weaknesses. The recipe: train a diverse set of base models, then train a second-level model, the meta-learner, whose inputs are the base models' predictions and whose target is the true label. A logistic regression meta-learner over the predicted probabilities of a random forest, a gradient boosting model, and a neural network can learn, for instance, that the network is reliable when it is confident but the forest is better on a certain slice, and weight them accordingly.
+
+The catch is leakage, and it is severe enough that stacking done carelessly produces spectacular validation scores and mediocre production results. If the meta-learner is trained on predictions that base models made on their own training data, those predictions are far more accurate than the base models will be on new data, so the meta-learner learns to trust them far too much, and in the worst case simply memorizes which base model overfit hardest. The correct protocol uses cross-validation: split the data into folds, train base models on all but one fold, predict the held-out fold, and assemble out-of-fold predictions for every example. The meta-learner trains on those honest predictions. Then the base models are retrained on the full data for deployment, or the fold models themselves are kept and averaged. Blending is a simpler cousin that uses a single holdout set instead of cross-validation; it is cheaper and was popular in competitions, but it wastes data and its meta-weights rest on a smaller sample.
+
+Stacking tends to give modest gains over well-chosen soft voting when members are already strong and similar, and larger gains when members are genuinely heterogeneous, because then there is real structure in who is right when. It also adds failure modes: more moving parts, more chances for subtle leakage, a meta-learner that can itself overfit, and a deployment artifact that bundles several models. The pragmatic hierarchy many practitioners follow is to start with a single strong model, try soft voting over diverse strong models, and reach for stacking only when validation shows the combination rule itself is leaving accuracy on the table.
+
+| Method | How members are created | How they combine | Main error it reduces | Typical base learner | Watch out for |
+| --- | --- | --- | --- | --- | --- |
+| Hard voting | Any diverse models | Plurality of labels | Variance, partly | Anything | Discards confidence information |
+| Soft voting | Any diverse models | Average of probabilities | Variance | Probabilistic models | Miscalibrated members dominate |
+| Bagging | Bootstrap samples, in parallel | Vote or average | Variance | Deep decision trees | Does not fix bias |
+| Random forest | Bootstrap plus random feature subsets | Vote or average | Variance, via decorrelation | Decision trees | Large model size, slower prediction |
+| AdaBoost | Sequentially, reweighting hard examples | Weighted vote | Bias | Decision stumps | Very sensitive to label noise |
+| Gradient boosting | Sequentially, fitting residuals | Weighted sum with shrinkage | Bias, then variance if tuned | Shallow trees | Overfitting without early stopping |
+| Stacking | Diverse models plus cross-validation | Learned meta-learner | Whatever the combiner can capture | Mixed model families | Leakage if protocol is sloppy |
+| Self-consistency | Repeated samples from one LLM | Majority vote over answers | Sampling variance in reasoning | A single language model | Correlated errors, answer extraction |
+
+## Calibration: a vote share is not a probability
+
+Suppose seven of ten models vote for a diagnosis, a fraud flag, or a churn prediction. It is tempting to read that as a 70 percent probability. Usually it is not. Vote share measures agreement among members, and agreement is inflated by correlation: ten near-identical models voting together express barely more evidence than one of them, but the vote share looks like a landslide. Soft voting averages probabilities, which is closer to a probability, yet the average of miscalibrated probabilities is itself miscalibrated. A model family that is chronically overconfident will pull the ensemble average toward extremes even when the ensemble's actual accuracy at those extremes is much lower.
+
+Calibration is the property that predicted probabilities match observed frequencies: among all cases where the system says 80 percent, about 80 percent should be positive. It matters whenever the output feeds a decision with asymmetric costs, which is most real deployments. A triage system, a spam filter with a review queue, or an alerting pipeline all need to know what a score means, not just how it ranks. Ensembles often improve calibration relative to single models, because averaging softens extreme probabilities, but improvement is not a guarantee, and boosted trees in particular can produce distorted probability scales because their training objective pushes scores toward the extremes.
+
+The standard fixes are post-hoc and cheap. Platt scaling fits a logistic regression on held-out scores to map them to probabilities. Isotonic regression fits a flexible monotone mapping, better with enough calibration data, risky with little. Temperature scaling, popular for neural networks, divides logits by a single learned constant before the softmax, softening or sharpening the whole distribution with one parameter that rarely overfits. All three require a calibration set the model did not train on, and all three should be checked with a reliability diagram, which plots predicted probability against observed frequency in bins, and scored with a proper scoring rule such as the Brier score or log loss, which reward honest probabilities rather than confident guesses. The deeper point connects back to voting: an ensemble's output is an aggregate of opinions, and turning aggregates into trustworthy probabilities is a separate statistical step that deserves its own data and its own evaluation.
+
+<Callout title="Accuracy is not the whole scoreboard" tone="blue">
+Two ensembles with identical accuracy can differ enormously in usefulness if one knows when it is unsure. Evaluate ensembles with log loss or Brier score alongside accuracy, and check calibration on the slices where decisions will actually be made, not only in aggregate.
+</Callout>
+
+## Majority voting inside language models: self-consistency
+
+The most visible recent use of voting involves no committee of models at all. A large language model generating an answer with sampling is a stochastic reasoner: run it at nonzero temperature on the same math problem and it produces different chains of thought, some correct, some containing an arithmetic slip or a wrong turn. Self-consistency, introduced by Wang and colleagues in 2022, samples many reasoning paths, extracts the final answer from each, and returns the majority answer. On grade-school and competition-style math benchmarks, this simple vote produced large accuracy gains over single greedy decoding, in some reported cases double-digit improvements, without any additional training.
+
+The mechanism is Condorcet with a twist. Each sampled path is a voter whose competence depends on the problem: on problems the model mostly understands, most paths reach the right answer through varied routes, while wrong paths scatter across many different wrong answers, so the correct answer wins the plurality even when it is not an absolute majority. Diversity comes from sampling temperature, and the error correlation comes from the shared weights: all paths inherit the same misconceptions, so on problems where the model has a systematic misunderstanding, the samples confidently agree on the wrong answer and voting amplifies the error. This predicts, correctly, where self-consistency helps most: tasks with a verifiable, extractable final answer, many possible reasoning routes, and errors that are slips rather than conceptual gaps. Arithmetic word problems and symbolic reasoning fit; open-ended writing, where there is no single answer to vote on, does not, although variants vote over rankings or use the samples to estimate uncertainty.
+
+Practical details decide whether the vote is meaningful. Answer extraction must be robust, because paths that phrase the same answer differently should count together, and paths that never commit to an answer should not silently count as votes for something. Normalization, such as canonicalizing numbers, units, and equivalent expressions, can matter as much as the number of samples. The sample count trades cost against accuracy with diminishing returns: going from one sample to ten typically captures most of the gain, while going from forty to eighty buys little, because the correlated-error floor from the variance formula reasserts itself. Temperature is the diversity knob, and it has an optimum: too low and the samples are near-duplicates, too high and individual competence collapses, exactly the competence-diversity trade-off from classical ensembles.
+
+Voting over samples also generalizes into a broader family of inference-time techniques. Best-of-n sampling with a verifier or reward model replaces the majority with a learned judge, which is stacking in spirit: a meta-model decides which candidate to trust. Self-verification asks the model to check its own answers, though a model that made a systematic error often ratifies it. Multi-agent debate has several model instances critique each other before a final vote, attempting to decorrelate errors through different roles and prompts; results are mixed, and debate can talk a correct majority into a wrong consensus. The unifying lesson is the classical one. Aggregation helps when the aggregated judgments are competent and their errors are sufficiently independent, and every technique in this family is a different bet on how to manufacture that independence from a single underlying model.
+
+## When ensembles fail
+
+Ensembles have a reputation for being a free lunch, and mostly they are close, but the failure modes are worth naming because they follow directly from the theory. The first is correlated collapse: members trained on the same biased data share the bias, and voting produces a confident, stable, wrong answer that looks more trustworthy than a single model would. Ensembling cannot repair a data problem; it can only average over model-level randomness. If the labels encode a historical policy, if a sensor drifted during collection, or if a subgroup is missing from training, every member inherits the flaw and the vote ratifies it.
+
+The second failure is distribution shift. Competence is defined relative to a distribution, and members that were each better than chance in validation can drop below it together when the world changes, at which point Condorcet's theorem runs in reverse and a larger ensemble is more reliably wrong. Diversity that was measured in-distribution may also evaporate under shift, because models that disagreed on familiar inputs often extrapolate in the same wrong direction on unfamiliar ones. Monitoring ensemble disagreement in production is useful precisely because a sudden change in agreement patterns is an early signal that the input distribution has moved.
+
+The third failure is cost. An ensemble of fifty large models costs roughly fifty times the inference compute, memory, and latency of one, and the accuracy gain over the best single member is often one or two points. Whether that trade is worth it depends on the value of a correct prediction. Knowledge distillation offers an escape: train a single compact model to imitate the ensemble's softened outputs, transferring much of the ensemble's accuracy into one deployable artifact. The distilled model is, in effect, a compressed vote. The fourth failure is subtler: ensembles can mask the need for a better single model. If one member family is dramatically better than the rest, voting with weaker members dilutes it, and the right move is to improve or replicate the strong approach with diversity rather than to average it with mediocrity. Weighted voting and stacking mitigate this, but the diagnostic question should always be asked: is the ensemble beating its best member by enough to justify itself, on honest held-out data?
+
+## A practical recipe for building an ensemble
+
+A sound ensemble project follows a sequence that respects the theory. Start by establishing the strongest single model you can, with honest cross-validation, because the ensemble must beat that baseline to justify its complexity. Then generate candidate members that differ in ways likely to decorrelate errors: at least two different algorithm families, variation in features or preprocessing, different seeds and hyperparameters, and, for neural networks, different initializations or snapshot checkpoints along a training run. Evaluate members individually, but select the committee by ensemble performance on out-of-fold predictions, not by individual leaderboard order; a slightly weaker member that disagrees in the right places often adds more than a strong clone of an existing member. Greedy ensemble selection, which adds members one at a time, with replacement, keeping whichever addition most improves validation score, is a simple and effective way to do this and naturally produces weights through repetition counts.
+
+The following code sketch shows the skeleton with scikit-learn: diverse members, soft voting, and out-of-fold evaluation so the reported score is honest. The details will vary by problem, but the structure, diverse members plus probability averaging plus leakage-free evaluation, is the part to keep.
+
+```python
+from sklearn.ensemble import (RandomForestClassifier,
+                              HistGradientBoostingClassifier,
+                              VotingClassifier)
+from sklearn.linear_model import LogisticRegression
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import cross_val_predict
+from sklearn.metrics import log_loss, accuracy_score
+
+members = [
+    ("forest", RandomForestClassifier(
+        n_estimators=600, max_features="sqrt",
+        n_jobs=-1, random_state=1)),
+    ("boosting", HistGradientBoostingClassifier(
+        learning_rate=0.06, max_iter=500, random_state=2)),
+    ("linear", make_pipeline(
+        StandardScaler(),
+        LogisticRegression(max_iter=2000, C=0.5))),
+    ("mlp", make_pipeline(
+        StandardScaler(),
+        MLPClassifier(hidden_layer_sizes=(128, 64),
+                      alpha=0.01, random_state=3))),
+]
+
+ensemble = VotingClassifier(members, voting="soft")
+
+# Out-of-fold probabilities: every prediction comes from a model
+# that never saw that example, so the score is an honest estimate
+# of production performance, including calibration quality.
+oof = cross_val_predict(ensemble, X, y, cv=5, method="predict_proba")
+print("accuracy:", accuracy_score(y, oof.argmax(axis=1)))
+print("log loss:", log_loss(y, oof))
+
+# Compare against the best single member the same way before
+# deciding the ensemble earns its extra complexity and cost.
+ensemble.fit(X, y)
+```
+
+A few operational habits separate ensembles that survive production from competition artifacts. Version the whole committee as one artifact, because members, weights, and calibration mapping are a single system. Log member-level predictions, not just the final answer, so disagreement can be monitored and post-mortems can identify which member drifted. Retrain members on a schedule that respects their diversity sources; retraining every member on identical fresh data with identical seeds slowly homogenizes the committee. And keep a single-model fallback path, because an ensemble that cannot degrade gracefully when one member's feature pipeline breaks is a liability. None of this is glamorous, but ensembles fail in production for operational reasons far more often than for statistical ones.
+
+It is also worth deciding early what the ensemble is for. If the goal is maximum accuracy on a fixed benchmark, aggressive stacking and large committees make sense. If the goal is a calibrated risk score feeding a human decision, a smaller, well-calibrated soft-voting ensemble with monitored disagreement is usually the better instrument. If the goal is robustness under shift, diversity of data views and algorithm families matters more than squeezing the last validation point, and the ensemble should be stress-tested on shifted slices before deployment. The mathematics of voting is the same in all three cases; the engineering priorities are not.
+
+<Callout title="The committee question to always ask" tone="green">
+Before adding another member, ask what new mistakes it will avoid that the current committee makes, and what new mistakes it might introduce. If you cannot answer the first half concretely, the member is probably a clone, and clones add cost without adding the independence that makes voting work.
+</Callout>
+
+## Frequently asked questions
+
+### How many models should an ensemble have?
+
+Enough that the variance term has mostly shrunk, which usually means somewhere between five and a few hundred depending on member cost and correlation. For cheap members such as decision trees, hundreds are routine and the gains flatten gracefully. For expensive members such as large neural networks or language model samples, most of the benefit arrives within the first five to twenty members, because correlated error dominates beyond that. The honest way to decide is to plot out-of-fold performance against committee size and stop where the curve flattens relative to the cost of another member.
+
+### Is majority voting better than picking the single best model?
+
+Often, but not always, and the comparison must be made on held-out data the selection process did not touch. Voting wins when members are comparably competent and their errors are partly independent, which is the common case for models of similar quality. Picking the best model wins when one approach is dramatically superior, so weaker members only dilute it, or when members are so correlated that the vote adds cost without adding information. Weighted voting and stacking exist precisely for the middle ground, where members differ in quality but still carry complementary signal.
+
+### Why does boosting use weak learners while bagging uses strong ones?
+
+Because the two methods attack different error terms. Bagging averages independent members to cancel variance, so members should be low-bias and high-variance, like deep trees; averaging weak, high-bias members would preserve their bias. Boosting builds members sequentially to correct residual errors, reducing bias step by step, so each member only needs to capture a small piece of structure; strong members would overfit quickly and leave nothing useful for later rounds. Shallow trees with shrinkage are the classic boosting member for exactly this reason.
+
+### Does self-consistency mean language models should always sample many answers?
+
+Only when the task has a definite answer that can be extracted and compared, the cost of many samples is acceptable, and errors are more like slips than systematic misconceptions. For open-ended generation there is no answer to vote on, and for tasks where the model has a consistent misunderstanding, sampling mostly manufactures confident agreement with the wrong answer. Even where voting helps, returns diminish quickly with sample count, so a modest number of samples at a tuned temperature usually captures most of the gain.
+
+### Can an ensemble be less calibrated than its members?
+
+Yes. Averaging probabilities usually softens extremes and helps, but if members are overconfident in the same direction, the average inherits the overconfidence, and hard vote shares are almost never calibrated probabilities because agreement among correlated members overstates the evidence. Boosted ensembles can also produce distorted probability scales. The remedy is to treat calibration as its own step: hold out data, fit a mapping such as Platt scaling, isotonic regression, or temperature scaling, and verify with reliability diagrams and proper scoring rules.
+
+## Conclusion
+
+Majority voting is one of the oldest ideas in statistics and one of the most durable in machine learning, because it rests on a bargain that shows up everywhere: competent judges with partly independent errors produce a majority that is better than the typical judge, and the improvement compounds with committee size until correlation imposes its floor. Bagging manufactures independence through resampled data and cancels variance. Boosting manufactures it through sequential correction and cancels bias, turning weak learners into strong ones. Stacking learns the combination rule itself, at the price of stricter protocol. Soft voting preserves confidence information that hard voting discards, and calibration turns the resulting aggregate into probabilities that mean what they say. The same mathematics now operates inside language models, where self-consistency votes over sampled reasoning paths and gains accuracy exactly where the classical theory predicts: where errors are slips scattered across many wrong answers rather than a shared misconception. The failures are equally principled. Correlated bias, distribution shift, label noise, and runaway cost all break the bargain in identifiable ways. Designing an ensemble well is therefore not a matter of adding models until the score stops rising; it is the discipline of keeping members competent, keeping their errors independent, combining them honestly, and verifying on data none of them has seen that the committee truly beats its best member. Do that, and the majority remains what Condorcet suspected it could be: a mechanism that turns many fallible opinions into one judgment better than any of them.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy companions when you are comparing model outputs, inspecting text answers, and preparing the text side of an ensemble workflow:
+
+- [Text Diff](https://meridianparagon.com/text-diff) — compare two pieces of text side by side to see exactly where model answers disagree.
+- [Plagiarism Checker](https://meridianparagon.com/plagiarism-checker) — check whether generated or drafted text overlaps too closely with existing sources.
+- [Keyword Density Checker](https://meridianparagon.com/keyword-density-checker) — measure how often key terms appear in a document or a set of responses.
+- [Case Converter](https://meridianparagon.com/case-converter) — normalize capitalization when cleaning labels, answers, and text features.
+- [Text Repeater](https://meridianparagon.com/text-repeater) — repeat a prompt or text block a set number of times for quick sampling experiments.

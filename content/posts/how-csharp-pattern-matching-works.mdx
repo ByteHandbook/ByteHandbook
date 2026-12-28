@@ -1,0 +1,199 @@
+import { Callout } from '@/components/Callout';
+
+## Testing the shape of data, not just its value
+
+Every program spends a surprising amount of its life asking questions about data. Is this value null? Is it a string, and if so, how long is it? Does this order have a discount, a shipping address, and a status that allows cancellation? Is this number inside the range we can handle? For decades, C# programmers answered those questions with a familiar toolkit: `if` statements, `is` checks, casts, `switch` statements on constants, and a fair amount of defensive plumbing in between. The code worked, but it often described the same shape twice, once to test it and once to extract the pieces, and the compiler could offer only limited help when a case was forgotten.
+
+Pattern matching changed that. Introduced in a modest form in C# 7 and expanded dramatically in C# 8, 9, 10, and 11, it lets you describe the shape you expect, test a value against that shape, and pull out the interesting parts in a single expression. A pattern can check a type, inspect properties, compare against constants and ranges, combine conditions with logical operators, destructure tuples and records, and even match the length and contents of a list. Paired with switch expressions, patterns turn sprawling conditional logic into compact, readable, compiler-checked tables of cases. This article explains how C# pattern matching works from the surface syntax down to what the compiler generates, where it shines, where it can mislead, and how to use it without turning readable code into a puzzle.
+
+![Glowing decision-tree gates sorting colorful geometric data shapes into separate bins, illustrating how C# patterns test and route values by type and shape](/images/how-csharp-pattern-matching-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+C# pattern matching lets you test a value against a description of its expected type, shape, and contents, and extract variables from it in the same expression, while the compiler checks that your cases cover the possibilities and warns you when one case can never be reached.
+</Callout>
+
+## Why patterns exist: the problem with test-then-cast
+
+Consider code written in the older style. A message arrives as an `object`, and the program must handle several kinds of payload. The classic approach tests the type, casts, checks for null, reads properties, and nests conditions inside conditions. Each step is simple, but the whole is fragile: rename a property and several places break; add a new message type and nothing reminds you to handle it; reorder the checks and a subclass can be swallowed by a base-class branch before its own branch runs. The intent, which is really a table of cases, is buried inside control flow.
+
+Patterns attack exactly that gap between intent and code. Instead of writing instructions for how to test, you write a description of what a matching value looks like. The declaration pattern in `value is string text` both tests and binds: if the test succeeds, `text` is a non-null `string` ready to use; if it fails, the branch simply does not run. There is no separate cast that could throw, no temporary variable that exists in an invalid state, and no way to accidentally use the extracted value when the test failed, because the compiler's definite-assignment analysis tracks where pattern variables are in scope. That last point matters more than it first appears. Pattern variables are scoped to the region where the match is known to have succeeded, so an entire class of use-before-check bugs becomes a compile error instead of a runtime surprise.
+
+The deeper idea comes from functional programming languages, where matching on the structure of data has been central for decades. C# adopted the idea gradually and pragmatically, keeping its object-oriented character while borrowing the expressiveness. The result is a feature that feels native: patterns compose with records, nullable reference types, tuples, and generics, and they lower to ordinary IL that runs on any modern .NET runtime with no special support required.
+
+## The pattern vocabulary
+
+Modern C# offers a rich but learnable set of pattern kinds. Each kind answers a different question about a value, and the real power comes from nesting and combining them. The table below is a map of the territory; the sections after it walk through each kind with examples.
+
+| Pattern kind | Example shape | Question it answers |
+| --- | --- | --- |
+| Declaration / type pattern | `x is string s` | Is it this type, and if so, bind it to a variable? |
+| Constant pattern | `x is 42` or `x is null` | Is it exactly this constant value? |
+| Var pattern | `x is var y` | Always matches; bind the value to a variable |
+| Discard pattern | `x is _` | Always matches; ignore the value |
+| Property pattern | `order is { Total: > 100 }` | Do its properties match these subpatterns? |
+| Positional pattern | `point is (0, var y)` | Do its deconstructed parts match? |
+| Relational pattern | `age is >= 18 and < 65` | Is it inside this comparison range? |
+| Logical patterns | `p and q`, `p or q`, `not p` | Do combined conditions hold? |
+| List pattern | `arr is [1, 2, .., 9]` | Does the sequence have this shape? |
+| Slice pattern | `arr is [var first, .. var rest]` | Capture a range of elements |
+| Parenthesized pattern | `x is (int or long)` | Group subpatterns for clarity |
+
+### Type and declaration patterns
+
+The declaration pattern is the workhorse. `if (input is string text)` succeeds only when `input` is a non-null string, and inside the block `text` is ready. A type pattern without a variable, `input is string`, is a pure test. Because the test includes the null check, `x is SomeType` is also the idiomatic way to say "not null and of this type" in one breath. Patterns respect inheritance and interfaces, so matching against a base class or interface works exactly as an `is` test always has, and the compiler warns when a pattern can never match because the types are unrelated, catching typos that would otherwise fail silently at runtime.
+
+There is a subtlety worth knowing: declaration patterns can also perform conversions. Matching an `int` against a `long` pattern, or a nullable value against its underlying type, follows the same conversion rules as the `is` operator, including unboxing and nullable unwrapping. When `int? maybe` is matched with `maybe is int number`, the pattern succeeds only when a value is present, and `number` is a plain `int`. That single line replaces the classic `HasValue` check plus `.Value` access, and it cannot throw the `InvalidOperationException` that a careless `.Value` can.
+
+### Constant, var, and discard patterns
+
+A constant pattern compares against a compile-time constant: a number, a string, an enum member, `true`, `false`, or `null`. The null check `x is null` and its partner `x is not null` deserve special mention, because unlike `x == null`, they cannot be hijacked by an overloaded equality operator. When a class overloads `==`, the expression `x == null` might run arbitrary user code; `x is null` always means reference nullity. That guarantee is why style analyzers nudge code toward `is null`, and why pattern-based null checks are the safer default in libraries.
+
+The var pattern, `x is var y`, always matches, even when `x` is null, and binds the value to a new variable. It looks pointless in isolation, but it becomes useful inside larger patterns and switch expressions where you need to name a sub-value while other parts of the pattern do the testing. The discard pattern `_` also always matches but binds nothing; it is the "anything else" case in a switch expression and the "ignore this position" marker in tuple and list patterns. The difference between `var` and `_` is precisely the difference between capturing and ignoring, and choosing correctly keeps switch arms honest about what they use.
+
+### Property patterns: matching on shape
+
+Property patterns are where matching starts to feel like describing data rather than interrogating it. A property pattern lists members and subpatterns for each: an order matches when its `Status` is `Paid` and its `Total` exceeds a threshold, regardless of the order's exact runtime type. The syntax uses braces, and each entry is a member name, a colon, and a nested pattern, which can itself be a property pattern, so deeply nested shapes can be described in one expression.
+
+```csharp
+public record Address(string City, string Country);
+public record Customer(string Name, Address? Address, bool IsVip);
+public record Order(Customer Customer, decimal Total, string Status);
+
+static string ShippingTier(Order order) => order switch
+{
+    { Status: "Cancelled" } => "Do not ship",
+    { Customer: { IsVip: true }, Total: > 500m } => "Priority courier",
+    { Customer.Address.Country: "US", Total: > 100m } => "Free standard",
+    { Customer.Address: not null } => "Standard international",
+    _ => "Manual review"
+};
+```
+
+Several details in this example reward attention. Extended property patterns, added in C# 10, let you write `Customer.Address.Country` directly instead of nesting braces three levels deep. A property pattern implicitly checks that the value and each intermediate member are non-null, so `Customer.Address.Country` matching `"US"` also proves `Address` was not null; there is no separate guard to forget. And because the whole thing is a switch expression, the compiler checks the arms for coverage and redundancy, which the next sections explore. Notice what is absent: no casts, no temporary variables, no nested `if` pyramid. The code reads as a specification of tiers, top to bottom, first match wins.
+
+### Positional patterns and deconstruction
+
+Positional patterns match the parts produced by a `Deconstruct` method. Records generate `Deconstruct` automatically from their positional parameters, and tuples deconstruct naturally, so `point is (0, 0)` tests both coordinates, and `point is (var x, > 0)` captures one coordinate while constraining the other. Positional and property patterns can be combined: a record can be matched positionally for its main components and by property for the rest, in the same pattern. This is the feature that makes records and patterns feel like two halves of one design. Records give immutable data a clean shape; patterns give that shape a clean way to be taken apart and classified.
+
+Tuple patterns deserve a moment of their own, because they enable a style of multi-value decision tables that used to require nested switches. Matching a tuple of two or three values against rows of constants and ranges produces code that reads like the truth table in a requirements document. When a business rule says "gold members in the EU get free returns, silver members get them over fifty euros, everyone else pays," a tuple switch expresses it directly, and the compiler verifies that every combination of enum values is handled.
+
+### Relational and logical patterns
+
+C# 9 added relational patterns, which compare the input against a constant using `<`, `<=`, `>`, or `>=`, and logical patterns, which combine subpatterns with `and`, `or`, and `not`. Together they retire a whole category of range-check boilerplate. The classic `if (age >= 18 && age < 65)` becomes `if (age is >= 18 and < 65)`, and inside a switch expression, ranges become arms: a score maps to a grade, a temperature maps to a warning level, a file size maps to a storage tier. The `not` pattern is equally handy for negation without parentheses gymnastics: `x is not null`, `status is not ("Draft" or "Archived")`.
+
+Precedence is designed to be forgiving but worth learning: `not` binds tightest, then `and`, then `or`, mirroring boolean logic. Parenthesized patterns let you override grouping when a combination gets complicated, and good style uses them generously, because a pattern that needs a precedence table to read is a pattern that will be misread during maintenance. Logical patterns also interact with variable binding in a disciplined way: a variable bound inside an `or` must be bound, with the same type, in every alternative, since the compiler cannot know which side matched. That rule prevents a subtle class of bugs where a variable is set on one path and read on another.
+
+### List patterns: matching sequences by shape
+
+C# 11 added list patterns, which match arrays, spans, and any type with a countable, indexable shape. A list pattern describes the elements from the start, optionally a slice in the middle, and elements from the end. Matching `[1, 2, 3]` requires exactly those three elements. Matching `[var first, .., var last]` requires at least two elements and captures the ends. Matching `[.., > 100]` requires a non-empty sequence whose final element exceeds 100. The slice pattern `..` can also capture the middle as a new array or span, which makes recursive processing of sequences, such as parsing token streams or command-line arguments, remarkably direct.
+
+```csharp
+static string DescribeArgs(string[] args) => args switch
+{
+    [] => "No arguments: show help",
+    ["--version"] => "Print version",
+    ["build", var project] => $"Build {project}",
+    ["build", var project, "--release"] => $"Build {project} in release mode",
+    ["test", .. var rest] => $"Run tests with {rest.Length} extra options",
+    [var command, ..] => $"Unknown command: {command}",
+    _ => "Unrecognized input"
+};
+```
+
+List patterns lower to length checks and indexer accesses, with the slice capturing either a sub-span or a copied array depending on the input type. For `Span<T>` and arrays the capture is allocation-free or a single array copy respectively, so the feature is usable in performance-sensitive parsing code, not just in demos. One caution: list patterns test length first and elements second, in order, so an arm like `[> 0, ..]` on an empty array simply fails to match rather than throwing. The pattern machinery is total: a failed match is a normal outcome, never an exception, which is exactly the property that makes patterns safe to compose.
+
+## Switch expressions: patterns as a decision table
+
+Patterns can appear in `is` expressions, `switch` statements, and switch expressions, but the switch expression is where they achieve their full effect. A switch expression evaluates an input, tries each arm's pattern in order, optionally checks a `when` guard, and produces a value from the first matching arm. Arms are separated by commas, the pattern and result are joined by `=>`, and the whole expression can be assigned, returned, or nested. Compared with the classic switch statement, there is no fall-through to manage, no `break` to forget, and no variable declared outside and assigned inside each case. The expression form also forces each arm to produce a value of a common type, which the compiler infers from the arms.
+
+The `when` guard handles conditions that patterns cannot express, such as comparing two captured variables or calling a method. Guards run only after their pattern matches, and they are the escape hatch that keeps patterns declarative without making them a straitjacket. The discipline is to push as much as possible into the pattern, where the compiler can analyze it, and reserve guards for genuinely arbitrary predicates. That distinction matters because the compiler's coverage analysis treats a guarded arm as covering nothing for exhaustiveness purposes: a guard might fail at runtime, so the arm cannot be counted as handling its pattern's inputs.
+
+<Callout title="Order is part of the meaning" tone="orange">
+Switch arms are tried top to bottom, and the first match wins. A general pattern placed above a specific one shadows it, and while the compiler warns about arms that can never match, it cannot know that you meant the specific case to take priority. Put the most specific patterns first, the catch-all discard last, and read the arms as a prioritized list of rules.
+</Callout>
+
+## Exhaustiveness: the compiler checks your cases
+
+The most valuable service pattern matching performs is static analysis of coverage. When a switch expression's patterns do not cover every possible input, the compiler warns that the switch is not exhaustive. When an arm is subsumed by earlier arms and can never match, the compiler warns that it is unreachable. These warnings turn "did we handle every case?" from a code-review question into a build-time fact, and many teams promote them to errors so that adding a new enum member or record subtype breaks the build at every switch that needs a decision about it. That is a profound maintainability win: the compiler becomes a checklist that cannot forget a call site.
+
+Exhaustiveness analysis understands a great deal. It knows that `true` and `false` cover a `bool`, that the members of an enum cover the enum (with a caveat below), that relational patterns can tile a numeric range, and that `not null` plus `null` cover a reference type. It reasons about nested property patterns, so a switch over an order's status and total can be checked for gaps in the combined space. The analysis is conservative in the right direction: when it cannot prove coverage, it warns, and you add a discard arm or restructure until it can.
+
+Two caveats keep the analysis honest. First, enums are not truly closed: any integer can be cast to an enum type, so a switch over all named members can still receive an unnamed value at runtime. The compiler considers the named members exhaustive for warning purposes, but a switch expression with no matching arm throws `SwitchExpressionException` at runtime, so defensive code over untrusted enum values should still include a discard arm that throws a meaningful exception or returns a safe default. Second, class hierarchies are open unless you make them otherwise: a switch over a base class cannot be exhaustive without a discard arm, because a new derived class can always appear. C# does not yet have sealed class hierarchies in the style of some functional languages, so the discard arm, often throwing for impossible states, is the idiomatic way to close the set, and the warning system ensures you make that choice consciously.
+
+## How the compiler lowers patterns
+
+Patterns are a compile-time feature. The Roslyn compiler translates each pattern into ordinary tests, branches, and assignments in IL, the intermediate language the .NET runtime executes. Understanding the lowering dispels any worry that patterns are slow magic, and it explains their runtime behavior precisely. A type pattern becomes a type test instruction, essentially the same `isinst` check the `is` operator has always emitted, followed by a null comparison. A constant pattern becomes an equality comparison, using the type's equality semantics for strings and value types. A property pattern becomes a sequence of null checks and property getter calls, each feeding its subpattern, short-circuiting at the first failure. Relational patterns become ordinary comparisons. List patterns become length checks and indexer calls. Nothing in the generated code requires runtime support beyond what C# 1.0 programs used.
+
+The interesting part is how a whole switch is compiled. For simple constant switches over integers or strings, the compiler has long generated jump tables and hash-based lookups. For pattern switches, Roslyn builds a decision tree: it analyzes the set of patterns, finds tests that split the remaining cases efficiently, and emits a branching structure that may test a property once and reuse the result across arms, rather than re-evaluating each arm naively from the top. When arms overlap, the compiler must preserve first-match-wins semantics, so the decision tree is built with ordering constraints in mind; the optimization is in sharing tests, never in changing which arm wins. Property getters and other observable operations are evaluated in an order consistent with the source semantics, and each input expression is evaluated exactly once, stored in a compiler-generated temporary. That last guarantee is easy to overlook and very valuable: `GetOrder() switch { ... }` calls `GetOrder` once, no matter how many arms inspect the result.
+
+Performance, then, is generally comparable to hand-written `if` chains, and sometimes better because of test sharing. The costs to watch are the ones you would expect from any code: property getters that do real work will run when patterns inspect them, guards that allocate will allocate, and slice captures from arrays copy elements. Patterns do not add hidden allocation on their own; a switch over value types with relational patterns compiles to comparisons and branches with no boxing, provided the input is not already boxed as `object`. The practical advice is the usual advice: write the clear pattern version first, measure if a hot path matters, and expect the generated code to be respectable.
+
+## Patterns in everyday code
+
+The feature earns its keep in a handful of recurring situations. Parsing and validation code uses property and relational patterns to classify inputs in one readable place. State machines use switch expressions over a state record and an event, producing the next state as a value, which makes transitions testable as pure functions. Abstract syntax tree walkers, the heart of compilers and linters, match node types with property patterns for child nodes, replacing visitor boilerplate for simple traversals. API layers map result types, success or failure with payloads, into HTTP responses or user messages with a single switch that the compiler keeps exhaustive as new result kinds are added. In each case the pattern version is shorter than the conditional version, but brevity is not the point; the point is that the cases are visible as cases, aligned in a table the eye can scan and the compiler can verify.
+
+A complete small example ties the pieces together. Imagine a pricing function for a hypothetical store, where the rules involve customer tier, order size, and region. Written with patterns, the rules are the code, in order, with no scaffolding between the reader and the policy.
+
+```csharp
+public enum Tier { Bronze, Silver, Gold }
+public record Cart(Tier Tier, decimal Subtotal, string Region, int ItemCount);
+
+static decimal DiscountRate(Cart cart) => cart switch
+{
+    { ItemCount: 0 } => 0m,
+    { Tier: Tier.Gold, Subtotal: >= 200m } => 0.20m,
+    { Tier: Tier.Gold } => 0.12m,
+    { Tier: Tier.Silver, Subtotal: >= 100m } => 0.10m,
+    { Region: "EU", Subtotal: >= 50m } => 0.05m,
+    { Subtotal: >= 500m } => 0.08m,
+    _ => 0m
+};
+```
+
+Read top to bottom, this is a policy document that happens to compile. Move the general Gold arm above the specific one and the compiler warns that the specific arm is unreachable, catching a real business-logic bug at build time. Add a Platinum tier and, if the switch were over the tier alone, exhaustiveness warnings would flag every place needing a decision. The same logic as nested `if` statements would be twice as long and would offer neither guarantee.
+
+## Pitfalls and style guidance
+
+Powerful features invite overuse, and patterns are no exception. A switch expression with twenty arms, each a deeply nested property pattern with guards, is not clearer than the methods it replaced; it is a decision table that wants to be data, or a set of named functions. The sweet spot is a switch that fits on one screen, where each arm's pattern is short enough to grasp at a glance. When arms grow complex, extract the guard logic into well-named methods, or split the switch by a first-level discriminator and handle sub-cases separately.
+
+A few specific traps recur. Matching on mutable properties is safe within a single switch, because the input is captured once, but property getters with side effects can still surprise; patterns assume getters are cheap observations, as good .NET style already requires. String constant patterns use ordinal equality, which is right for codes and statuses but wrong for user-facing text that needs case-insensitive or culture-aware comparison; use a guard with an explicit comparison there. Relational patterns on floating-point values inherit floating-point comparison semantics, including the fact that NaN matches no relational pattern, not even `not < 0` style negations in the way intuition suggests; a discard arm will catch NaN, so decide deliberately what it should do. Finally, resist the urge to pattern-match where polymorphism is the better tool: if every subtype knows how to perform an operation, a virtual method keeps that knowledge with the type, while a switch centralizes it. Centralizing is right for operations that cut across types, such as serialization or reporting, and wrong for behavior that belongs to each type. The mature codebase uses both, deliberately.
+
+<Callout title="A practical rule of thumb" tone="blue">
+Reach for pattern matching when you are classifying data you do not own, combining several fields into one decision, or handling a closed set of cases the compiler should keep complete. Reach for polymorphism when each type owns its behavior. Reach for plain `if` statements when there is one simple condition and a pattern would only decorate it.
+</Callout>
+
+## Frequently asked questions
+
+### What is the difference between a switch statement and a switch expression in C#?
+
+A switch statement is a control-flow statement: it executes a section of code for the matching case, historically only on constant values, and uses `break` to avoid fall-through. A switch expression is an expression that produces a value: each arm pairs a pattern with a result, the first matching arm wins, and the whole construct can be assigned or returned. Switch expressions support the full pattern vocabulary and get exhaustiveness checking, which is why new code generally prefers them for classification logic, while switch statements remain useful when each case performs several statements with side effects.
+
+### Does pattern matching make code slower?
+
+Generally no. Patterns compile to the same type tests, comparisons, and branches that hand-written conditional code uses, and the compiler shares tests across arms where it safely can. There is no runtime pattern engine and no hidden allocation for typical patterns over value types. The costs that remain are the visible ones: property getters you inspect, guard methods you call, and slice captures that copy array elements. In performance-critical code, measure as you would any branching logic, but expect the pattern version to be competitive with the manual version.
+
+### Why does the compiler warn that my switch is not exhaustive when I handled every enum member?
+
+Usually because a guard is involved, or because the switch is over a type the compiler cannot prove is closed. An arm with a `when` guard does not count toward coverage, since the guard might fail at runtime. For enums, handling every named member is normally considered exhaustive, so a warning there suggests a guard or a nested pattern is leaving a gap. Adding a discard arm that throws or returns a default silences the warning and also protects against unnamed enum values produced by casts, which the compiler cannot rule out.
+
+### Can I use pattern matching with my own classes, or only with records?
+
+Any class works. Property patterns read public properties and fields of any type, type patterns test any class or interface, and positional patterns work with any type that provides a suitable `Deconstruct` method. Records are simply the most convenient partner, because they generate `Deconstruct` automatically and their immutability makes shape-based classification natural. Tuples, arrays, spans, and built-in types all participate as well, so patterns are a general language feature rather than a records-only accessory.
+
+### What happens at runtime if no pattern in a switch expression matches?
+
+The runtime throws `SwitchExpressionException`. This can happen when the switch is not exhaustive and an unhandled input arrives, or when an unnamed enum value or a new derived class slips past arms that looked complete. The compiler warning for non-exhaustive switches exists precisely to prevent this surprise, so treat that warning seriously, and include a discard arm with a deliberate outcome, whether that is a safe default or an exception with a clear message, whenever the input comes from outside your control.
+
+## Conclusion
+
+C# pattern matching is best understood as a shift from instructing the computer how to test data to describing the data you expect. Type, property, positional, relational, logical, and list patterns compose into descriptions of shape; switch expressions arrange those descriptions into prioritized decision tables; and the compiler analyzes the tables for gaps and dead arms, lowering everything to ordinary tests and branches with no runtime magic. Used where classification is the job, patterns make code shorter, clearer, and mechanically checked in ways that nested conditionals never were. Used everywhere without judgment, they can compress logic past the point of readability. The craft is in knowing which situation you are in. Master the vocabulary, keep switches scannable, let exhaustiveness warnings do their work, and pattern matching becomes one of the most reliable tools in the modern C# toolbox.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with the data-shaping work pattern matching does every day:
+
+- [JSON to TypeScript](https://meridianparagon.com/json-to-typescript) — turn sample JSON into typed interfaces whose shape you can then match against.
+- [JSON Validator](https://meridianparagon.com/json-validator) — check that a payload is well-formed before your patterns ever see it.
+- [Regex Generator](https://meridianparagon.com/regex-generator) — build regular expressions for the text-matching jobs patterns do not cover.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — tidy up queries when the data behind your switch comes from a database.
+- [Base64 Encoder](https://meridianparagon.com/base64-encoder) — encode binary payloads into text for transport and debugging.
