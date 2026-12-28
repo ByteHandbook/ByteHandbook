@@ -1,3 +1,13 @@
+import HowRaidDataRedundancyWorks from './posts/how-raid-data-redundancy-works.mdx';
+import HowSmartphoneCamerasComputePhotos from './posts/how-smartphone-cameras-compute-photos.mdx';
+import HowDnssecWorks from './posts/how-dnssec-works.mdx';
+import HowJavascriptEnginesJitWork from './posts/how-javascript-engines-jit-work.mdx';
+import HowSatelliteInternetLeoWorks from './posts/how-satellite-internet-leo-works.mdx';
+import HowFaceRecognitionWorks from './posts/how-face-recognition-works.mdx';
+import HowDataCompressionZipDeflateWorks from './posts/how-data-compression-zip-deflate-works.mdx';
+import HowElectricVehicleMotorsWork from './posts/how-electric-vehicle-motors-work.mdx';
+import HowMicroservicesCommunicate from './posts/how-microservices-communicate.mdx';
+import HowZeroKnowledgeProofsWork from './posts/how-zero-knowledge-proofs-work.mdx';
 import HowTcpCongestionControlWorks from './posts/how-tcp-congestion-control-works.mdx';
 import HowVirtualMemoryPagingWorks from './posts/how-virtual-memory-paging-works.mdx';
 import HowTouchscreensWork from './posts/how-touchscreens-work.mdx';
@@ -99,6 +109,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-raid-data-redundancy-works',
+    tags: ['raid','data redundancy','parity','storage','disk failure'],
+    title: 'How RAID and Data Redundancy Work: Striping, Mirroring, Parity, and Surviving Disk Failure',
+    description: 'RAID explained: striping, mirroring and parity, RAID levels 0 to 6 and 10, rebuild risk, write hole, and why RAID is not a backup.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-raid-data-redundancy-works.jpg', popular: 79, Content: HowRaidDataRedundancyWorks,
+  },
+  {
+    slug: 'how-smartphone-cameras-compute-photos',
+    tags: ['smartphone camera','computational photography','hdr','night mode','image sensor'],
+    title: 'How Smartphone Cameras Compute Photos: Sensors, HDR, Night Mode, and Computational Photography',
+    description: 'Inside computational photography: tiny sensors, multi-frame HDR and night mode, depth maps, portrait blur, and the image signal processor that turns raw light into a photo.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-smartphone-cameras-compute-photos.jpg', popular: 78, Content: HowSmartphoneCamerasComputePhotos,
+  },
+  {
+    slug: 'how-dnssec-works',
+    tags: ['dnssec','dns security','dns over https','dot','spoofing'],
+    title: 'How DNS Security Works: DNSSEC, DNS-over-HTTPS, and Protecting the Internet\'s Phone Book',
+    description: 'How DNSSEC signs DNS answers with a chain of trust, how DNS-over-HTTPS and DNS-over-TLS encrypt queries, and what each protection can and cannot stop.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dnssec-works.jpg', popular: 77, Content: HowDnssecWorks,
+  },
+  {
+    slug: 'how-javascript-engines-jit-work',
+    tags: ['javascript','v8','jit','hidden classes','garbage collection'],
+    title: 'How JavaScript Engines Work: V8, JIT Compilation, and Hidden Classes',
+    description: 'Inside V8: parsing, Ignition bytecode, TurboFan JIT optimization, hidden classes, inline caches, deoptimization, and how JavaScript runs near native speed.',
+    category: 'Programming', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-javascript-engines-jit-work.jpg', popular: 76, Content: HowJavascriptEnginesJitWork,
+  },
+  {
+    slug: 'how-satellite-internet-leo-works',
+    tags: ['satellite internet','leo','starlink','laser links','broadband'],
+    title: 'How Satellite Internet Works: LEO Constellations, Laser Links, and Low-Latency Space Broadband',
+    description: 'How low Earth orbit constellations deliver broadband: phased-array terminals, laser inter-satellite links, handoffs, latency math, and capacity limits.',
+    category: 'Technology', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-satellite-internet-leo-works.jpg', popular: 75, Content: HowSatelliteInternetLeoWorks,
+  },
+  {
+    slug: 'how-face-recognition-works',
+    tags: ['face recognition','embeddings','biometrics','computer vision','bias'],
+    title: 'How Face Recognition Works: Embeddings, Matching, and the Accuracy and Bias Debate',
+    description: 'How face recognition turns a face into an embedding vector, matches it against a database, and why accuracy, bias and consent remain hard problems.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-face-recognition-works.jpg', popular: 74, Content: HowFaceRecognitionWorks,
+  },
+  {
+    slug: 'how-data-compression-zip-deflate-works',
+    tags: ['compression','zip','deflate','huffman coding','lz77'],
+    title: 'How Data Compression Works: ZIP, DEFLATE, Huffman Coding, and Lossless Shrinking',
+    description: 'Lossless compression from first principles: entropy, LZ77 matching, Huffman coding, the DEFLATE format inside ZIP and gzip, and modern codecs like Zstandard.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-data-compression-zip-deflate-works.jpg', popular: 73, Content: HowDataCompressionZipDeflateWorks,
+  },
+  {
+    slug: 'how-electric-vehicle-motors-work',
+    tags: ['electric vehicles','motors','inverters','regenerative braking','torque'],
+    title: 'How Electric Vehicle Motors Work: Inverters, Regenerative Braking, and Instant Torque',
+    description: 'How EV motors convert battery DC into motion: inverters, permanent-magnet and induction motors, regenerative braking, thermal limits, and efficiency curves.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-electric-vehicle-motors-work.jpg', popular: 72, Content: HowElectricVehicleMotorsWork,
+  },
+  {
+    slug: 'how-microservices-communicate',
+    tags: ['microservices','message queues','service discovery','distributed systems','apis'],
+    title: 'How Microservices Communicate: APIs, Message Queues, Service Discovery, and Failure Modes',
+    description: 'How microservices talk: synchronous APIs versus message queues, service discovery, retries, circuit breakers, sagas, and the failure modes of distributed systems.',
+    category: 'Web Development', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-microservices-communicate.jpg', popular: 71, Content: HowMicroservicesCommunicate,
+  },
+  {
+    slug: 'how-zero-knowledge-proofs-work',
+    tags: ['zero knowledge proofs','zk-snarks','cryptography','privacy','blockchain'],
+    title: 'How Zero-Knowledge Proofs Work: Proving Secrets Without Revealing Them',
+    description: 'Zero-knowledge proofs explained: completeness, soundness and zero knowledge, zk-SNARKs and zk-STARKs, trusted setups, and real uses in privacy and scaling.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-zero-knowledge-proofs-work.jpg', popular: 70, Content: HowZeroKnowledgeProofsWork,
+  },
   {
     slug: 'how-tcp-congestion-control-works',
     tags: ['tcp', 'congestion control', 'networking', 'cubic', 'bbr'],
@@ -582,7 +672,7 @@ export const posts: Post[] = [
   {
     slug: 'how-dns-works',
     tags: ['dns', 'networking', 'internet', 'web infrastructure'],
-    title: "How DNS Works: The Internet's Phone Book, Explained From First Principles",
+    title: "How DNS Works: The Internet\'s Phone Book, Explained From First Principles",
     description: 'A first-principles tour of DNS — the delegated hierarchy, record types, recursive resolution, caching and TTLs, encrypted transports, DNSSEC, anycast, and practical troubleshooting with dig.',
     category: 'Technology', date: '2026-12-27', readTime: 16, author: AUTHOR,
     authorInitials: INITIALS, image: '/images/how-dns-works.jpg', featured: true, popular: 100, Content: HowDnsWorks,

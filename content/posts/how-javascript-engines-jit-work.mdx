@@ -1,0 +1,167 @@
+import { Callout } from '@/components/Callout';
+
+## The language that was never supposed to be fast
+
+JavaScript was created in about ten days in 1995 to add small interactive touches to web pages. Nobody designed it for speed. It is dynamically typed, so a variable can hold a number, then a string, then an object. Objects can gain and lose properties at any moment. Functions can be redefined, prototypes mutated, and almost any assumption a compiler might want to make can be violated by the next line of code. By every rule of programming-language design, JavaScript should be slow.
+
+Instead, modern JavaScript engines run code at speeds that would have seemed absurd a generation ago — often within a small factor of hand-written C++ for numeric workloads, fast enough to power games, video editors, databases, and entire application servers. That transformation is the work of the JavaScript engine: the component inside every browser (and inside Node.js and Deno) that parses, compiles, optimizes, and executes your code. Google's V8 powers Chrome and Node.js; Mozilla's SpiderMonkey powers Firefox; Apple's JavaScriptCore powers Safari. Their internal designs differ in detail, but they share a common architecture built on one big idea: **observe the program while it runs, then compile the hot parts aggressively based on what you observed.**
+
+This article explains how that architecture works — parsing, bytecode, interpreters, just-in-time (JIT) compilation, hidden classes, inline caches, speculative optimization, and deoptimization — and, just as importantly, what it means for the code you write. Understanding the engine turns mysterious performance cliffs into predictable behavior.
+
+<Callout title="The one-sentence version" tone="green">
+A JavaScript engine starts by interpreting your code quickly, watches which parts run often and what types actually flow through them, then compiles those hot parts into specialized machine code — and throws that code away if its assumptions stop being true.
+</Callout>
+
+## The pipeline: from source text to running code
+
+### Parsing and the abstract syntax tree
+
+Execution begins with parsing. The engine reads your source text and builds an abstract syntax tree (AST), a structured representation of the program: this is a function, inside it a loop, inside that a call, and so on. Parsing is expensive relative to the work it enables, and on the web it sits directly on the critical path to interactivity, so engines parse lazily. A function that is declared but never called may only be "pre-parsed" — scanned just enough to find its boundaries and check basic syntax — with full parsing deferred until the first call. Engines also cache compiled code on disk, so a returning visitor's browser can skip much of this work entirely. V8's code cache and similar mechanisms in other engines are a large part of why repeat visits feel faster than first visits.
+
+### Bytecode and the interpreter
+
+From the AST, the engine generates **bytecode**: a compact sequence of instructions for an imaginary register machine, operations like "load this property," "add these two registers," "jump if false." Bytecode is much smaller than machine code and much faster to produce. An **interpreter** then executes the bytecode directly, one instruction at a time. V8's interpreter is called Ignition; SpiderMonkey and JavaScriptCore have their own.
+
+Interpreters are the right tool for code that runs once or twice: startup logic, rarely taken branches, one-off setup. Compiling everything to optimized machine code up front would waste time and memory on code that never matters. The interpreter also serves a second, crucial purpose: it is the observation post. While interpreting, the engine collects **feedback** — counts of how often each function and loop runs, and records of what types of values actually appear at each operation. That feedback is the raw material for optimization.
+
+### Tiered compilation: the engine's gearbox
+
+Modern engines use multiple tiers of execution, trading compile time against run speed:
+
+| Tier | What it does | Compile cost | Run speed | Used for |
+| --- | --- | --- | --- | --- |
+| Interpreter (e.g., Ignition) | Executes bytecode directly, collects feedback | Almost none | Slowest | Cold code, first runs |
+| Baseline JIT (e.g., Sparkplug) | Translates bytecode to machine code quickly, little optimization | Low | Faster | Warm code |
+| Mid-tier JIT (e.g., Maglev) | Optimizes using feedback, moderate effort | Medium | Much faster | Hot code |
+| Optimizing JIT (e.g., TurboFan) | Aggressive speculative optimization | High | Fastest | Hottest code |
+
+V8's current lineup — Ignition, Sparkplug, Maglev, and TurboFan — is a good example of the pattern, and other engines have equivalents with different names. Code starts in the interpreter. If a function runs repeatedly, it is promoted to a baseline compiler that produces decent machine code almost immediately. If it keeps running, higher tiers recompile it with more analysis and more aggressive assumptions. Most code never leaves the lower tiers, which is exactly right: the engine spends its compilation budget where the program spends its time.
+
+Promotion can even happen mid-loop. If a loop iterates a million times, the engine does not wait for the function to return; it can swap the running frame for compiled code partway through, a technique called **on-stack replacement (OSR)**. This is why a single long-running loop in a script can speed up noticeably while it is still running.
+
+## The core problem: dynamic types
+
+Why is all this machinery necessary? Because in JavaScript, the meaning of an operation depends on values that are only known at runtime. Consider `a + b`. If both are numbers, it is arithmetic. If either is a string, it is concatenation. If they are objects, the engine must call conversion methods that can run arbitrary user code. A traditional ahead-of-time compiler for a statically typed language knows at compile time exactly which instruction to emit. A JavaScript engine, looking at the same expression, knows nothing — until it watches the program run.
+
+The same uncertainty applies everywhere. `obj.x` might be a fast property load from a known memory offset, or it might invoke a getter, walk a prototype chain, or hit a Proxy that intercepts everything. `arr[i]` might read a packed array of doubles or a sparse dictionary of objects. The engine's job is to make the common case fast while remaining correct for every exotic case the language permits.
+
+The solution is **speculation with a safety net**. The optimizing compiler assumes the future will resemble the observed past: this addition always sees numbers, this property always lives at the same offset, this function is always the same one. It emits machine code specialized for those assumptions, guarded by cheap checks. If a check ever fails — a string shows up where numbers were expected — the engine abandons the optimized code and falls back to a lower tier. That fallback is called **deoptimization**, and it is the mechanism that makes aggressive speculation safe.
+
+## Hidden classes: giving objects a shape
+
+The single most important data structure in a JavaScript engine is the **hidden class**, also called a shape, map, or structure depending on the engine. (V8 calls them maps; SpiderMonkey and JavaScriptCore say shapes or structures. The idea is identical.)
+
+In a language like C++ or Java, every object of a class has the same layout: field `x` is always at offset 8, field `y` at offset 16. The compiler bakes those offsets into the code, and property access is a single memory load. JavaScript objects have no declared class, but in practice, programs create millions of objects with the same properties in the same order — every point has `x` then `y`, every user has `name` then `age`. Hidden classes exploit that regularity.
+
+When you create an empty object, it points to an initial hidden class. When you add property `x`, the engine transitions the object to a new hidden class that records "`x` lives at offset 0." Adding `y` transitions to another hidden class recording "`y` lives at offset 1." Objects built the same way share the same hidden class, and the engine can treat that hidden class as the object's type for optimization purposes. A property load becomes: check the object's hidden class matches the expected one (a single pointer comparison), then load from the known offset. That is nearly as fast as a C++ field access.
+
+The flip side is that anything which breaks the shared shape breaks the optimization:
+
+- **Adding properties in different orders** creates different hidden classes. `{x: 1, y: 2}` and `{y: 2, x: 1}` have different shapes, so code handling both must check for each.
+- **Deleting properties** can push an object into "dictionary mode," where properties live in a hash table and every access is a lookup.
+- **Adding properties long after creation**, in scattered places, multiplies shapes and defeats sharing.
+
+This is the origin of the classic advice: initialize all properties in the constructor, in the same order, every time. You are not appeasing a superstition; you are keeping every instance on the same hidden class so the engine's fast path applies.
+
+### How values are represented
+
+Under the hood, engines store JavaScript values in a tagged format. A 64-bit slot might hold a small integer directly (a "small integer" or Smi in V8), a pointer to a heap object, or — using a trick called NaN-boxing or pointer tagging — a double-precision float encoded in the unused patterns of the IEEE 754 format. The details vary, but the goal is constant: the common values, especially small integers and pointers, should be recognizable with a mask and a comparison, because the engine performs that test billions of times.
+
+Arrays get similar treatment. An array of doubles is stored as a packed block of doubles; an array of objects as a packed block of pointers; an array with holes or mixed types falls back to slower representations. When an array's contents change character — you push a string into an array of numbers — the engine may convert its storage, and code optimized for the old representation deoptimizes. Keeping arrays homogeneous and hole-free is not tidiness; it is performance.
+
+## Inline caches: remembering where things were
+
+Hidden classes tell the engine an object's layout. **Inline caches (ICs)** are how individual operations remember what they have seen. Each property access site in the bytecode carries a small cache. The first time `obj.x` executes, the engine does the full lookup, discovers the object's hidden class and the offset of `x`, and stores that pair in the cache. Next time, if the object's hidden class matches the cached one, the answer is a direct load from the cached offset.
+
+ICs come in three states that every performance-minded JavaScript developer should know:
+
+- **Monomorphic:** the site has only ever seen one hidden class. This is the fast path — one comparison, one load.
+- **Polymorphic:** the site has seen a few hidden classes (typically up to four). The engine checks each in turn; still fast, slightly less so.
+- **Megamorphic:** the site has seen many shapes. The engine gives up on per-site caching and falls back to a shared, slower lookup path.
+
+A function that reads `.x` from points, then from users, then from configuration objects, then from a dozen other shapes will go megamorphic, and every call pays for it. This is why "the same function got slower when we reused it for more object types" is a real phenomenon, and why keeping data shapes consistent through hot code paths matters more than almost any micro-optimization.
+
+<Callout title="Monomorphic is the goal" tone="blue">
+If you remember one engine concept, make it this: hot code that always sees the same object shapes and the same value types runs at near-native speed. Hot code that sees a parade of different shapes forces the engine onto slow paths. Consistency is the optimization.
+</Callout>
+
+## Speculative optimization and deoptimization
+
+When a function gets hot enough, the optimizing compiler takes the feedback the interpreter and baseline tiers collected and produces specialized machine code. The transformations read like a compiler textbook, with a speculative twist on each:
+
+- **Inlining:** small called functions are copied into the caller, eliminating call overhead and exposing more code to optimization. If the callee later changes — JavaScript allows reassigning functions — a guard triggers deoptimization.
+- **Type specialization:** an addition that has only seen integers becomes a single integer add instruction with an overflow check, instead of a call into a generic runtime routine.
+- **Load elimination and escape analysis:** repeated property loads can be hoisted; objects that never escape a function may not be allocated on the heap at all, their fields living in registers instead.
+- **Bounds-check elimination:** array accesses inside a loop can skip per-access range checks when the compiler proves the index stays in bounds.
+- **Dead-code and branch elimination:** branches the feedback says are never taken can be pruned, with a guard in case they ever are.
+
+Every assumption is protected by a **guard**: a cheap test with an exit ramp. When a guard fails, the engine **deoptimizes** — it reconstructs the interpreter state (the values of variables, the position in the bytecode) from the optimized frame and resumes execution in a lower tier. Done well, this is invisible except for a momentary slowdown. The function may be re-optimized later with better feedback, incorporating the new type or shape that caused the bailout.
+
+Deoptimization becomes a problem when it happens repeatedly. A function that oscillates between assumptions — numbers, then strings, then numbers again — can churn through compile, deopt, recompile cycles, burning CPU and never settling. Engines eventually mark such functions as "do not optimize" and leave them in a lower tier. The practical lesson mirrors the hidden-class lesson: stable types in hot code let the optimizer commit; unstable types force it to hedge or give up.
+
+### Why the first run is slow and benchmarks lie
+
+This architecture explains a familiar experience: code that is sluggish on first execution and fast thereafter, and micro-benchmarks that mislead. A benchmark loop that runs a function ten times measures mostly interpretation and compilation. One that runs it a million times measures optimized code — but only for the exact shapes and types the benchmark used, which may be more uniform than production data. Warmup is real, and any honest measurement of JavaScript performance has to account for which tier the code was in when the clock was running.
+
+## Garbage collection: the other half of the engine
+
+Compiling code is only half the job; the engine must also manage memory. JavaScript objects live on a heap, and a **garbage collector (GC)** reclaims objects that are no longer reachable. Modern engines use generational collectors based on the observation that most objects die young: short-lived objects are allocated in a small "young generation" that is collected frequently and cheaply, while survivors are promoted to an "old generation" collected less often. Collectors run concurrently and incrementally — doing work on background threads and in small slices — to avoid the long pauses that once made web apps stutter.
+
+The GC interacts with everything else. Allocation is made nearly free by bump-pointer allocation in the young generation, which is why creating temporary objects in JavaScript is cheaper than newcomers expect. Hidden classes, feedback vectors, and compiled code all occupy heap space and must be managed. And memory pressure can force the engine to discard optimized code and feedback, sending functions back to lower tiers — one more reason performance on a memory-constrained phone differs from a desktop benchmark.
+
+## Security: the cost of speculation
+
+JIT compilation has a security dimension that has shaped engine design in recent years. A JIT turns data into executable machine code at runtime, which is exactly what an attacker wants if they can influence that process. Speculative execution attacks in the Spectre family showed that even the CPU's own speculation could be abused to read memory through timing side channels, and browser vendors responded with site isolation — running different sites in different processes — as the primary defense. Engines also add mitigations such as masking array indices in generated code, and some environments disable JIT compilation entirely: iOS historically restricted JIT for third-party browsers, and locked-down modes in Chrome and elsewhere offer a "no JIT" setting that trades speed for a smaller attack surface. The interpreter-only fallback, originally a startup optimization, turned out to be a security feature too.
+
+WebAssembly is the complementary story. Where JavaScript asks the engine to infer types at runtime, WebAssembly arrives with types declared up front, so engines can compile it quickly and predictably with far less speculation. The two share the same engine infrastructure — V8 compiles both — and the contrast highlights exactly how much of a JavaScript engine's complexity exists to recover, at runtime, information that other languages state in advance.
+
+## Writing code the engine can make fast
+
+None of this requires writing strange code. The habits that help are mostly habits of consistency:
+
+1. **Initialize objects with all their properties, in the same order.** One shape per kind of object keeps hidden classes shared and inline caches monomorphic.
+2. **Avoid deleting properties** in hot paths; assign `undefined` or `null` instead if you must clear a value, or restructure the object.
+3. **Keep arrays homogeneous and dense.** An array of numbers that occasionally receives a string, or has holes punched in it, falls off the fast representation.
+4. **Keep types stable in hot functions.** A function that sometimes receives numbers and sometimes strings forces generic code; splitting it into two specialized functions is often faster than one flexible one.
+5. **Be careful with megamorphic call sites.** A utility that touches `.id` on twenty different object shapes will be slow for all of them.
+6. **Measure before optimizing.** Engines are good at their job; most code is not hot, and the tiers handle it fine. Profile first, find the genuinely hot functions, and apply the rules above there.
+
+<Callout title="Do not outsmart the engine" tone="green">
+Tricks that helped a decade ago — manual type coercions, avoiding certain syntax, hand-rolled loops over built-in methods — are often neutral or harmful now, because engines optimize idiomatic code best. Write clear code, keep shapes and types consistent in hot paths, and let the tiers do their work.
+</Callout>
+
+## The bigger picture
+
+Step back and the design is remarkable. A language with no types, mutable everything, and semantics fixed in ten days runs at near-native speed because engines treat execution as an empirical science: run the program, observe what it actually does, specialize for that reality, and keep a safety net for when reality changes. Hidden classes recover the object layouts the language never declared. Inline caches remember where properties live. Feedback vectors record the types that flow through each operation. Tiered compilers spend effort in proportion to importance. Deoptimization makes every bold assumption retractable.
+
+That pattern — speculate, guard, fall back — has spread far beyond JavaScript, influencing runtimes for Python, Ruby, PHP, and other dynamic languages, all chasing the standard V8 and its peers set. When your web app feels instant, or your Node.js server handles thousands of requests on one core, this is the machinery responsible: an engine that learned your program by watching it run, and bet correctly on what it would do next.
+
+## Frequently asked questions
+
+### What is JIT compilation, exactly?
+
+JIT stands for just-in-time compilation: instead of compiling all code before the program runs, the engine compiles code during execution, once it knows which parts are hot and what types they actually handle. That runtime knowledge lets the compiler produce specialized machine code that an ahead-of-time compiler, facing JavaScript's dynamic types, could never safely generate.
+
+### What are hidden classes and why do they matter?
+
+Hidden classes (also called shapes or maps) are the engine's internal record of an object's layout — which properties it has and where each one lives in memory. Objects created with the same properties in the same order share a hidden class, so property access becomes a single check plus a direct memory load. Inconsistent property order or deleted properties create extra shapes and slow access down.
+
+### Why does JavaScript code get faster after it runs for a while?
+
+Because the engine promotes code through tiers. It starts in an interpreter, collecting feedback about types and object shapes. Hot functions are then compiled by baseline and optimizing JIT compilers using that feedback, producing much faster machine code. The warmup period you observe is the engine learning your program's actual behavior.
+
+### What is deoptimization?
+
+Deoptimization is the engine abandoning optimized machine code when one of its assumptions turns out to be false — for example, a function optimized for numbers suddenly receives a string. Execution falls back to a lower tier, correctness is preserved, and the function may be re-optimized later with updated feedback. Repeated deoptimization is a sign of unstable types or shapes in hot code.
+
+### Is V8 the only JavaScript engine?
+
+No. V8 powers Chrome, Edge, Node.js, and Deno. Mozilla's SpiderMonkey powers Firefox, and Apple's JavaScriptCore powers Safari. They differ in implementation details and tier names, but all use the same core ideas: bytecode, an interpreter, feedback collection, hidden classes, inline caches, and tiered JIT compilation with deoptimization.
+
+## Free tools to try
+
+- [BMI Calculator](https://meridianparagon.com/bmi-calculator) — calculate your body mass index from height and weight.
+- [BMR Calculator](https://meridianparagon.com/bmr-calculator) — estimate your basal metabolic rate and daily calorie needs.
+- [Body Fat Calculator](https://meridianparagon.com/body-fat-calculator) — estimate your body fat percentage from simple measurements.
+- [Calorie Calculator](https://meridianparagon.com/calorie-calculator) — work out how many calories you need each day for your goals.
+- [Ideal Weight Calculator](https://meridianparagon.com/ideal-weight-calculator) — find a healthy target weight range for your height.

@@ -1,0 +1,168 @@
+import { Callout } from '@/components/Callout';
+
+## The phone book nobody was allowed to check
+
+Every time you type a name into a browser, send an email, or open an app, your device quietly asks a question: "What numeric address belongs to this name?" The system that answers is the Domain Name System, or DNS. It is often called the internet's phone book, and the comparison is better than it first sounds. Names are for humans; machines route packets to IP addresses. DNS is the translation layer between the two, and almost nothing online works without it.
+
+Here is the uncomfortable part. DNS was designed in the early 1980s, when the network was small, academic, and built on mutual trust. The original protocol has no built-in way to prove that an answer really came from the owner of a name, and no built-in way to keep the question private. For decades, anyone positioned on the network path — or clever enough to race a fake answer back to your resolver before the real one arrived — could lie to you about where a name points. Send a user to a look-alike bank site, intercept their email, or silently redirect an entire country's traffic: all of these have happened in the real world through DNS manipulation.
+
+Modern DNS security is really two different projects that solve two different halves of that problem. **DNSSEC** (DNS Security Extensions) adds cryptographic signatures so a resolver can verify that an answer is authentic and unmodified. **Encrypted DNS transports** — DNS-over-HTTPS (DoH), DNS-over-TLS (DoT), and DNS-over-QUIC (DoQ) — wrap the query itself in encryption so eavesdroppers cannot read or tamper with it in transit. They are complements, not competitors, and confusing them is the single most common misunderstanding in this area. This article explains how each one works, what attacks they stop, what they deliberately do not stop, and how the whole chain of trust is anchored in a single key held by a carefully choreographed global ceremony.
+
+<Callout title="The one-sentence version" tone="green">
+DNSSEC proves the answer is genuine; encrypted DNS keeps the question private. You need the first for authenticity and the second for confidentiality, and neither one replaces the other.
+</Callout>
+
+## How ordinary DNS resolution works
+
+To see where the attacks fit, you first need the normal flow. When your laptop wants the address of `www.example.com`, it usually does not walk the global hierarchy itself. It asks a **recursive resolver** — typically run by your ISP, your employer, or a public provider such as Cloudflare, Google, or Quad9. The resolver does the legwork and caches the result for everyone who asks next.
+
+The hierarchy has three layers. At the top sit the **root servers**, which know where to find the servers for each top-level domain such as `.com`, `.org`, or `.bd`. The **TLD servers** know which authoritative servers are responsible for each registered domain, such as `example.com`. Finally, the domain's own **authoritative servers** hold the actual records: A and AAAA records for addresses, MX records for mail, TXT records for verification strings, and so on.
+
+A cold lookup walks down that tree. The resolver asks a root server, gets a referral to the `.com` servers, asks one of them, gets a referral to `example.com`'s authoritative servers, and asks one of those for the final answer. Each answer carries a **TTL** (time to live), telling the resolver how long it may cache the record. Caching is what makes DNS fast and scalable — the root servers see only a tiny fraction of the world's queries — but caching also means a poisoned answer can stick around and mislead many users until the TTL expires.
+
+Notice what is missing from this exchange: identity. A classic DNS query over UDP port 53 contains a 16-bit transaction ID and the question. The resolver accepts the first response that matches the ID, the question, and the port it sent from. There is no signature, no certificate, no proof. Whoever answers first, wins.
+
+## The attacks that forced DNS to grow up
+
+### Cache poisoning and the Kaminsky attack
+
+In 2008, security researcher Dan Kaminsky demonstrated an attack so effective that vendors worldwide shipped emergency patches in a coordinated release. The trick: an attacker asks a resolver for a random, nonexistent subdomain of a target domain — say `x12345.example.com` — which forces the resolver to go ask the authoritative server, because nothing is cached. While that query is in flight, the attacker floods the resolver with forged replies, each guessing the transaction ID. With enough guesses, one eventually matches. The forged reply does not just answer the fake subdomain; it claims authority over the whole domain and supplies a malicious address for the real site. The resolver caches it, and every user of that resolver is redirected until the TTL runs out.
+
+The immediate defenses were randomization: randomize the source port as well as the transaction ID, so an off-path attacker must guess roughly 32 bits instead of 16. That raised the cost enormously, and modern resolvers also add query-name case randomization (known as 0x20 encoding) as another entropy source. But these are speed bumps, not proofs. They make forgery harder; they do not make it detectable.
+
+### On-path tampering and surveillance
+
+An attacker who actually sits on the network path — a compromised router, a hostile hotspot, an internet provider, or a state-level middlebox — does not need to guess anything. Plain DNS is readable and rewritable in transit. The query reveals exactly which sites you visit, even when the sites themselves use HTTPS, because the lookup happens before the encrypted connection begins. And the answer can simply be replaced. Several governments have historically used DNS tampering for censorship, returning false answers for blocked names, and criminals have used router-level DNS hijacking to redirect banking traffic.
+
+### Amplification and denial of service
+
+DNS also has an abuse problem in the opposite direction. Because a small UDP query can produce a much larger response, and because the source address of a UDP packet can be spoofed, attackers can bounce huge volumes of DNS traffic at a victim — a reflection amplification attack. DNSSEC, ironically, makes responses larger and therefore more attractive for amplification, which is one reason response rate limiting and source-address validation matter. Security features interact, and DNS is a case study in those interactions.
+
+<Callout title="Why HTTPS alone was not enough" tone="blue">
+HTTPS certificates stop a redirected user from being silently fooled by a fake site, because the fake site cannot present a valid certificate for the real name. But DNS attacks still enable denial of service, traffic analysis, mail interception, and attacks on every protocol that does not check certificates as carefully as browsers do. Fixing the phone book itself was still necessary.
+</Callout>
+
+## DNSSEC: signatures for the phone book
+
+DNSSEC adds public-key cryptography to DNS. The owner of a zone (a domain and everything under it that one operator manages) generates key pairs, publishes the public keys in DNS itself, and signs every set of records with the private key. A validating resolver checks those signatures before trusting an answer. If a single bit of the answer was altered, the signature check fails and the resolver returns an error instead of the forged data.
+
+Four new record types do the work:
+
+- **DNSKEY** records hold the zone's public keys.
+- **RRSIG** records hold the signature over a set of records, along with the validity window during which the signature should be trusted.
+- **DS** (Delegation Signer) records live in the parent zone and contain a hash of the child zone's key, linking parent to child.
+- **NSEC and NSEC3** records prove that a name or record type does *not* exist, so an attacker cannot forge a "no such domain" answer either.
+
+### The chain of trust
+
+The elegant part is how trust bootstraps. Your resolver starts with one pre-configured **trust anchor**: the public key of the DNS root zone. The root zone is signed, so the resolver can verify the root's keys and the DS record for `.com`. That DS record vouches for `.com`'s key, which verifies the DS record for `example.com`, which vouches for `example.com`'s key, which verifies the actual address record you asked for. Every link is a signature over the next link down. Break any link — forge an answer, swap a key — and validation fails.
+
+This design means DNSSEC security does not depend on the path the answer traveled. A response can pass through untrusted networks, sit in caches, or be served by anycast mirrors on another continent; the signatures travel with the data and can be checked at the end. Cryptographers call this object security rather than channel security, and it is exactly the right model for a globally cached, replicated database like DNS.
+
+### Key-signing keys and zone-signing keys
+
+In practice, zones use two tiers of keys. A **key-signing key (KSK)** is the long-lived identity key whose hash appears in the parent's DS record; it signs only the set of DNSKEY records. **Zone-signing keys (ZSKs)** do the everyday work of signing the zone's data and are rotated more often. Splitting the roles means routine key rotation does not require coordinating with the parent registry, and the most sensitive key can be kept offline or in a hardware security module, used rarely and carefully.
+
+Algorithms have evolved too. Early DNSSEC used RSA with SHA-1, which is now deprecated. Modern zones typically use ECDSA with the P-256 curve (algorithm 13) or Ed25519 (algorithm 15), which produce much smaller signatures — an operational blessing, because DNS responses have size limits and fragmentation is painful. The root zone itself still uses RSA, a reminder that the most conservative layer of the system changes slowest.
+
+### Proving a negative: NSEC and NSEC3
+
+Signing existing records is the easy half. What about proving that `nonexistent.example.com` truly does not exist? Without protection, an attacker could forge NXDOMAIN ("no such domain") responses to make sites vanish or to downgrade security checks that depend on DNS lookups. DNSSEC's answer is to sign statements about gaps: an NSEC record says, in effect, "the next existing name after `mail.example.com` is `www.example.com`, and here is the list of record types that exist at `mail`." If you ask for a name that falls in the gap, the signed NSEC proves nothing exists there.
+
+The original NSEC design had a side effect: by walking the chain of NSEC records, anyone could enumerate every name in a zone — a gift to attackers mapping a target's infrastructure. NSEC3 hashes the names before chaining them, so enumeration requires brute-forcing the hashes. It is not perfect, and newer approaches such as NSEC5 and compact denial of existence continue to be debated, but the principle stands: in a signed zone, even absence must be provable.
+
+### What validation looks like from the user's side
+
+When validation succeeds, you notice nothing; the answer arrives with an AD (authenticated data) bit set. When it fails, the resolver returns SERVFAIL and the site simply does not load. That hard failure is intentional — a forged answer must not be usable — but it creates a sharp operational edge. If a domain operator lets signatures expire or botches a key rollover, their site disappears for every validating resolver at once. Several high-profile outages have come from exactly this. DNSSEC trades the silent risk of forgery for the loud risk of misconfiguration, and operators responded with automation: managed DNS providers now sign zones, rotate keys, and refresh signatures automatically, which is why adoption has climbed steadily.
+
+Adoption has two sides, and both matter. A zone must be **signed** by its operator, and resolvers must **validate**. Signing without validation protects nobody; validation without signing has nothing to check. By the mid-2020s, most large TLDs and a substantial share of domains are signed, and the major public resolvers validate by default. The root zone has been signed since 2010, which is what made the whole chain possible.
+
+## The root key ceremony
+
+The trust anchor for the entire system is the root zone's key-signing key, and its private half is protected by one of the most unusual rituals in technology. The key lives in hardware security modules kept in safes at two secure facilities in the United States. Several times a year, a group of trusted community representatives — the "crypto officers" — gather for a key ceremony: a scripted, filmed, audited procedure in which the HSMs are brought out, smart cards held by different people are combined, and the root zone's keys for the coming quarter are signed. No single person can access the key alone. The ceremony scripts, attendance lists, and audit reports are public.
+
+It sounds theatrical, and partly it is — the transparency is the point. The whole world is being asked to trust one key, so the process around it is designed to be witnessed and verified rather than merely asserted. The root KSK was rolled for the first time in 2018, an operation years in the planning, because every validating resolver on Earth had to learn the new trust anchor; a second rollover process began in the mid-2020s. Few systems on the internet change this carefully, because few systems are this load-bearing.
+
+## Encrypted DNS: privacy for the question
+
+DNSSEC authenticates answers but does nothing for privacy: queries and responses still travel in cleartext, visible to every network on the path, and the last mile between your device and the resolver remains spoofable by an on-path attacker who can also simply block or rewrite traffic to a validating resolver's answers if your device does not validate locally. Encrypted transports close that gap.
+
+**DNS-over-TLS (DoT)**, standardized in 2016, wraps DNS in a TLS connection, conventionally on port 853. It is straightforward and easy for network operators to identify and manage — which is both its virtue and, in censored environments, its weakness, because a dedicated port is easy to block.
+
+**DNS-over-HTTPS (DoH)**, standardized in 2018, carries DNS messages inside HTTPS requests. To a network observer, DoH traffic looks like ordinary web traffic to the resolver's address, which makes it much harder to block selectively. Browsers adopted DoH aggressively — Firefox and Chrome both enable it in many regions, typically upgrading to the same provider or a chosen partner — and operating systems followed. That deployment path sparked a genuine policy debate: encrypting DNS protects users from local surveillance, but it also shifts visibility from many local ISPs to a few large resolver operators, and it can bypass enterprise and parental-control filtering that relied on DNS. The technology does not settle that debate; it relocates it.
+
+**DNS-over-QUIC (DoQ)**, standardized in 2022, runs DNS over the QUIC transport — the same UDP-based, encrypted transport beneath HTTP/3. It offers DoT's clean semantics with faster connection setup and better behavior on lossy networks, and adoption is growing among resolver operators and privacy-focused clients.
+
+A related piece is **Encrypted Client Hello (ECH)** and the HTTPS/SVCB records that advertise it. Even with encrypted DNS, the TLS handshake to a website historically revealed the site's name in cleartext (the SNI field). ECH encrypts that too, using keys published in DNS — ideally DNSSEC-signed DNS, so the keys themselves are authenticated. This is a nice illustration of the layers reinforcing each other: DNSSEC authenticates the data, encrypted transport protects the lookup, and ECH protects the connection that follows.
+
+### What encrypted DNS does not do
+
+Encryption protects the channel between your device and your resolver. The resolver itself still sees every query — you have chosen whom to trust, not eliminated trust. The resolver's own queries to authoritative servers are traditionally unencrypted, though work on encrypting that leg (authoritative DoT/DoQ) is progressing. And encryption alone, without DNSSEC validation at the resolver, means you have a private channel to answers that might still be forged upstream. The strongest configuration is both: an encrypted transport to a resolver that validates DNSSEC, or local validation on the device itself.
+
+## Comparing the protections
+
+| Threat | Plain DNS | DNSSEC | DoH / DoT / DoQ | Both combined |
+| --- | --- | --- | --- | --- |
+| Forged answer from off-path attacker | Vulnerable | Blocked by validation | Blocked on the encrypted leg | Blocked end to end |
+| On-path tampering | Vulnerable | Detected by validation | Blocked by TLS/QUIC | Blocked and detected |
+| Eavesdropping on queries | Fully visible | Fully visible | Hidden from the network | Hidden from the network |
+| Resolver sees your queries | Yes | Yes | Yes | Yes |
+| Forged "domain does not exist" | Vulnerable | Blocked by NSEC/NSEC3 | Blocked on the encrypted leg | Blocked |
+| Works through hostile middleboxes | Often rewritten | Answers still verifiable | DoH hardest to block | Best available |
+| Failure mode when misconfigured | Silent wrong answers | Hard failure (SERVFAIL) | Fallback or failure, varies | Hard failure, by design |
+
+The table makes the complementarity concrete. DNSSEC is about the integrity of the data itself, wherever it has been. Encrypted transport is about the confidentiality and integrity of one conversation. A serious deployment wants both, and the modern default in browsers and major resolvers is steadily moving that way.
+
+## DNS security beyond signatures and encryption
+
+Several adjacent mechanisms round out the picture, and a complete account should name them.
+
+**DANE** (DNS-based Authentication of Named Entities) uses DNSSEC-signed TLSA records to bind a TLS certificate to a domain name, letting the domain owner state exactly which certificate or key a service should present. It is widely used for securing mail server connections, where the web's certificate-authority model fits poorly. DANE only works because DNSSEC makes the published binding trustworthy.
+
+**CAA records** let a domain owner declare which certificate authorities may issue certificates for the domain. CAs are required to check them before issuing, which narrows the blast radius of a mis-issuing CA. CAA checks are more trustworthy when the resolver validates DNSSEC.
+
+**QNAME minimization** is a privacy technique on the resolver side: instead of sending the full name `www.example.com` to the root and TLD servers, the resolver asks each layer only about the part it needs — the root hears about `.com`, the `.com` servers hear about `example.com`, and only the authoritative server hears the full name. Less data exposed to fewer parties.
+
+**Response rate limiting and anycast** address availability. Authoritative operators cap identical responses to a single source to blunt amplification abuse, and anycast routing spreads query load across many physical sites sharing one address, absorbing floods and shortening latency. Availability is a security property too; a phone book that is accurate but unreachable still fails its users.
+
+**Registrar and registry security** guards the weakest link of all: the account that controls the domain. DNSSEC cannot help if an attacker logs into the registrar account and changes the delegation itself — the signatures will happily validate the attacker's new keys, because the parent will publish the attacker's DS record. Multi-factor authentication, registry locks that require out-of-band confirmation for changes, and monitoring for unexpected record changes are therefore part of DNS security in practice, even though they are not part of the protocol.
+
+<Callout title="The lesson DNS teaches every system designer" tone="green">
+DNS shows what happens when a trusted, unauthenticated protocol becomes critical infrastructure: you spend decades retrofitting authenticity (DNSSEC), confidentiality (DoH/DoT/DoQ), and privacy (QNAME minimization, ECH) without being able to break the installed base. Design the security in at the start, or plan to add it forever.
+</Callout>
+
+## What this means for you
+
+For most people, the practical steps are small. Use a resolver that validates DNSSEC and supports encrypted transport — the major public resolvers do both, and modern browsers and operating systems can enable DoH or DoT in settings. If you run a domain, turn on DNSSEC signing at your DNS provider (usually a single toggle now), enable multi-factor authentication and a registry lock at your registrar, publish CAA records, and monitor your records for changes you did not make. If you run a network, validate at your resolvers, randomize ports and query-name case, rate-limit responses, and think carefully before blocking encrypted DNS — you may be pushing users toward less visible workarounds rather than protecting them.
+
+None of this makes DNS perfect. The resolver still sees your queries. Signing and validation are not yet universal. Misconfiguration can take a domain offline in a way that looks, to users, like the site simply vanished. But compare where we are with the Kaminsky moment of 2008, when a single guessed packet could redirect a bank's customers. Today, the root is signed, the chain of trust reaches down to millions of domains, queries increasingly travel inside encryption, and the remaining gaps are known, measured, and shrinking. The internet's phone book finally has a way to prove it is telling the truth — and, just as importantly, a way to keep your questions to yourself.
+
+## Frequently asked questions
+
+### Does DNSSEC encrypt my DNS queries?
+
+No. DNSSEC adds digital signatures that prove an answer is authentic and unmodified, but the queries and responses themselves remain readable to anyone on the network path. Privacy requires an encrypted transport such as DNS-over-HTTPS or DNS-over-TLS. The two technologies solve different problems and work best together.
+
+### What is the difference between DNS-over-HTTPS and DNS-over-TLS?
+
+Both encrypt the conversation between your device and your resolver. DNS-over-TLS uses a dedicated port (853), which makes it easy for network operators to identify and manage — or to block. DNS-over-HTTPS carries queries inside ordinary HTTPS traffic, so it blends in with web browsing and is harder to block selectively, which is why browsers adopted it first.
+
+### If DNSSEC validation fails, what happens?
+
+A validating resolver returns an error (SERVFAIL) instead of the suspect answer, so the site or service simply fails to load. This hard failure is deliberate: using a possibly forged answer would defeat the purpose. In practice, most validation failures today come from operator misconfiguration — expired signatures or botched key rollovers — rather than active attacks, which is why automated signing at DNS providers matters.
+
+### Who controls the root key that anchors DNSSEC?
+
+The root zone's key-signing key is managed through a public, audited ceremony process involving ICANN, the root zone maintainer, and community crypto officers from around the world. The private key lives in hardware security modules in secure facilities, no single person can use it alone, and the ceremony scripts and audit reports are published for anyone to inspect.
+
+### How can I check whether my DNS is secure?
+
+You can run a DNSSEC validation test and an encrypted-DNS test from a browser; several public test pages report whether your resolver validates signatures and whether your queries are encrypted. If either check fails, switch your device or browser to a resolver that supports both DNSSEC validation and DNS-over-HTTPS or DNS-over-TLS, or enable the encrypted DNS option in your browser settings.
+
+## Free tools to try
+
+- [Angle Converter](https://meridianparagon.com/angle-converter) — convert between degrees, radians, gradians, and other angle units instantly.
+- [Pressure Converter](https://meridianparagon.com/pressure-converter) — switch between pascals, bar, psi, atmospheres, and more.
+- [Volume Converter](https://meridianparagon.com/volume-converter) — convert liters, gallons, cubic meters, and other volume units.
+- [Weight Converter](https://meridianparagon.com/weight-converter) — convert kilograms, pounds, ounces, stones, and other weights.
+- [Shoe Size Converter](https://meridianparagon.com/shoe-size-converter) — find your equivalent shoe size across US, UK, EU, and other systems.

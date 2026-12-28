@@ -1,0 +1,161 @@
+import { Callout } from '@/components/Callout';
+
+## The disk will fail. The question is whether you notice
+
+Every storage system is built on an uncomfortable fact: disks fail. A spinning hard drive is a precision mechanical instrument — platters rotating thousands of times per minute, a read head floating nanometers above the surface, bearings, motors, and firmware — and like every mechanical instrument it wears out. Solid-state drives remove the moving parts but replace them with flash cells that tolerate only a finite number of erase cycles, controllers that can die without warning, and firmware bugs that can take an entire device offline. Manufacturers quote failure rates in fractions of a percent per year, which sounds reassuring until you run a hundred drives, at which point a failure stops being a possibility and becomes a schedule.
+
+RAID — originally "Redundant Array of Inexpensive Disks," now usually "Redundant Array of Independent Disks" — is the classic answer to that schedule. The idea, published by David Patterson, Garth Gibson, and Randy Katz at UC Berkeley in 1988, is to combine several ordinary disks into one logical volume that is faster, larger, or more reliable than any single disk, and ideally some of each. The trick is redundancy: store the data in a structured, overlapping way so that when one disk dies, the missing information can be reconstructed from what survives. The system keeps running, users keep working, and an administrator swaps the dead drive at a convenient moment instead of restoring from backup at 3 a.m.
+
+This article explains how that reconstruction actually works. We will look at the three building blocks — striping, mirroring, and parity — then the RAID levels built from them, then the failure modes that surprise people: rebuilds that take days, unreadable sectors discovered at the worst possible moment, and the famous write hole. Finally, we will cover how modern filesystems and erasure coding generalize the same ideas, and how to choose a layout for real workloads.
+
+<Callout title="The one-sentence version" tone="green">
+RAID spreads data across multiple disks with either copies (mirroring) or mathematical summaries (parity), so the contents of a dead disk can be recomputed from the survivors while the system stays online.
+</Callout>
+
+## Why single disks are not enough
+
+To see why redundancy matters, consider what a single disk gives you. Capacity is whatever the drive holds. Speed is whatever one device can deliver — for a hard drive, perhaps 150 to 250 megabytes per second sequentially and only a hundred or so random operations per second, because every random access waits for a head movement and a platter rotation. And reliability is a coin you flip every year: if that one device fails, everything on it is gone until you restore from somewhere else.
+
+Each of those limits can be attacked by using several disks together. If data is spread across four drives, four reads can proceed in parallel, and sequential throughput can approach four times a single drive. If data is duplicated, a failure loses nothing. The tension is cost: duplication doubles the price per usable gigabyte, and any scheme that protects data spends some capacity and some performance on that protection. RAID levels are, at heart, different answers to the question of how much capacity and speed you are willing to trade for how much safety.
+
+It is also worth separating two goals that are often confused. Availability means the system keeps serving data through a failure. Durability means the data still exists afterward. RAID primarily buys availability and a first line of durability against disk failure. It does nothing against deletion, ransomware, fire, theft, or a controller bug that corrupts every disk at once — which is why the oldest advice in storage remains true: RAID is not a backup. We will return to that point later, because forgetting it is the most expensive mistake in this whole subject.
+
+## Building block one: striping
+
+Striping means chopping data into chunks — commonly 64 KB to 1 MB — and distributing consecutive chunks across different disks in rotation. A large file becomes chunk one on disk A, chunk two on disk B, chunk three on disk C, and so on, wrapping around. A single large read can then pull from all disks simultaneously, multiplying throughput. Many small reads can also proceed in parallel as long as they land on different disks.
+
+Striping alone, with no redundancy, is RAID 0. It is the fastest and cheapest way to build a big, quick volume, and it is also the most fragile: because every file is scattered across every disk, losing any one disk destroys effectively all the data. The failure probability of the array is roughly the sum of the failure probabilities of its members. RAID 0 is therefore appropriate only for data you can recreate — caches, scratch space, render intermediates — or as a building block inside a redundant design, which is exactly how it is used in RAID 10.
+
+Chunk size matters more than beginners expect. Small chunks spread even modest files across many disks, which helps large sequential transfers but can hurt small random writes, because one logical write may touch several disks. Large chunks keep small files on one disk, improving parallelism for many independent requests, but a single stream may then sit on one disk at a time. There is no universally correct size; there is only a size matched to a workload, which is why serious storage systems let you tune it and why benchmarking your own access pattern beats copying someone else's setting.
+
+## Building block two: mirroring
+
+Mirroring is the simplest form of redundancy: write everything twice, to two disks, and read from either. If one disk fails, the other still holds a complete copy, and the system continues with no reconstruction mathematics at all. Mirroring also speeds up reads, because the controller can send different read requests to different copies, or race both copies and take whichever answers first — a trick that cuts latency noticeably on hard drives, where rotational position makes one copy faster than the other for any given block.
+
+The cost is obvious: half your raw capacity is spent on the second copy. Four 10 TB drives in two mirrored pairs give you 20 TB usable, not 40 TB. For data that is priceless and performance-sensitive — database transaction logs, virtual machine images, operating system volumes — that trade is often worth it. Mirroring also rebuilds quickly and simply: replacing a failed disk means copying its partner, a purely sequential operation that does not require reading every other disk in the array.
+
+Mirroring has a subtle weakness worth naming. Both copies receive the same writes, so corruption at the logical level — a buggy application, a filesystem error, an accidental deletion — is faithfully mirrored to both. Redundancy protects against a class of physical failures, not against bad data being written correctly. Some systems add checksums and versioning on top precisely to close that gap.
+
+## Building block three: parity and the XOR trick
+
+Parity is the clever idea that makes RAID economical. Instead of storing a full copy, you store a computed summary that lets you reconstruct any one missing piece. The computation is XOR, the bitwise exclusive-or operation, which has a beautiful property: if C equals A XOR B, then A equals B XOR C, and B equals A XOR C. Any one of the three values can be recovered from the other two.
+
+Generalize that to a row of blocks across disks. Suppose data blocks D1, D2, and D3 live on three disks, and a parity block P, equal to D1 XOR D2 XOR D3, lives on a fourth. If D2's disk dies, the system computes D2 as D1 XOR D3 XOR P and serves the data as if nothing happened. The capacity cost is one disk out of four — 25 percent overhead instead of mirroring's 50 percent — and the overhead shrinks as the array grows: with eight data disks and one parity disk, overhead is about 11 percent.
+
+<Callout title="Why XOR works" tone="blue">
+XOR is its own inverse. Combining all the surviving blocks, including parity, with XOR cancels every known value and leaves exactly the missing one. That single property is the mathematical engine of every parity RAID level.
+</Callout>
+
+Parity is not free at write time. Changing one data block invalidates the parity for its row, so the controller must update parity too. The straightforward method — read the old data, read the old parity, compute the new parity, write both — turns one small write into four disk operations, two reads and two writes. This is the write penalty, and it is why parity RAID is noticeably slower for small random writes, such as database updates, while remaining fast for large sequential writes that fill entire rows, where parity can be computed directly from the new data without reading anything first.
+
+Modern controllers soften the penalty with write-back cache: acknowledge the write from battery- or flash-backed memory, gather many small writes, and flush full rows to disk later. That helps enormously in practice, but it introduces its own dependency — if the cache loses power without protection, acknowledged writes vanish — which is why serious RAID controllers carry battery backup or supercapacitors and why you should care whether that protection is healthy.
+
+## The RAID levels you will actually meet
+
+The numbered levels are recipes combining striping, mirroring, and parity in different proportions. A handful dominate real deployments.
+
+**RAID 0** is striping with no redundancy: maximum speed and capacity, zero protection. One disk failure destroys the volume.
+
+**RAID 1** is mirroring: two disks, identical contents, 50 percent usable capacity, excellent read performance, simple and fast rebuilds, and tolerance of one disk failure.
+
+**RAID 5** stripes data and distributes one parity block per row across all disks, rotating which disk holds parity so no single disk becomes a bottleneck. It needs at least three disks, tolerates one failure, and offers good capacity efficiency. Its weaknesses are the write penalty and, with today's huge drives, the rebuild problem discussed below.
+
+**RAID 6** adds a second, independent parity computation per row — typically based on Reed–Solomon-style mathematics over a finite field — so the array tolerates two simultaneous disk failures. It needs at least four disks and pays a higher write penalty, but for large arrays of large drives it has become the default parity choice, because surviving a second failure during a long rebuild matters more than the extra overhead.
+
+**RAID 10** stripes across mirrored pairs: RAID 1 pairs, then RAID 0 across the pairs. It tolerates one failure in each pair — potentially several disks, as long as no pair loses both members — delivers excellent random I/O, and rebuilds by simple copying. The cost is mirroring's 50 percent capacity overhead. For databases and virtualization, RAID 10 remains a favorite precisely because its performance is predictable under both normal and degraded operation.
+
+Older levels such as RAID 2, 3, and 4 are mostly of historical interest, though RAID 4's dedicated parity disk survives conceptually in some network-attached storage designs. Nested levels like RAID 50 and 60 stripe across several RAID 5 or 6 groups, limiting rebuild scope and blast radius in large arrays.
+
+| Level | Minimum disks | Usable capacity | Failures tolerated | Small random writes | Rebuild style |
+| --- | --- | --- | --- | --- | --- |
+| RAID 0 | 2 | 100% | 0 | Excellent | Impossible |
+| RAID 1 | 2 | 50% | 1 | Good | Copy partner |
+| RAID 5 | 3 | (n − 1) / n | 1 | Poor (write penalty) | Read all, recompute |
+| RAID 6 | 4 | (n − 2) / n | 2 | Poorer | Read all, recompute |
+| RAID 10 | 4 | 50% | 1 per pair | Excellent | Copy partner |
+
+Read the table as a set of trade-offs, not a ranking. RAID 6 is not "better" than RAID 10; it buys capacity efficiency with write performance and rebuild complexity. The right level depends on whether your workload is read-heavy or write-heavy, sequential or random, and how much downtime or degraded performance you can accept while a replacement disk rebuilds.
+
+## What happens when a disk actually dies
+
+The moment a disk fails, the array enters degraded mode. For mirrored arrays, life is simple: reads go to the surviving copy, writes go to one disk instead of two, and performance barely changes. For parity arrays, every read of data that lived on the dead disk must be reconstructed on the fly by reading the corresponding blocks from all surviving disks and XOR-ing them together. A single logical read becomes several physical reads, so degraded RAID 5 or 6 can feel dramatically slower, especially under random workloads — and this degraded period lasts until a replacement disk is installed and fully rebuilt.
+
+Rebuilding is the most dangerous phase in an array's life. The controller reads every surviving disk end to end and writes the reconstructed contents to the new disk. With multi-terabyte drives, that can take many hours or even days, during which the array has reduced or no redundancy left and every remaining disk is under sustained load — exactly the conditions under which a second, weakened disk is most likely to fail. Drives in an array also tend to share age, batch, temperature history, and workload, so their failures are not independent events; the comforting probability math that assumes independence understates the real risk.
+
+This is the core reason RAID 5 fell out of favor for large hard drives. During a RAID 5 rebuild, the system must read every bit of every surviving disk. Hard drives have a specified unrecoverable read error rate — a sector that cannot be read despite retries — often quoted around one error per 10^14 or 10^15 bits read for enterprise drives, worse for consumer models. Reading tens of terabytes during a rebuild makes encountering such an error a realistic possibility, and in RAID 5, one unreadable sector on a surviving disk plus the already-dead disk means that row of data cannot be reconstructed. RAID 6, with its second parity, can survive that combination, which is why it became the sensible minimum for big parity arrays.
+
+<Callout title="The rebuild is the risk" tone="blue">
+Most RAID data loss does not happen at the first disk failure — it happens during the rebuild, when redundancy is gone, load is highest, and latent sector errors surface. Shorter rebuilds and a second parity are insurance for that window.
+</Callout>
+
+Several practices shrink the danger window. Hot spares — idle disks already installed — let rebuilding start the moment a failure is detected, without waiting for a human. Smaller parity groups rebuild faster than giant ones. Solid-state drives rebuild far faster than spinning disks because their sequential read speeds are several times higher. And newer techniques such as declustered RAID and distributed rebuild spread reconstruction work across many disks in parallel, turning a day-long rebuild into an hour-long one. The principle in every case is the same: the time spent without redundancy is the exposure, so minimize it.
+
+## The write hole and other quiet corruptions
+
+Parity RAID has a classic consistency trap called the write hole. Updating a row requires writing both the new data block and the new parity block, and those two writes cannot happen atomically. If power fails after the data write lands but before the parity write does, parity no longer matches data. Nothing looks wrong — until a disk later fails and reconstruction uses the stale parity, silently producing corrupted data. The array reports success while returning wrong bytes, which is the worst failure mode storage can have.
+
+Controllers and filesystems fight the write hole in several ways. Battery-backed write cache ensures in-flight writes complete after power returns. Journaling records intent before modifying parity, so recovery can replay or roll back. Some systems use a parity journal or bitmap to track which rows were being written, then resynchronize only those rows after a crash. Copy-on-write filesystems such as ZFS sidestep the problem structurally: they never overwrite live data in place, writing new blocks elsewhere and atomically switching pointers, so data and parity are always consistent as a set.
+
+A related quiet threat is latent corruption: a sector that silently returns wrong data, or a disk that develops unreadable areas nobody notices because those files are rarely read. The defense is scrubbing — periodically reading every block in the array, verifying parity or checksums, and repairing discrepancies while redundancy is still intact. A scrub converts a surprise during a future rebuild into a routine repair today. Any array you care about should scrub on a schedule, weekly or monthly depending on size, and alert on errors rather than merely logging them.
+
+Checksums deserve emphasis because parity alone cannot tell you which disk is lying. If reconstructed data is wrong, parity math cannot identify whether the data block or the parity block was corrupt. End-to-end checksums, as in ZFS and Btrfs, let the system detect which copy is bad and repair it from redundancy. That combination — redundancy plus verification — is the modern standard, and it catches a class of silent corruption that traditional hardware RAID cannot even see.
+
+## Hardware RAID, software RAID, and where the logic lives
+
+Historically, RAID logic lived on a dedicated controller card with its own processor and cache, presenting one virtual disk to the operating system. Hardware RAID still has advantages: cache that absorbs write penalties, independence from the host CPU, and a bootable volume that the operating system sees as a single device. Its disadvantages are cost, dependence on a specific vendor's on-disk format — a dead controller may require an identical replacement to read your array — and firmware that you cannot inspect.
+
+Software RAID, implemented by the operating system or filesystem, has largely won outside specialized niches. Modern CPUs compute XOR and Reed–Solomon parity far faster than disks can deliver data, so the old performance argument evaporated. Software implementations are portable between machines, transparent to monitoring tools, and free. Linux md RAID, Windows Storage Spaces, ZFS RAID-Z, and Btrfs RAID profiles are all variations on this theme, differing in how tightly redundancy integrates with the filesystem.
+
+That integration matters. A traditional RAID layer below a filesystem knows nothing about which blocks are actually in use, so rebuilds copy empty space and scrubs read free blocks. A filesystem-aware design like ZFS knows exactly which blocks hold data, rebuilds only those — often dramatically faster on partially full pools — and verifies checksums as it goes. The trade-off is complexity and the need to adopt that filesystem's whole model, including its memory appetite and operational quirks.
+
+Fake RAID, the motherboard-chipset variety, combines the worst of both: it needs vendor drivers, offers no real cache, and ties your array to a specific chipset. Avoid it for anything you value; use proper software RAID instead.
+
+## Beyond RAID: erasure coding and replication
+
+RAID was designed for disks in one box. When storage spans many machines — object storage, cloud backups, distributed filesystems — the same mathematical ideas scale up under the name erasure coding. Data is split into k fragments plus m parity fragments, arranged so any k of the k + m fragments suffice to reconstruct the original. A 10+4 scheme, for example, stores data at 1.4 times overhead and tolerates any four fragment losses, compared with 3 times overhead for three full replicas tolerating two losses. Systems such as Ceph, MinIO, and the storage backends of major cloud providers use erasure coding to get durability that would be ruinously expensive with pure replication.
+
+Replication still wins where latency and simplicity dominate: keeping two or three complete copies on different machines is easy to reason about, fast to read, and fast to repair. The choice between replication and erasure coding mirrors the choice between mirroring and parity inside a single array, at a larger scale and with network bandwidth replacing disk bandwidth as the scarce resource during rebuilds. Understanding RAID's trade-offs is therefore not just about one server; it is the mental model for how nearly all durable storage works.
+
+There is also a middle path increasingly common in home and small-business NAS devices: hybrid or flexible layouts that mix mirroring and parity, tolerate disks of different sizes, and grow by adding one drive at a time. These sacrifice some theoretical efficiency for operational simplicity, which for their audience is the right trade. The principles underneath, however, are unchanged.
+
+## Choosing a layout in practice
+
+Start from the workload, not the level number. A media archive that is written once and read sequentially is perfectly served by RAID 6: capacity-efficient, tolerant of two failures, and its write penalty is irrelevant for large sequential writes. A database with heavy small random writes belongs on RAID 10 or mirrored SSDs, where writes cost two operations instead of four or six and degraded performance stays predictable. A boot volume wants simple mirroring. Scratch space can be RAID 0 if — and only if — losing it is genuinely painless.
+
+Then consider the failure you are actually planning for. How long will a rebuild take with your drive sizes, and can the business tolerate degraded performance that long? Do you have a hot spare, monitoring that pages a human, and a tested procedure for replacing a disk — including the discipline not to pull the wrong drive from a degraded array, a mistake that has destroyed more data than many hardware faults? Redundancy without monitoring is a false comfort: an array that lost a disk six months ago and nobody noticed has been running without protection ever since, and the second failure will feel like sudden catastrophe rather than the end of a long, visible decline.
+
+Finally, layer your defenses. RAID keeps you running through disk failure. Snapshots protect against deletion and ransomware by keeping point-in-time copies. Backups — ideally following the 3-2-1 rule of three copies, two media, one offsite — protect against everything else, including the loss of the whole array. Each layer covers failures the others cannot, and none substitutes for the rest.
+
+<Callout title="RAID is not a backup" tone="green">
+RAID protects against disk failure while keeping you online. It faithfully replicates deletions, corruption, and encryption by ransomware to every redundant copy. Backups and snapshots are separate layers, not optional extras.
+</Callout>
+
+## Frequently asked questions
+
+### Does RAID protect my data if I delete a file by accident?
+
+No. Deletion is a legitimate write operation, and RAID applies it to mirrors and parity immediately and correctly. The same applies to ransomware encryption and application bugs that overwrite data. Protection against those events comes from snapshots and backups, which keep earlier versions that current writes cannot touch.
+
+### Which is better, RAID 5 or RAID 6?
+
+For small arrays of small or solid-state drives, RAID 5's better capacity efficiency can be reasonable. For large hard drives, RAID 6 is the safer default: rebuilds take so long, and unreadable sector errors during rebuild are likely enough, that tolerating a second failure is worth one more disk of overhead. If write performance matters more than capacity, consider RAID 10 instead of either.
+
+### Can I mix disk sizes or brands in one array?
+
+You can, but traditional RAID treats every member as the size of the smallest disk, wasting the extra space on larger drives, and performance is dragged toward the slowest member. Mixing brands and batches can actually reduce correlated failure risk, since identical drives bought together tend to age together. Filesystem-level systems like ZFS and hybrid NAS layouts handle mixed sizes more gracefully.
+
+### How often should I scrub my array?
+
+Monthly is a common baseline for home and small-business arrays; weekly suits larger or more critical systems, balanced against the performance cost of reading everything. The point is regularity and alerting: a scrub that finds and repairs errors quietly is doing its job, and a scrub that finds many errors is warning you that a disk is dying before it fails outright.
+
+### Is hardware RAID still worth buying?
+
+For most users, no: software RAID on a modern CPU is fast, portable, and free, and filesystem-integrated redundancy adds checksums that hardware controllers typically lack. Hardware RAID still makes sense where its battery-backed cache, boot simplicity, or vendor support contract matters to an organization. What you should avoid is chipset fake RAID, which offers neither benefit.
+
+## Free tools to try
+
+- [JPG to PDF](https://meridianparagon.com/jpg-to-pdf) — Combine JPG images into a single PDF document in seconds.
+- [PDF to PPT](https://meridianparagon.com/pdf-to-ppt) — Convert PDF files into editable PowerPoint presentations.
+- [PPT to PDF](https://meridianparagon.com/ppt-to-pdf) — Turn PowerPoint slides into a portable PDF file.
+- [PNG to JPG](https://meridianparagon.com/png-to-jpg) — Convert PNG images to compact JPG format.
+- [WebP to PNG](https://meridianparagon.com/webp-to-png) — Convert WebP images back to widely supported PNG.
