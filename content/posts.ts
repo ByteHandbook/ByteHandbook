@@ -1,3 +1,13 @@
+import HowMemoryBandwidthHbmWork from './posts/how-memory-bandwidth-hbm-work.mdx';
+import HowSatellitePhoneNetworksWork from './posts/how-satellite-phone-networks-work.mdx';
+import HowMixtureOfAgentsModelsWork from './posts/how-mixture-of-agents-models-work.mdx';
+import HowSmartGlassesDisplayInformation from './posts/how-smart-glasses-display-information.mdx';
+import HowCssHoudiniWorks from './posts/how-css-houdini-works.mdx';
+import HowBrowserExtensionAttacksWork from './posts/how-browser-extension-attacks-work.mdx';
+import HowTrieDataStructuresWork from './posts/how-trie-data-structures-work.mdx';
+import HowAutomatedFerriesNavigate from './posts/how-automated-ferries-navigate.mdx';
+import HowRustMacrosWork from './posts/how-rust-macros-work.mdx';
+import HowInContextLearningWorks from './posts/how-in-context-learning-works.mdx';
 import WhatIsMeridianparagonFreeOnlineToolsGuide from './posts/what-is-meridianparagon-free-online-tools-guide.mdx';
 import MeridianparagonCalculatorsGuide from './posts/meridianparagon-calculators-guide.mdx';
 import MeridianparagonPdfToolsGuide from './posts/meridianparagon-pdf-tools-guide.mdx';
@@ -299,6 +309,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-memory-bandwidth-hbm-work',
+    tags: ['hbm', 'memory bandwidth', 'gpu', 'dram'],
+    title: 'How Memory Bandwidth and HBM Work: Feeding Hungry Chips',
+    description: 'Stacked DRAM, wide interfaces and the bandwidth wall: how HBM feeds GPUs and AI accelerators, and why memory bandwidth now decides performance.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-memory-bandwidth-hbm-work.jpg', popular: 90, Content: HowMemoryBandwidthHbmWork,
+  },
+  {
+    slug: 'how-satellite-phone-networks-work',
+    tags: ['satellite phone', 'leo', 'communications', 'networks'],
+    title: 'How Satellite Phone Networks Work: Calls From Anywhere on Earth',
+    description: 'LEO and GEO constellations, inter-satellite links and ground stations: how satellite phones connect calls from oceans, deserts and polar regions.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-satellite-phone-networks-work.jpg', popular: 90, Content: HowSatellitePhoneNetworksWork,
+  },
+  {
+    slug: 'how-mixture-of-agents-models-work',
+    tags: ['mixture of agents', 'llm', 'ensemble', 'ai models'],
+    title: 'How Mixture-of-Agents Models Work: Many Models, One Better Answer',
+    description: 'Layered proposers and aggregators: how mixture-of-agents systems combine several language models into answers better than any single model.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mixture-of-agents-models-work.jpg', popular: 90, Content: HowMixtureOfAgentsModelsWork,
+  },
+  {
+    slug: 'how-smart-glasses-display-information',
+    tags: ['smart glasses', 'waveguide', 'ar', 'displays'],
+    title: 'How Smart Glasses Display Information: Waveguides and Tiny Projectors',
+    description: 'Micro-displays, diffractive waveguides and eyeboxes: how smart glasses paint digital information over the real world.',
+    category: 'Technology', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-smart-glasses-display-information.jpg', popular: 90, Content: HowSmartGlassesDisplayInformation,
+  },
+  {
+    slug: 'how-css-houdini-works',
+    tags: ['css houdini', 'worklets', 'browser', 'rendering'],
+    title: "How CSS Houdini Works: Programming the Browser's Rendering Engine",
+    description: 'Paint, layout and properties APIs: how CSS Houdini lets developers extend the browser rendering pipeline with worklets.',
+    category: 'Web Development', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-houdini-works.jpg', popular: 90, Content: HowCssHoudiniWorks,
+  },
+  {
+    slug: 'how-browser-extension-attacks-work',
+    tags: ['browser extensions', 'malware', 'permissions', 'security'],
+    title: 'How Browser Extension Attacks Work: The Add-On That Sees Everything',
+    description: 'Permissions, content scripts and supply-chain takeovers: how malicious browser extensions steal data, and how to defend against them.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-browser-extension-attacks-work.jpg', popular: 90, Content: HowBrowserExtensionAttacksWork,
+  },
+  {
+    slug: 'how-trie-data-structures-work',
+    tags: ['trie', 'data structures', 'autocomplete', 'prefix tree'],
+    title: 'How Trie Data Structures Work: Trees That Spell',
+    description: 'Prefix trees, radix compression and autocomplete: how tries store and search strings character by character.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-trie-data-structures-work.jpg', popular: 90, Content: HowTrieDataStructuresWork,
+  },
+  {
+    slug: 'how-automated-ferries-navigate',
+    tags: ['autonomous ferry', 'navigation', 'sensors', 'maritime'],
+    title: 'How Automated Ferries Navigate: Crossing Water Without a Captain',
+    description: 'Sensors, situational awareness and remote supervision: how autonomous ferries dock, avoid traffic and cross busy waterways.',
+    category: 'Technology', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-ferries-navigate.jpg', popular: 90, Content: HowAutomatedFerriesNavigate,
+  },
+  {
+    slug: 'how-rust-macros-work',
+    tags: ['rust', 'macros', 'metaprogramming', 'compiler'],
+    title: 'How Rust Macros Work: Code That Writes Code, Safely',
+    description: 'Declarative macro_rules and procedural macros: how Rust generates code at compile time with hygiene and type safety.',
+    category: 'Programming', date: '2026-12-28', readTime: 32, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rust-macros-work.jpg', popular: 90, Content: HowRustMacrosWork,
+  },
+  {
+    slug: 'how-in-context-learning-works',
+    tags: ['in-context learning', 'llm', 'few-shot', 'transformers'],
+    title: 'How In-Context Learning Works: Teaching a Model Inside the Prompt',
+    description: 'Few-shot examples, induction heads and emergent behavior: how language models learn new tasks from context alone.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-in-context-learning-works.jpg', popular: 90, Content: HowInContextLearningWorks,
+  },
   {
     slug: 'what-is-meridianparagon-free-online-tools-guide',
     tags: ['meridianparagon', 'free online tools', 'browser tools', 'productivity'],
