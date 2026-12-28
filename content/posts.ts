@@ -1,3 +1,13 @@
+import HowSsdPowerLossProtectionWorks from './posts/how-ssd-power-loss-protection-works.mdx';
+import HowWifiHalowWorks from './posts/how-wifi-halow-works.mdx';
+import HowMixtureOfDepthsModelsWork from './posts/how-mixture-of-depths-models-work.mdx';
+import HowBrainImplantsBciWork from './posts/how-brain-implants-bci-work.mdx';
+import HowCssTextWrappingBalanceWorks from './posts/how-css-text-wrapping-balance-works.mdx';
+import HowConsentPhishingWorks from './posts/how-consent-phishing-works.mdx';
+import HowBinaryFuseFiltersWork from './posts/how-binary-fuse-filters-work.mdx';
+import HowAutomatedContainerTerminalsWork from './posts/how-automated-container-terminals-work.mdx';
+import HowJavaVirtualThreadsWork from './posts/how-java-virtual-threads-work.mdx';
+import HowSparseAttentionWorks from './posts/how-sparse-attention-works.mdx';
 import HowSsdControllerFirmwareWorks from './posts/how-ssd-controller-firmware-works.mdx';
 import HowUltraWidebandPositioningWorks from './posts/how-ultra-wideband-positioning-works.mdx';
 import HowRingAttentionLongContextWorks from './posts/how-ring-attention-long-context-works.mdx';
@@ -259,6 +269,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-ssd-power-loss-protection-works',
+    tags: ['ssd', 'power loss protection', 'nand flash', 'storage'],
+    title: 'How SSD Power-Loss Protection Works: Capacitors That Save Your Data',
+    description: 'Hold-up capacitors, flush-on-power-fail firmware and journaling: how SSDs finish writes and protect mapping tables when power vanishes.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ssd-power-loss-protection-works.jpg', popular: 92, Content: HowSsdPowerLossProtectionWorks,
+  },
+  {
+    slug: 'how-wifi-halow-works',
+    tags: ['wifi halow', '802.11ah', 'iot', 'wireless'],
+    title: 'How Wi-Fi HaLow Works: Kilometer-Range Wi-Fi for the Internet of Things',
+    description: 'Sub-gigahertz channels, narrow bandwidth and power saving: how 802.11ah HaLow reaches a kilometer while sipping battery.',
+    category: 'Technology', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wifi-halow-works.jpg', popular: 90, Content: HowWifiHalowWorks,
+  },
+  {
+    slug: 'how-mixture-of-depths-models-work',
+    tags: ['mixture of depths', 'transformers', 'llm', 'efficiency'],
+    title: 'How Mixture-of-Depths Models Work: Letting Easy Tokens Skip Layers',
+    description: 'Routers, capacity budgets and residual-stream skipping: how Mixture-of-Depths spends compute where tokens need it most.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mixture-of-depths-models-work.jpg', popular: 93, Content: HowMixtureOfDepthsModelsWork,
+  },
+  {
+    slug: 'how-brain-implants-bci-work',
+    tags: ['brain implant', 'bci', 'neurotechnology', 'electrodes'],
+    title: 'How Brain Implants and Brain-Computer Interfaces Work',
+    description: 'Electrode arrays, hermetic packaging, telemetry and neural decoding: the hardware that reads and stimulates the living brain.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-brain-implants-bci-work.jpg', popular: 94, Content: HowBrainImplantsBciWork,
+  },
+  {
+    slug: 'how-css-text-wrapping-balance-works',
+    tags: ['css', 'text-wrap', 'typography', 'web development'],
+    title: 'How CSS Text Wrapping and text-wrap: balance Work',
+    description: 'Greedy line breaking, balancing algorithms and pretty wrapping: how browsers even out headlines without manual line breaks.',
+    category: 'Web Development', date: '2026-12-28', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-text-wrapping-balance-works.jpg', popular: 91, Content: HowCssTextWrappingBalanceWorks,
+  },
+  {
+    slug: 'how-consent-phishing-works',
+    tags: ['consent phishing', 'oauth', 'phishing', 'security'],
+    title: 'How Consent Phishing and Illicit OAuth Grants Work',
+    description: 'Malicious app grants, risky scopes and token persistence: how attackers get mailbox access without stealing a password.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-consent-phishing-works.jpg', popular: 92, Content: HowConsentPhishingWorks,
+  },
+  {
+    slug: 'how-binary-fuse-filters-work',
+    tags: ['binary fuse filter', 'data structures', 'algorithms', 'hashing'],
+    title: 'How Binary Fuse Filters Work: Near-Optimal Approximate Membership',
+    description: 'Segmented arrays, three-way XOR fingerprints and peeling construction: how binary fuse filters approach the space lower bound.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 34, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-binary-fuse-filters-work.jpg', popular: 89, Content: HowBinaryFuseFiltersWork,
+  },
+  {
+    slug: 'how-automated-container-terminals-work',
+    tags: ['automation', 'ports', 'logistics', 'robotics'],
+    title: 'How Automated Container Terminals Work: Ports Run by Software',
+    description: 'Automated cranes, driverless carriers and terminal operating systems: how modern ports move containers with few people on the quay.',
+    category: 'Technology', date: '2026-12-28', readTime: 31, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-container-terminals-work.jpg', popular: 90, Content: HowAutomatedContainerTerminalsWork,
+  },
+  {
+    slug: 'how-java-virtual-threads-work',
+    tags: ['java', 'virtual threads', 'project loom', 'concurrency'],
+    title: 'How Java Virtual Threads and Project Loom Work',
+    description: 'Carrier threads, continuations, pinning and structured concurrency: how virtual threads make blocking code scale to millions.',
+    category: 'Programming', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-java-virtual-threads-work.jpg', popular: 95, Content: HowJavaVirtualThreadsWork,
+  },
+  {
+    slug: 'how-sparse-attention-works',
+    tags: ['sparse attention', 'transformers', 'llm', 'efficiency'],
+    title: 'How Sparse Attention Works: Skipping Most of the Attention Matrix',
+    description: 'Local windows, strided patterns, block sparsity and learned routing: how sparse attention tames quadratic cost at long context.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sparse-attention-works.jpg', popular: 93, Content: HowSparseAttentionWorks,
+  },
   {
     slug: 'how-ssd-controller-firmware-works',
     tags: ['ssd', 'firmware', 'nand flash', 'storage'],

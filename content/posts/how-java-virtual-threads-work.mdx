@@ -1,0 +1,180 @@
+import { Callout } from '@/components/Callout';
+
+## A million threads without a million operating system threads
+
+For most of the history of Java, a thread was an expensive thing. Creating one meant asking the operating system for a real native thread, reserving a stack that was often measured in hundreds of kilobytes or more, and accepting that the scheduler in the kernel would decide when that thread ran. A server that handled each request on its own thread therefore faced a hard ceiling. A few hundred threads were fine. A few thousand were possible with care. A hundred thousand mostly blocked threads, each one waiting for a database, a network socket, or a downstream service, was a recipe for exhausted memory, painful context switching, and an application that fell over long before the hardware was truly busy. The code was simple, because blocking code is easy to read, but the platform punished that simplicity at scale.
+
+Project Loom is the long-running OpenJDK effort that set out to remove that punishment. Its headline result, virtual threads, became a permanent feature in Java 21 after preview rounds in earlier releases, and it changed the basic economics of concurrency on the Java platform. A virtual thread looks and behaves like an ordinary Java thread from the point of view of your code. You can start one, block it, sleep in it, synchronize in it, interrupt it, and read its stack trace. Underneath, however, it is not tied one-to-one to an operating system thread. The Java runtime schedules large numbers of virtual threads onto a small pool of carrier threads, parking a virtual thread cheaply whenever it blocks and resuming it later, possibly on a different carrier. The result is that the simple thread-per-request style of programming can scale to levels that previously demanded asynchronous callbacks, reactive pipelines, or complicated event loops.
+
+This article explains how Java virtual threads and Project Loom actually work. It starts with the problem that platform threads created and why asynchronous programming, for all its power, imposed real costs in readability, debugging, and error handling. It then describes the core mechanism: continuation-like stack capture, mounting and unmounting on carrier threads, the work-stealing scheduler underneath, and the changes made inside the JDK libraries so that blocking operations park instead of pinning. It covers structured concurrency and scoped values, the companion ideas that make massive numbers of threads manageable rather than chaotic. It also covers the limits honestly, including pinning, thread locals, CPU-bound work, and the cases where virtual threads do not help at all. The goal is a clear mental model that lets you decide when to adopt virtual threads, how to migrate existing code, and what to measure before and after.
+
+![Diagram of many lightweight Java virtual threads being scheduled by the runtime onto a small pool of carrier platform threads](/images/how-java-virtual-threads-work.jpg)
+
+## The old bargain: platform threads and the cost of blocking
+
+A traditional Java thread, now often called a platform thread to distinguish it from a virtual thread, is a thin wrapper around an operating system thread. When you create one, the JVM asks the kernel to create a native thread with its own stack, its own scheduling state, and its own entry in kernel data structures. That design has real virtues. The kernel scheduler is mature, it understands priorities and CPU affinity, and a blocked platform thread is handled by the same machinery that handles every other process on the machine. For decades, this was simply what a thread meant, in Java and in most other languages.
+
+The trouble is cost and, above all, the cost of doing nothing. Most server work is not computation. A typical request handler spends the overwhelming majority of its life waiting: waiting for bytes to arrive from a client, waiting for a database query to return, waiting for another service to respond, waiting for a file system. During all that waiting, the thread holds its stack memory and its kernel resources while contributing nothing. If each request needs a thread for its whole lifetime, then the number of concurrent requests you can handle is capped by the number of threads you can afford, even though the CPUs are nearly idle. This is the classic thread-per-request ceiling, and it is why highly concurrent servers historically moved away from blocking code.
+
+The industry response was asynchronous programming. Instead of blocking a thread while waiting, code registers a callback, returns the thread to a pool, and resumes when the operation completes. Event loops, futures, reactive streams, and non-blocking IO libraries all follow this pattern in one form or another. The scaling is excellent, because a handful of threads can juggle enormous numbers of in-flight operations. The human cost is also excellent, in the worst sense. Control flow shatters into fragments. A simple sequence of steps becomes a chain of callbacks or a pipeline of operators. Stack traces stop telling the story of the request, because the thread that resumes the work is not the thread that started it. Local variables become captured state. Error handling, timeouts, cancellation, and context propagation all need explicit machinery. Teams pay for throughput with complexity, and they keep paying it in every code review and every incident.
+
+Project Loom asks a disarmingly simple question: what if blocking were cheap? If a thread that blocks did not consume a scarce operating system thread, then programmers could write straightforward sequential code, one thread per request or even one thread per sub-task, and still handle massive concurrency. The runtime, rather than the programmer, would handle the multiplexing. That is exactly what virtual threads deliver, and it is why they are often described as bringing the simplicity of the thread-per-request model back without its old ceiling.
+
+<Callout title='The one-sentence version' tone="green">
+A virtual thread is a lightweight Java thread managed by the runtime rather than the operating system, so when it blocks, the runtime parks it and reuses its carrier platform thread for other work, letting simple blocking code scale to very large numbers of concurrent tasks.
+</Callout>
+
+## What a virtual thread actually is
+
+A virtual thread is an instance of the same `Thread` class that Java programmers have always used. It has a name, a state, a stack trace, interrupt status, and thread-local storage. Code that receives a `Thread` reference generally cannot tell, and does not need to tell, whether it is looking at a platform thread or a virtual thread, apart from a dedicated query method that reports the distinction. This compatibility is deliberate and central to the design. Loom did not introduce a new concurrency model with new syntax. It kept the existing model and changed the implementation economics underneath it.
+
+The difference is in scheduling and stack storage. A platform thread runs on exactly one operating system thread for its whole life, and its stack lives in a fixed region of native memory allocated when the thread is created. A virtual thread runs on a carrier thread, which is an ordinary platform thread drawn from a pool, but only while it is actually executing. When a virtual thread blocks on IO, sleeps, or waits on a lock in a way the runtime understands, the runtime unmounts it from its carrier: it copies or records the state of its stack frames into heap objects, frees the carrier to run other virtual threads, and remembers where to resume. When the blocking operation completes, the virtual thread becomes runnable again, mounts onto an available carrier, restores its stack, and continues as if nothing unusual had happened. From the perspective of the code inside the thread, it simply blocked and later woke up.
+
+Because the stack of a parked virtual thread lives on the Java heap as ordinary objects, its size is proportional to how deep the call stack actually is, not to a large fixed reservation. A virtual thread blocked near the top of its call chain may occupy only a small amount of memory. This is why creating a million virtual threads is feasible in a way that creating a million platform threads never was. It is not free, and a million threads each holding buffers, connections, and request state will still exhaust memory or downstream capacity, but the thread itself stops being the dominant cost.
+
+Virtual threads are also always daemon threads, and their priority is fixed. These are small details with a clear message: virtual threads are meant to be created in enormous numbers for short-lived tasks, not carefully husbanded as long-lived resources. The programming style Loom encourages is to create a new virtual thread for each task and let it die when the task finishes, rather than pooling and reusing threads. Pooling was a coping strategy for expensive threads. When threads are cheap, pooling them becomes an anti-pattern that adds contention and hides backpressure.
+
+## How blocking becomes parking: continuations under the hood
+
+The mechanism that makes unmounting possible is related to continuations, a concept from programming language theory for capturing the rest of a computation so it can be resumed later. Project Loom includes an internal continuation facility that can freeze a stack of Java frames into heap-allocated form and thaw it back onto a carrier thread. Virtual threads are built on top of this facility, together with scheduler integration. Programmers do not use continuations directly in the public API, but understanding that they exist explains several properties of virtual threads, including why stack traces remain meaningful and why debugging works much as it does for platform threads.
+
+For parking to happen, the blocking operation has to cooperate. When virtual thread code calls into the JDK to read from a socket, sleep, wait on a queue, or acquire a lock implemented in Java, the library code ultimately reaches a point where it can tell the runtime that this thread is about to block and should be parked. The runtime then unmounts it, and the carrier moves on. When the operation can proceed, the thread is scheduled again. This required a large amount of work inside the JDK: networking, file IO, process handling, locks, and various synchronization utilities were reworked so that their blocking paths are virtual-thread aware. The fact that ordinary existing code benefits without changes is a result of that invisible library work, not of any magic in the compiler.
+
+There are cases where unmounting cannot happen, and the virtual thread stays mounted on its carrier while blocked. This is called pinning. The classic cause is blocking inside a `synchronized` block or method, because the monitor is associated with the carrier in a way that historically prevented unmounting, and another cause is blocking inside native code reached through JNI or the foreign function interface. A pinned virtual thread is not incorrect; it still runs and completes. The problem is throughput: while pinned and blocked, it holds its carrier hostage, and if many virtual threads pin at once, the small carrier pool can be exhausted and the whole application stalls in a way that looks mysterious until you know to look for it. Later Java releases have worked to reduce pinning, including improvements around synchronized blocks, but the general lesson stands: code that blocks while holding monitors or inside native calls deserves scrutiny in a virtual thread world.
+
+The runtime provides diagnostics for exactly this. A system property can be set to trace pinned threads, and JDK Flight Recorder events record pinning incidents with stack traces. In practice, migrating a service to virtual threads should include a check for pinning under load, because a handful of hot synchronized sections around IO can quietly erase the benefit. Replacing a monitor around blocking code with a `ReentrantLock`, whose implementation parks properly, is a common and usually easy fix.
+
+## The scheduler: carriers, work stealing, and fairness
+
+Virtual threads are scheduled by the JVM, by default on a fork-join pool whose parallelism matches the number of available processors. The carrier threads in that pool are platform threads, and each carrier repeatedly picks a runnable virtual thread, mounts it, and runs it until it blocks, finishes, or yields. The pool uses work stealing, the same broad technique that powers parallel streams and the fork-join framework: when a carrier runs out of work, it steals tasks from the queues of busier carriers, which keeps CPUs utilized without a central bottleneck. For most applications, the default scheduler needs no tuning, and indeed the API deliberately offers almost no knobs. Virtual threads are not meant to be prioritized, pinned to cores, or micro-managed.
+
+This design has an important consequence for CPU-bound work. Virtual threads do not create CPU capacity. If your workload is computation, the carriers are the real limit, and having a million runnable virtual threads competing for a handful of cores adds scheduling overhead without adding throughput. Worse, it can hurt latency, because work that could have finished quickly now shares the CPU with a crowd. Virtual threads shine when tasks spend most of their time blocked. They are neutral to harmful when tasks spend most of their time computing. A mixed workload may still benefit overall, but the honest way to decide is to measure where time goes before migrating.
+
+Another consequence concerns fairness and starvation. Because scheduling happens in user space, a virtual thread that never blocks and never yields can monopolize its carrier for as long as it runs, much like a platform thread monopolizes a core, except that the operating system preemption that would rescue other platform threads does not directly apply to the virtual threads waiting behind it. In practice, blocking points are frequent in server code, so this rarely bites. Tight computational loops on virtual threads, however, should be treated with the same suspicion as tight loops anywhere, and long CPU phases are often better placed on a dedicated platform thread pool sized to the hardware.
+
+It is also worth understanding what the scheduler does not do. It does not limit how many virtual threads exist, how many are runnable, or how much load they place on downstream systems. Removing the thread ceiling removes a natural form of backpressure that many systems unknowingly relied on. A thread pool of two hundred platform threads quietly capped concurrent database queries at two hundred. A million virtual threads will happily attempt a million queries and discover the real limit by overwhelming the database. Concurrency limits still need to exist; they just move from thread pool sizes to explicit semaphores, bulkheads, and admission control. This is one of the most important operational lessons of the Loom era.
+
+| Aspect | Platform threads | Virtual threads |
+| --- | --- | --- |
+| Backed by | One operating system thread each | A shared pool of carrier threads |
+| Stack storage | Fixed native reservation | Heap objects sized to actual depth |
+| Cost of blocking | Holds the OS thread while waiting | Parks and frees the carrier |
+| Practical count | Hundreds to a few thousand | Hundreds of thousands to millions |
+| Best suited for | CPU-bound and long-lived work | Blocking IO and request handling |
+| Pooling | Common and often necessary | Discouraged; create per task |
+
+## Writing code with virtual threads
+
+The API surface is intentionally small. You can start a virtual thread directly with a builder, or, more commonly, you can ask an executor that creates a new virtual thread for every submitted task. The executor approach fits existing code, because much Java code already submits work to an `ExecutorService`. Swapping a fixed platform thread pool for a virtual thread per task executor is often the entire first step of a migration, after which the interesting work is finding pinning, removing artificial limits, and adding deliberate concurrency controls where the old pool size used to provide them.
+
+```java
+try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+    Future<String> user = executor.submit(() -> fetchUser(id));
+    Future<String> orders = executor.submit(() -> fetchOrders(id));
+    String page = render(user.get(), orders.get());
+}
+```
+
+The striking thing about this code is how ordinary it is. The fetch methods can block on HTTP calls in the straightforward way. There are no callbacks, no reactive operators, and no manual state machines. If an exception occurs, its stack trace shows the real call chain. If you attach a debugger, you can inspect local variables. If you need a timeout, you can use the familiar future mechanisms, and interruption works in the familiar way. This ordinariness is the point. Loom is a platform improvement that lets existing skills, libraries, and debugging habits keep working at a scale where they previously broke down.
+
+Because virtual threads are cheap, the style of code they encourage is more fine-grained. Instead of one thread per request that calls services sequentially, a handler can fan out to several downstream calls concurrently, each on its own virtual thread, and join the results. Latency becomes the maximum of the parallel calls rather than their sum. The same pattern applies to batch processing, where each item can be handled by its own thread, and to test suites and tooling that perform many blocking operations. The discipline required is to bound the fan-out. Cheap threads make it easy to create accidental denial-of-service attacks against your own database, your own connection pool, or a partner API with rate limits.
+
+Thread locals deserve a specific warning. Because virtual threads are meant to be numerous and short-lived, storing large or pooled objects in thread-local variables is wasteful and can retain memory across far more threads than the code originally assumed. Connection pools, buffers, and caches that were sized by thread count need rethinking. The newer scoped values API, described below, addresses the common case of passing context such as request identifiers and security principals down a call chain without the mutability and leakage problems of thread locals. Where thread locals remain, they should hold small, genuinely per-thread data, and their cost should be multiplied by the new thread count in your head before deployment.
+
+<Callout title='Cheap threads are not free resources' tone="amber">
+Virtual threads remove the thread ceiling, not the limits of memory, connections, file descriptors, or downstream services. Replace the accidental backpressure of a small thread pool with explicit limits such as semaphores and bulkheads before raising concurrency.
+</Callout>
+
+## Structured concurrency: making a million threads manageable
+
+Creating threads freely raises a management question. If a request spawns twenty virtual threads for sub-tasks, who owns them, who cancels them when the request fails or times out, and how do errors propagate? Ad hoc thread creation in the old model often leaked threads, lost exceptions, and left orphaned work running after the parent had given up. Project Loom pairs virtual threads with structured concurrency, an approach in which concurrent sub-tasks are scoped to a block of code, much as local variables are scoped to a block. The parent does not leave the scope until all children have finished, one way or another.
+
+In the structured concurrency API, a scope is opened, sub-tasks are forked into it, and the scope joins them, with policies for what happens on failure. One policy cancels siblings when any sub-task fails, which suits fan-out requests where partial results are useless. Another policy returns the first success and cancels the rest, which suits redundant calls to replicas. Cancellation is delivered through interruption, which blocking code already understands. The result reads like ordinary sequential code with a clearly delimited region of parallelism, and the lifetime of every thread is visible in the source. For reviewers and for incident responders, that visibility is worth a great deal.
+
+Structured concurrency also restores a property that asynchronous code often lost: the call stack tells the truth. When a sub-task fails, its exception propagates to the scope that forked it, with context about the parent operation. Thread dumps show parent and child relationships rather than a flat sea of unrelated threads. Observability tools can attribute work to the request that caused it. These properties sound mundane until you have debugged a production incident in a callback-heavy system at three in the morning, at which point they sound like the whole ballgame.
+
+Scoped values complete the picture. They provide immutable, inheritable context that flows from a parent thread to the children it forks, without the ability for children to mutate the parent view and without the unbounded lifetime that makes thread locals leak in pooled environments. A request identifier, a tenant, or an authenticated principal can be bound for the duration of a scope and read anywhere inside it. When the scope ends, the binding ends. For virtual thread code, where a request may touch dozens of short-lived threads, scoped values are the clean replacement for the thread-local context passing that frameworks historically relied on, and framework authors have been adapting accordingly.
+
+## How Loom compares with async, reactive, and coroutines in other languages
+
+Virtual threads are not the first attempt to make blocking style code scale. Go built its concurrency story around goroutines, lightweight user-space threads scheduled by the runtime, and much of the appeal of Go for network services traces back to that decision. Erlang processes, Kotlin coroutines, and the async and await models in several languages attack the same problem from different angles. Loom is best understood as Java arriving at a similar destination with a distinctive constraint: compatibility. Existing Java code, libraries, debuggers, profilers, and stack traces had to keep working, because the value of the Java ecosystem is precisely that enormous body of code. A design that required rewriting libraries around a new async type would have failed that constraint, however elegant it looked on paper.
+
+The comparison with reactive programming is the one Java teams feel most directly. Reactive frameworks remain excellent where streaming, backpressure across pipeline stages, and fine-grained flow control are the heart of the problem. Virtual threads do not replace that. What they replace is the use of reactive machinery purely as a workaround for thread scarcity in request-response services, which was always an uncomfortable fit. Many teams can now write the simple version, measure it, and reach for reactive tools only where the problem genuinely is a stream. That ordering, simple first and specialized when justified, is healthier than the reverse.
+
+There is also a subtle difference in how errors and cancellation behave. In callback and reactive models, cancellation is a protocol that every stage must implement correctly, and a stage that forgets can leak work indefinitely. With virtual threads and structured concurrency, cancellation is interruption of a real thread executing real code, and the scope guarantees that children are awaited. This does not make cancellation automatic; code that ignores interruption or blocks in uninterruptible native calls can still delay shutdown. But the default path is the well-understood one, and the failure modes are the familiar ones.
+
+Performance comparisons deserve care. Virtual threads do not make a single blocking call faster. A database query takes as long as it takes. What changes is how many such calls can be in flight from one process, and therefore the throughput of IO-bound services and the hardware needed to achieve it. Claims of dramatic speedups usually mean that the old system was thread-starved. If your service was already saturating its CPUs or its database, virtual threads will not rescue it, and the bottleneck analysis you needed before is the bottleneck analysis you still need.
+
+## Migrating an existing service
+
+A sensible migration starts with measurement. Establish the current throughput, latency distribution, thread count, and CPU utilization under realistic load, and identify where request time is actually spent. If threads are mostly blocked and CPUs are mostly idle, virtual threads are promising. If CPUs are saturated, fix the computation or add capacity first. This sounds obvious, yet the excitement around a headline feature regularly tempts teams to skip it and then wonder why nothing improved.
+
+The mechanical step is usually small. Replace the executor that handles requests or tasks with a virtual thread per task executor, or configure the web framework to dispatch requests on virtual threads where it supports doing so. Many frameworks and servers added exactly this option, so the change can be a configuration flag. Then run load tests and watch the places where the old thread pool was silently acting as a limiter: database connection pools, HTTP client connection pools, file descriptor limits, and downstream rate limits. Expect to add explicit semaphores around scarce resources, sized by what the resource can handle rather than by how many threads exist.
+
+Next, hunt for pinning and thread-local abuse. Enable pinning diagnostics in a test environment, exercise the main code paths, and fix synchronized blocks that wrap blocking calls, typically by switching to explicit locks. Audit thread locals for large objects and pooled resources, and consider scoped values for context propagation. Check libraries that maintain per-thread caches sized by assumption; a cache that was reasonable for two hundred threads may be a memory problem at two hundred thousand. None of this is exotic, but all of it is the difference between a successful migration and a confusing incident.
+
+Finally, revisit timeouts and overload behavior. With cheap threads, a slow downstream dependency no longer exhausts your thread pool and fails fast by accident. Instead, requests pile up as parked virtual threads, holding memory and connections, waiting. That can be better, because brief slowdowns are absorbed, or worse, because failure becomes slow and total rather than quick and partial. Deliberate timeouts, circuit breakers, load shedding, and bounded queues become more important, not less. The platform gives you capacity; engineering judgment still has to decide how to behave when capacity is exceeded.
+
+<Callout title='Measure where time goes first' tone="blue">
+Virtual threads help when tasks spend most of their time blocked on IO. If a service is already CPU saturated or limited by a downstream system, cheaper threads will not raise throughput, and the real bottleneck still needs attention.
+</Callout>
+
+## Limits, myths, and honest caveats
+
+The first myth is that virtual threads make everything faster. They make blocking cheaper, which raises the concurrency ceiling of IO-bound code. They do not accelerate computation, reduce network latency, or improve a slow query. The second myth is that thread pools become obsolete everywhere. Pools for CPU-bound work, sized to the hardware, remain the right tool, and bounded executors remain a valid way to apply backpressure. What becomes obsolete is pooling as a defense against thread creation cost.
+
+The third caveat is memory. Each virtual thread stack, each request object, each buffer, and each in-flight operation consumes heap. A million concurrent requests is a million sets of request state, and the garbage collector will have opinions about that. Heap sizing, allocation rates, and pause behavior need attention at concurrency levels that were previously unreachable. In many services the practical limit will be set by memory or by downstream systems long before thread count matters, which is a healthier set of limits, but limits all the same.
+
+The fourth caveat is ecosystem readiness. Libraries that assume platform threads, that block in native code, that synchronize around IO, or that keep large per-thread state can behave poorly or pin carriers. The mainstream Java ecosystem has adapted quickly, since Loom was developed in the open over years, but long-tail dependencies deserve testing. A single library on the hot path that pins on every request can nullify the benefit, and the symptom, low throughput with idle CPUs, points at the scheduler until pinning diagnostics tell the real story.
+
+The fifth caveat concerns observability at scale. A thread dump with a hundred thousand virtual threads is not a document a human reads line by line. Tooling has evolved to summarize and group virtual threads, and JDK Flight Recorder can capture the information needed to understand where threads are parked. Teams should make sure their monitoring, logging context, and incident playbooks work at the new scale before they need them in anger. Cheap threads change operations as well as code.
+
+## Why Project Loom matters beyond throughput
+
+It is tempting to file virtual threads under performance, but their deeper significance is about programming model. For a decade, the price of scale in Java was a style of code that fragmented control flow and defeated ordinary debugging. That price was paid by every team, including the many whose services never needed extreme concurrency, because frameworks and libraries were designed for the asynchronous model and everyone inherited its complexity. Loom reprices the trade-off. The simple model scales far enough for a large fraction of real systems, and the specialized models can be reserved for the problems that truly need them.
+
+There is also a lesson in how the feature was delivered. Project Loom was developed over many years, with previews, feedback, and extensive rework of JDK internals, precisely because changing the meaning of a thread without breaking the ecosystem is hard. The result preserves the API that millions of programmers know while changing the implementation underneath. That conservatism at the surface and radicalism underneath is a pattern worth remembering whenever a platform evolves.
+
+For new services, the practical guidance is straightforward. Start with virtual threads for request handling and IO-bound tasks, structure concurrency with scopes, pass context with scoped values, bound access to scarce resources explicitly, and measure. For existing services, migrate where thread starvation is demonstrable, fix pinning and thread locals, and re-tune the limits that thread pools used to provide. In both cases, treat virtual threads as what they are: a removal of an old artificial ceiling, which exposes the real ceilings of CPU, memory, and downstream capacity, and lets straightforward code reach them.
+
+## Frequently asked questions
+
+### What is the difference between a virtual thread and a platform thread?
+
+A platform thread is backed one-to-one by an operating system thread, with a fixed native stack, and it holds that OS thread even while blocked. A virtual thread is managed by the Java runtime, runs on a carrier platform thread only while executing, and parks cheaply on the heap when it blocks. Both are instances of the same `Thread` class and run the same code.
+
+### Do virtual threads make my application faster?
+
+They raise the number of concurrent blocking tasks a process can handle, which increases throughput for IO-bound services that were limited by thread count. They do not speed up computation or individual IO operations. If a service is CPU-bound or limited by a database, virtual threads alone will not improve performance.
+
+### Should I pool virtual threads?
+
+No. Virtual threads are designed to be created per task and discarded. Pooling them reintroduces contention and hides backpressure without saving meaningful cost. If you need to limit concurrency, limit it explicitly with a semaphore or a bounded structure around the scarce resource instead.
+
+### What is pinning and why does it matter?
+
+Pinning happens when a virtual thread blocks while it cannot be unmounted from its carrier, historically when blocking inside a `synchronized` block or in native code. The carrier is held hostage for the duration, and enough pinned threads can exhaust the carrier pool and stall the application. Diagnostics in the JDK can trace pinning so the offending code can be fixed, often by using explicit locks.
+
+### How do virtual threads relate to structured concurrency?
+
+Virtual threads make threads cheap; structured concurrency makes large numbers of threads manageable. A structured scope forks sub-tasks, joins them before the scope exits, propagates errors, and cancels siblings according to a policy. Together they let a request fan out into many concurrent sub-tasks with clear lifetimes and reliable cleanup.
+
+### Which Java version do I need for virtual threads?
+
+Virtual threads became a permanent, supported feature in Java 21, after preview in earlier releases. Structured concurrency and scoped values have followed their own preview and incubation path in subsequent releases, so check the status of those companion APIs in the version you deploy.
+
+## Conclusion
+
+Java virtual threads work by separating the thread as a programming model from the thread as an operating system resource. The runtime schedules huge numbers of lightweight virtual threads onto a small pool of carriers, parking each one on the heap when it blocks and resuming it when it can proceed. Project Loom made this possible through continuation-like stack capture and a sweeping rework of blocking operations inside the JDK, so existing code benefits without being rewritten into callbacks. Structured concurrency and scoped values supply the discipline that massive thread counts require, and honest attention to pinning, thread locals, backpressure, and CPU-bound work supplies the rest.
+
+The result is a platform where the simple way to write a server, one thread per request with straightforward blocking code, is once again a scalable way to write a server. That does not end the need for asynchronous and reactive techniques where streaming and flow control are the real problem, and it does not repeal the limits of memory, CPU, or downstream systems. It does remove an artificial ceiling that distorted Java architecture for years. For most IO-bound services, that is a genuinely liberating change, and it is why Project Loom ranks among the most consequential additions to Java in its history.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the Java and programming ideas in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format Java and other source code cleanly before sharing or reviewing it.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model classes for your services.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample input while you build parsers and validators.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — shrink front-end assets that your Java services deliver to browsers.
+- [Code Diff Checker](https://meridianparagon.com/code-diff-checker) — compare two versions of a file to review changes during a migration.

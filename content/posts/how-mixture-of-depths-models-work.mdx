@@ -1,0 +1,163 @@
+import { Callout } from '@/components/Callout';
+
+## Not every token needs the full network
+
+Modern transformer language models have a quiet inefficiency built into their design. Every token in a sequence, whether it is a rare technical term that changes the meaning of a whole paragraph or a predictable comma, is pushed through every layer of the network. A model with dozens or hundreds of layers spends the same amount of computation on easy tokens as it does on hard ones. Human readers do not work this way. We skim predictable words, slow down for surprising ones, and allocate attention where the information is. Mixture-of-Depths models ask whether a neural network can learn to do something similar: decide, token by token and layer by layer, which tokens deserve full processing and which can skip ahead.
+
+The idea sounds simple, but it touches one of the deepest trade-offs in deep learning, the trade-off between compute, quality, and speed. Training and running large models is expensive, and much of that expense is repeated matrix multiplication applied uniformly to every position in a sequence. If a model could spend its budget where it matters most, it could either deliver the same quality for less compute or better quality for the same compute. That is the promise of Mixture-of-Depths, often shortened to MoD. Instead of mixing different expert networks for different tokens, as Mixture-of-Experts models do, MoD mixes different depths of processing. Some tokens travel through a layer and get transformed. Others bypass that layer entirely through the residual connection and save their computation for later.
+
+This article explains how Mixture-of-Depths models work from first principles. It starts with why uniform depth is wasteful, then explains the routing mechanism that decides which tokens enter each layer, including the crucial idea of a fixed capacity budget. It describes how training teaches the router to make good choices, how skipped tokens still carry information forward, and how MoD differs from Mixture-of-Experts, early exiting, and token pruning. It then covers measured benefits, failure modes, interactions with attention and the key-value cache during generation, and what the research suggests about where adaptive depth is heading. The goal is a clear mental model: MoD is not a trick for making models smaller, but a learned allocation of computation across tokens, closer to how attention itself allocates focus across positions.
+
+![Diagram of a transformer where a router sends selected tokens through each layer while other tokens skip ahead through residual connections](/images/how-mixture-of-depths-models-work.jpg)
+
+## The cost of treating every token the same
+
+To see why adaptive depth matters, consider what a transformer layer actually does. Each layer contains an attention block, which mixes information across token positions, and a feed-forward block, which transforms each position representation independently. In a standard model, every token passes through both blocks in every layer. The total compute therefore grows with the product of sequence length, number of layers, and the size of the matrices involved. Doubling the depth roughly doubles the cost for every token, no matter how trivial that token is.
+
+Yet tokens are not equally informative. In natural language, many tokens are highly predictable from context. Function words, common endings, repeated formatting, and boilerplate carry little surprise. Other tokens, such as a key noun, an unusual number, a negation, or the first word of a new idea, carry a great deal. Information theory gives this intuition a precise form through entropy: predictable tokens contain little new information. A model that spends equal compute on both kinds is, in an engineering sense, misallocating its budget. It over-processes the obvious and, because the budget is finite, under-processes the important.
+
+There is a second, subtler waste. Not every layer is equally useful for every token. Early layers tend to handle local syntax and token identity. Middle layers build semantic and factual associations. Later layers refine predictions and style. A token whose role is settled early may gain little from later transformations, while a token at the center of a complex reasoning step may need every layer available. Uniform depth ignores this variation. It assumes the right amount of processing is the same everywhere, which is convenient for hardware but unlikely to be optimal for language.
+
+Hardware convenience is exactly why uniform depth won for so long. Dense matrix multiplication on fixed shapes is what graphics processors do best. If every token flows through every layer, the computation forms large, regular matrices that saturate the hardware. The moment different tokens take different paths, shapes become irregular, scheduling becomes harder, and theoretical savings can evaporate in practice. Any adaptive-depth method must therefore solve two problems at once: learn a good allocation policy, and express that policy in a form that real hardware can execute efficiently. Mixture-of-Depths is notable because it addresses both, with a routing design that keeps shapes predictable.
+
+<Callout title='The one-sentence version' tone="green">
+Mixture-of-Depths models learn a router at each layer that selects a fixed-budget subset of tokens to process fully, while the remaining tokens skip that layer through the residual connection, so total compute is spent where the model predicts it will help most.
+</Callout>
+
+## Routing: choosing which tokens enter a layer
+
+The core mechanism is a router, a small learned component attached to a transformer layer. Before the layer processes the sequence, the router looks at each token representation and produces a score, often called a weight or priority, estimating how much that token would benefit from going through the layer. Tokens with the highest scores are selected, up to a predetermined capacity. Selected tokens pass through the attention and feed-forward blocks as usual. Unselected tokens bypass the blocks and continue along the residual stream unchanged, at least by that layer. At the next layer, a new router makes a fresh decision, so a token skipped in one layer can be selected in the next.
+
+The capacity is the heart of the design. Rather than letting the router decide freely how many tokens to process, which could collapse to processing everything or almost nothing, MoD fixes the fraction of tokens each layer may process. A capacity factor might allow, for example, half the tokens through a given layer. That fraction is chosen in advance, which means the total compute of the model is known before training begins and stays constant regardless of input. This predictability is a major practical advantage. Engineers can budget training cost, memory, and latency precisely, because the router chooses which tokens, never how many.
+
+Selection works by ranking. The router computes a scalar score for every token, typically by taking a dot product between the token representation and a learned router vector, then ranks tokens by that score and keeps the top fraction. This is sometimes described as top-k routing over tokens within a layer, where k is set by the capacity. It is worth contrasting with the more familiar Mixture-of-Experts routing, where each token chooses which expert networks to visit. In MoD the direction of choice is reversed: each layer chooses which tokens to admit. That reversal is what makes the compute budget exact, because the layer always admits the same number.
+
+The router score does double duty. In the original Mixture-of-Depths design from Google DeepMind researchers, the score not only ranks tokens but also scales the contribution of the layer output for selected tokens. A token that barely made the cut contributes its transformed representation with a smaller multiplier, while a token the router strongly favored contributes more fully. This weighting gives the router a smooth, differentiable influence on the output, which matters for training, as we will see shortly. It also lets the model express graded importance rather than a purely binary in-or-out decision, even though the compute saving itself is binary.
+
+Different layers can use different capacities. A designer might give early layers a generous budget, since basic processing helps every token, and later layers a tighter budget, since refinement matters most for selected positions. Or the schedule might be uniform for simplicity. Research on MoD has explored sampling strategies in which some layers process all tokens and others process a subset, effectively alternating full and selective layers. The general principle is that capacity is a dial for total compute: lower capacity means a cheaper, faster model, and the router job is to protect quality as that dial turns down.
+
+## What happens to a skipped token
+
+A skipped token is not deleted. This point is essential, because it separates MoD from token pruning methods that permanently remove positions from the sequence. In MoD, the token representation continues through the residual stream exactly as it was before the layer. Later layers still see it, attention in later layers can still read from it if it is selected there, and its final representation still contributes to predicting the next token. Skipping means the token does not get updated by that particular layer, nothing more.
+
+This works because the residual stream is an additive communication channel. Each layer reads the current representation and adds its contribution. If a layer adds nothing for a particular token, the information written by earlier layers remains intact. For predictable tokens, that earlier information is often sufficient. The model has already identified the token, placed it in context, and extracted what later predictions need. Additional layers would mostly polish a representation that is already good enough, and MoD learns to spend that polish elsewhere.
+
+There is, however, an important interaction with attention. When a token skips a layer, it does not participate in that layer attention computation in the usual way. Depending on the implementation, a skipped token may neither query other positions nor be available as a key and value for others in that layer, or it may still be visible to selected tokens while not being updated itself. Design choices here affect both quality and efficiency. If selected tokens can still attend to skipped ones, context is preserved and skipping is gentler. If attention is computed only among selected tokens, the savings are larger but information flow is more restricted. The original MoD work applied routing around the whole transformer block, and variants have explored routing around attention and feed-forward sub-blocks separately, since the two have different cost profiles and different sensitivity to skipping.
+
+Generation adds another wrinkle. During autoregressive decoding, tokens are produced one at a time, and each new token attends to a cache of keys and values from previous positions. If some previous tokens skipped certain layers, their cached entries for those layers may be absent or stale. Implementations must decide how to handle this so that decoding remains correct and fast. One appealing property of MoD is that a token that skips many layers also produces fewer cache entries, which can reduce memory and bandwidth during generation, both of which are real bottlenecks in serving large models. Managed carefully, adaptive depth can speed up inference in two ways at once: less computation per token and a smaller cache to read.
+
+## How the router learns
+
+A router that selects tokens at random would save compute but damage quality. The interesting question is how the router learns to select well. MoD trains end to end: the router parameters are updated by the same loss that trains the rest of the model, the prediction loss on the next token. If routing a token through a layer improves predictions, gradient descent tends to raise that token score in similar contexts. If processing a token wastes capacity that another token needed, the loss pushes in the opposite direction. Over training, the router and the layers co-adapt. Layers learn to make the most of the tokens they receive, and routers learn which tokens each layer can most help.
+
+The technical challenge is that top-k selection is discrete. A token is either in or out, and small changes to its score usually do not change the selection, so gradients through the selection step itself are uninformative. MoD solves this with the weighting trick mentioned earlier. The router score multiplies the layer output for selected tokens, creating a smooth path for gradients: increasing a selected token score increases its layer contribution, and the loss can reward or punish that change. This gives the router a learning signal even though admission itself is a hard threshold. It is an elegant compromise between discrete compute savings and differentiable training.
+
+Co-adaptation has a deeper consequence. In a standard transformer, every layer must handle every kind of token, which may force layers to be generalists. In an MoD model, a layer consistently receives the tokens its router judges most needy, and it can specialize in serving those. Early evidence suggests routers develop interpretable preferences. Tokens that are hard to predict, tokens at the starts of sentences or code blocks, and tokens carrying numbers or rare words are more likely to be selected in deeper layers, while predictable continuations are skipped more often. The model, in effect, learns an internal notion of where thinking is required, reminiscent of the way humans allocate effort, though the mechanism is purely statistical.
+
+Training stability deserves attention. Early in training, token representations are meaningless, so router scores are near random, and layers receive an arbitrary subset of tokens. As representations improve, routing improves, which improves representations further. This positive feedback loop generally works in practice, but it can also lock in early accidents, where a layer specializes for the tokens it happened to receive first. Auxiliary losses and careful initialization are sometimes used to keep routing balanced and prevent collapse, much as Mixture-of-Experts models need load-balancing losses to stop all tokens flocking to a few experts. In MoD the fixed capacity already prevents the worst collapse, since exactly the budgeted number of tokens is always processed, but the quality of which tokens are chosen still depends on healthy training dynamics.
+
+| Design choice | Options | Main trade-off |
+| --- | --- | --- |
+| Capacity per layer | High fraction versus low fraction of tokens | More compute and quality versus more savings |
+| Routing scope | Whole block, attention only, or feed-forward only | Larger savings versus more restricted information flow |
+| Router score use | Ranking only, or ranking plus output weighting | Simpler selection versus smoother gradient signal |
+| Capacity schedule | Same every layer, or varied by depth | Simplicity versus allocating budget where layers help most |
+| Skipped token visibility | Hidden from attention, or still readable by others | More speed versus better preserved context |
+
+## Mixture-of-Depths versus Mixture-of-Experts
+
+MoD is often confused with Mixture-of-Experts, or MoE, because both use routers and both aim to spend compute selectively. The difference is what varies. In MoE, every token passes through every layer, but at certain layers it is sent to a subset of specialized feed-forward networks called experts. Total parameters grow enormously because many experts exist, while compute per token stays moderate because only a few experts activate. MoE scales model capacity, the amount of knowledge stored in weights, without proportionally scaling compute.
+
+In MoD, the parameters stay the same, but the depth each token experiences varies. A token might pass through most layers while its neighbor passes through only a few. Total compute falls, or equivalently the model can be made deeper for the tokens that need depth while keeping the average cost fixed. MoD scales effective depth where it matters. The two ideas are complementary rather than competing, and researchers have combined them: a model can route tokens to experts within the layers they enter, while also deciding which layers each token enters at all. Combining them multiplies the design space and the engineering complexity, but the potential savings compound.
+
+A useful analogy is a hospital. Mixture-of-Experts is like having many specialist doctors and sending each patient to the few relevant ones. Mixture-of-Depths is like triage across stages of care: every patient is registered, but only those who need it go through every round of tests and treatment, while straightforward cases move through quickly. A real system wants both specialists and triage. A large model, arguably, wants both forms of selectivity as well.
+
+## MoD versus early exiting and token pruning
+
+Two older ideas also adapt computation, and comparing them clarifies what MoD adds. Early exiting lets a model stop processing a token, or an entire input, once a classifier or confidence measure says the answer is ready. It is natural for classification tasks with a single output. For language modeling, where every position must predict the next token and later positions depend on earlier representations, early exit is awkward: a token that exits early cannot be refined by later context, and decisions are usually based on confidence heuristics rather than a fixed compute budget.
+
+Token pruning, common in vision transformers, removes tokens judged unimportant so later layers process a shorter sequence. Pruning saves compute but discards information permanently, and in language the discarded token might matter for a prediction many positions later. MoD skipping is softer. The token remains in the sequence, keeps its representation, and can re-enter processing at any later layer. The router decision is revisited at every layer rather than made once. This reversibility is a significant quality advantage, especially for long contexts where importance is hard to judge early.
+
+There is also a family of methods that adapt compute by input difficulty at a coarse level, such as using a smaller model for easy requests and a larger model for hard ones. MoD operates at a much finer grain, inside a single model, token by token and layer by layer. Fine-grained allocation can capture variation within a single document, where one paragraph is boilerplate and the next contains the crucial argument. Coarse routing between models cannot see that structure. The price of fine grain is implementation complexity, which is why MoD is a research architecture first and a product feature second, at least for now.
+
+<Callout title='Skipping is not deleting' tone="amber">
+A token that skips a layer in a Mixture-of-Depths model keeps its representation in the residual stream and can be selected again by later layers. This reversibility separates MoD from token pruning and makes its compute savings gentler on quality.
+</Callout>
+
+## What the evidence shows
+
+The original Mixture-of-Depths paper, published by researchers at Google DeepMind in 2024, trained transformer language models with routing around layers and compared them with dense baselines at matched compute. The headline finding was that MoD models reached comparable or better quality while using substantially less computation during training, or equivalently reached a target quality faster in wall-clock terms when the implementation exploited the reduced work. Reported speedups depended on capacity settings and model scale, with post-training inference gains also demonstrated by applying routing decisions to speed up generation.
+
+Just as important as the headline numbers is the pattern of results. Quality degraded gracefully as capacity decreased, rather than falling off a cliff, which suggests the router really was identifying tokens that needed processing. At moderate capacities, the quality cost of skipping was small relative to the compute saved. The authors also showed that MoD could be applied in a variant where a dense model was given extra depth for selected tokens, improving quality at fixed average compute, which is the other side of the same coin: spend the saved budget on more depth for hard tokens instead of banking the savings.
+
+Subsequent work has explored refinements. Some variants route only around the feed-forward block, which dominates compute at large scale, while keeping attention dense for better information flow. Others learn per-layer capacities, use auxiliary prediction losses to train routers, or combine MoD with MoE and with speculative decoding at serving time. Independent replications and open implementations have generally confirmed the core effect while also highlighting implementation sensitivity: on real hardware, gathering selected tokens into dense matrices and scattering results back has overhead, and the realized speedup is smaller than the theoretical FLOP reduction unless kernels are carefully written.
+
+Skepticism is warranted on scale. Most published MoD results are at research scale, far smaller than frontier models, and it is not yet public knowledge how the technique behaves at the largest scales or over very long training runs. Routing quality might improve with scale, because representations become richer and importance easier to judge, or the overheads might grow. The honest summary is that MoD is a validated idea with promising economics and open questions at the frontier, which is exactly the status of many techniques that later became standard.
+
+## Failure modes and limits
+
+The first limit is router error. The router must predict, from a token current representation, whether processing it in this layer will help future predictions. That is a hard prediction, and mistakes are asymmetric. Skipping a token that needed processing can corrupt its representation for every later prediction that attends to it. Processing a token that did not need it merely wastes budget. Because capacity is fixed, every false admission also causes a false rejection somewhere else. Router quality therefore caps the benefit, and improving router features, perhaps by giving the router a wider view of context, is an active research direction.
+
+The second limit is hardware efficiency. Selecting a subset of tokens creates gather and scatter operations, irregular memory access, and smaller matrices. On accelerators optimized for large dense operations, these overheads eat into savings, especially at small batch sizes or short sequences where matrices are already small. The fixed-capacity design helps, because matrix shapes are known in advance and kernels can be specialized, but MoD will probably always realize less than its theoretical FLOP savings. Engineers evaluating MoD must benchmark end-to-end latency and throughput, not just count operations.
+
+The third limit concerns rare but critical tokens. A negation, a decimal point, or a single changed digit can flip meaning while looking statistically ordinary. If routers systematically under-select such tokens in deep layers, quality on tasks that hinge on them, such as arithmetic, code correctness, and careful reading comprehension, could suffer in ways average loss does not reveal. Evaluation of MoD models should therefore include targeted tests, not only perplexity and standard benchmarks. Adaptive compute must prove it does not save money by neglecting exactly the tokens where correctness lives.
+
+The fourth limit is interaction with other efficiency techniques. Quantization, speculative decoding, sparse attention, and MoE all compete for the same engineering budget and interact in complicated ways. A serving stack already optimized around dense layers and a full key-value cache may need substantial rework to exploit MoD. There is also a training-systems cost: distributed training must shard routed computation across devices, and uneven token selection can create load imbalance if capacities are enforced per device rather than globally. None of these problems is fatal, but together they explain why adoption lags behind the elegance of the idea.
+
+Finally, there is a conceptual limit. MoD allocates depth, but depth is only one axis of computation. Some problems need more width, more attention span, more retrieval, or more sequential reasoning steps at generation time, none of which skipping layers provides. MoD makes a given architecture cheaper or deeper where it counts. It does not by itself make a model reason longer, know more, or plan better. It belongs in the efficiency toolkit, alongside better data and better architectures, not as a replacement for them.
+
+## Why adaptive depth matters beyond saving money
+
+It is tempting to file MoD under cost optimization and move on, but the idea has deeper significance. Compute is the binding constraint on modern artificial intelligence. Every efficiency gain can be converted into larger models, more training data, longer contexts, or lower prices, all of which expand what the technology can do. A technique that recovers a meaningful fraction of wasted compute across the industry is, in effect, a free increase in the total intelligence budget. That is why researchers pursue adaptive computation so persistently despite its engineering difficulty.
+
+MoD also offers a window into model internals. Router decisions reveal which tokens the model treats as demanding at each depth, and those patterns can be studied like attention maps. If routers consistently send certain constructions deep into the network, that tells us where the model does its hard work. Interpretability researchers can use routing as a signal of internal difficulty, and safety researchers might one day use unusual routing patterns as a diagnostic for confusing or adversarial inputs. A mechanism built for efficiency doubles as an instrument for understanding.
+
+There is a biological echo as well. Brains are spectacularly energy-efficient compared with artificial networks, and part of that efficiency comes from sparse, event-driven activity: most neurons are quiet most of the time, and effort concentrates where signals are surprising. MoD is not a model of the brain, and the analogy should not be pushed far, but the shared principle is real. Uniform, dense computation is simple and wasteful. Selective computation is harder to engineer and closer to how intelligent systems, natural and artificial, actually manage limited resources.
+
+For builders deciding whether to care today, the practical guidance is measured. If you train your own models at scale, MoD and its relatives deserve experiments, because the savings compound across every training run and every served token. If you consume models through an API, MoD matters indirectly, as one of the techniques that will make future models faster and cheaper at a given quality. Either way, the direction of travel is clear: the era of spending identical compute on every token is ending, and learned allocation of depth is one of the leading candidates to replace it.
+
+<Callout title='Budget first, routing second' tone="blue">
+The defining choice in Mixture-of-Depths is the fixed capacity budget. The router decides which tokens deserve processing, never how many, so total compute stays predictable for training plans, hardware scheduling, and serving latency.
+</Callout>
+
+## Frequently asked questions
+
+### What is a Mixture-of-Depths model in simple terms?
+
+It is a transformer in which each layer has a learned router that selects a fixed fraction of tokens to process fully, while the other tokens skip that layer through the residual connection. The model learns to spend its computation on the tokens that need it most, instead of processing every token identically in every layer.
+
+### How is Mixture-of-Depths different from Mixture-of-Experts?
+
+Mixture-of-Experts varies which specialized feed-forward networks a token visits, scaling the number of parameters while keeping compute per token moderate. Mixture-of-Depths varies how many layers a token passes through, keeping parameters fixed while reducing or reallocating compute. The two techniques address different bottlenecks and can be combined in one model.
+
+### Does skipping a layer delete a token from the sequence?
+
+No. A skipped token keeps its current representation in the residual stream, remains visible to later processing, and can be selected again by the router of any later layer. Skipping only means that one layer does not update that token, which is much gentler than pruning the token away entirely.
+
+### How does the router learn which tokens to select?
+
+The router is trained end to end with the normal language modeling loss. Its score ranks tokens for admission and also scales the layer output contribution of admitted tokens, which provides a smooth gradient signal. Tokens whose processing improves predictions tend to receive higher scores in similar contexts over time.
+
+### How much compute can Mixture-of-Depths save?
+
+Published research reports meaningful reductions in training compute at comparable quality, with exact figures depending on capacity settings, model scale, and implementation quality. Realized speedups on hardware are smaller than theoretical operation counts because selecting and gathering tokens adds overhead, so end-to-end benchmarks matter more than FLOP arithmetic.
+
+### Is Mixture-of-Depths used in production models today?
+
+The technique is established in research and available in open implementations, and adaptive-depth ideas influence several efficiency efforts. Whether specific frontier production models use MoD internally is generally not public. Its clearest current role is as a validated direction for making large models cheaper and faster at a given quality.
+
+## Conclusion
+
+Mixture-of-Depths models work by replacing a rigid rule, every token through every layer, with a learned allocation. A router at each layer scores tokens by predicted need, admits a fixed-budget subset for full processing, and lets the rest travel the residual stream unchanged until a later layer may claim them. The fixed capacity keeps total compute predictable and hardware shapes regular, the score weighting lets the router learn from the ordinary training loss, and the reversibility of skipping protects information that pruning would destroy. Compared with Mixture-of-Experts, which scales parameters, MoD scales effective depth where depth is useful, and the two combine naturally.
+
+The mature view balances promise with engineering reality. Evidence shows quality can be preserved while compute falls, and that routers learn sensible notions of token difficulty, but realized speedups depend on kernels, router mistakes can neglect critical tokens, and behavior at frontier scale remains partly unproven in public. None of that diminishes the central insight. Intelligence, artificial or otherwise, is partly the art of deciding where to think hard and where to skim. Mixture-of-Depths teaches a transformer to make that decision for itself, token by token and layer by layer, and that is why it deserves a place in any serious account of how modern models work.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the artificial intelligence and writing ideas in this article:
+
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long research papers and articles into clear summaries.
+- [Grammar Checker](https://meridianparagon.com/grammar-checker) — polish the writing in your artificial intelligence explainers and documentation.
+- [Paraphrasing Tool](https://meridianparagon.com/paraphrasing-tool) — rephrase technical passages while keeping the original meaning intact.
+- [Plagiarism Checker](https://meridianparagon.com/plagiarism-checker) — verify that your published content is original before sharing it.
+- [Hashtag Generator](https://meridianparagon.com/hashtag-generator) — find relevant tags when you share your articles on social platforms.
