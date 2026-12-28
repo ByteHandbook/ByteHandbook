@@ -1,0 +1,167 @@
+import { Callout } from '@/components/Callout';
+
+## Memory is no longer equally close to every core
+
+Open the specification sheet of a modern server and you will see numbers that sound simple: two sockets, sixty-four cores, a terabyte of memory. The natural mental picture is a pool of processors on one side and a pool of memory on the other, with every core able to reach every byte at the same speed. That picture was roughly true for the small machines of earlier decades, and it is quietly false for almost every large machine sold today. In a contemporary multi-socket server, and increasingly even inside a single large processor package, memory is physically divided into neighborhoods. Each neighborhood belongs to a group of cores, and reaching memory in your own neighborhood is measurably faster than reaching memory across the machine. This design is called NUMA, short for Non-Uniform Memory Access, and understanding it explains a whole class of mysterious performance problems: the database that runs slower after a memory upgrade, the virtual machine that stutters only when the host is busy, the benchmark that improves when you use fewer cores, and the application that gets faster when you pin it to half the machine.
+
+NUMA is not an exotic feature for supercomputers. It is the default shape of mainstream server hardware, workstation hardware, and many cloud instances. The operating system knows about it, the processor hardware enforces it, and well-tuned software cooperates with it, while software that ignores it can lose twenty, forty, or in bad cases several hundred percent of its potential performance without any single line of code being wrong. This article explains where NUMA came from, what a NUMA node actually contains, why local and remote memory differ in both latency and bandwidth, how cache coherence is maintained across nodes, and how operating systems, databases, virtual machines, containers, and high-performance computing programs are expected to behave on such hardware. We will also cover the practical tools for inspecting a machine's topology, the policies that decide where memory is allocated, and the tuning mistakes that turn a fast server into a slow one. By the end, the phrase "the cost of distance" should feel concrete: nanoseconds, gigabytes per second, and scheduling decisions you can measure and control.
+
+![A multi-socket server board with four glowing processor nodes, each linked by bright short paths to its nearby local memory and by longer dim arcs to distant remote memory](/images/how-numa-architecture-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+In a NUMA machine, memory is attached to specific processor groups called nodes; a core reaches its own node's memory quickly and reaches another node's memory more slowly across an interconnect, so where data lives and where threads run must be decided together.
+</Callout>
+
+## From uniform memory to a wall
+
+The older design, called UMA or Uniform Memory Access, placed all memory behind a shared memory controller, often in a separate chipset component, and every processor reached that controller over a shared bus. For one, two, or four cores, this worked beautifully. The bus was wide enough, the controller was fast enough, and programmers could treat memory as a single flat space with one predictable access time. The problem was scaling. As core counts rose, every additional core added its memory traffic to the same shared path. The bus became a traffic jam, the controller became a bottleneck, and adding processors stopped adding performance because they spent their time waiting for memory rather than computing. Engineers sometimes call this the memory wall: processors got faster much more quickly than the path to memory improved.
+
+The industry's answer was to move the memory controller onto the processor itself and give each processor its own directly attached memory. AMD took this step prominently with its Opteron line in the early 2000s, and Intel followed with its Nehalem generation later in the decade, replacing the old front-side bus design. Suddenly a two-socket machine was not one computer with a shared memory pool; it was two closely cooperating computers, each with its own memory, connected by high-speed links. The total memory bandwidth of the machine roughly doubled, because two controllers could work in parallel, and latency to local memory fell because the path was short and dedicated. The price of that improvement was non-uniformity. Memory attached to the other socket was still fully accessible — any core could read or write any address in the machine — but the trip took longer and shared a narrower road.
+
+This trade is the heart of NUMA, and it is worth stating plainly because it confuses people: NUMA does not restrict what memory a program can use. The address space remains single and shared. Every pointer works everywhere. What changes is only the cost of access depending on distance. That is precisely why NUMA problems are so sneaky. Programs remain correct. Nothing crashes. Results are right. Only speed changes, sometimes dramatically, and only under load, when the interconnect and the remote controllers saturate. A design that broke correctness would force programmers to pay attention; a design that merely taxes performance lets the tax go unnoticed for years.
+
+## Anatomy of a NUMA node
+
+A NUMA node is the unit of locality: a set of processor cores together with the memory that is directly attached to them, plus the memory controller or controllers that serve that memory, and the interconnect links that connect the node to the rest of the system. On a classic two-socket server, each socket is one node, with its own cores, its own memory slots, and its own controller. On larger machines with four or eight sockets, each socket is again typically a node, and the interconnect forms a topology — sometimes every node connects directly to every other, sometimes some pairs must hop through an intermediate node, adding another step of latency.
+
+Modern processors have blurred the socket boundary. A single large package may contain several chiplets or core complexes, each with its own memory channels, and firmware may expose one physical socket as multiple NUMA nodes, often called Nodes Per Socket. AMD's EPYC processors are the best-known example, offering configurations where a socket appears as one, two, or four nodes depending on how the memory channels are interleaved. Intel's recent server parts similarly offer sub-NUMA clustering modes that divide a socket into two or more locality domains. The reason is the same as always: inside a big package, distance still exists. A core on one side of the die reaching memory channels on the other side pays more than a core reaching nearby channels, and exposing that truth to the operating system lets software place threads and data intelligently instead of pretending the socket is uniform.
+
+Each node also contains the machinery of cache coherence. Cores have private caches, usually a shared last-level cache per socket or per core complex, and the hardware must guarantee that when one core writes a value, other cores reading that address see the new value rather than a stale cached copy. Across nodes, this requires a coherence protocol that tracks which node holds which cache lines and in what state. Modern designs use directory-based protocols, where a directory records the state of lines, so that a request can be directed to the node that actually holds the data instead of broadcasting to everyone. This machinery is invisible to software most of the time, but its traffic rides the same interconnect as remote memory accesses, which is why sharing writable data across nodes is especially expensive: every write can trigger coherence messages that bounce ownership of a cache line back and forth between sockets. That phenomenon, sometimes called cache-line ping-pong, can make a shared counter or lock far slower than the raw memory latency numbers would suggest.
+
+## The interconnect: roads between neighborhoods
+
+Nodes communicate over dedicated point-to-point links: Intel's Ultra Path Interconnect on recent Xeon platforms, AMD's Infinity Fabric on EPYC platforms, and various proprietary fabrics on other architectures, including the mesh and ring fabrics inside a single package. These links carry three kinds of traffic: remote memory reads and writes, cache-coherence messages, and input-output traffic such as data moving between a network card attached to one node and memory attached to another. The links are fast by historical standards — tens of gigabytes per second per link — but they are still narrower and slower than the local path from a core to its own memory controller, which aggregates many memory channels in parallel.
+
+Two numbers describe the penalty of distance. The first is latency: how long a single load takes when the data is not in cache. A local access on a modern server might complete in roughly eighty to one hundred nanoseconds, while a remote access to a neighboring node might take one hundred thirty to one hundred eighty nanoseconds, and a two-hop access on a large machine can exceed two hundred. These are representative ranges rather than guarantees, since exact figures vary by platform, memory speed, and firmware settings, but the ratio is the point: remote latency is commonly one and a half to two times local latency. The second number is bandwidth: how much data can stream per second. Local memory bandwidth on a well-populated socket can reach several hundred gigabytes per second with many DDR5 channels, while the interconnect bandwidth available for remote traffic is a fraction of that, and it must be shared among all the cores generating remote requests.
+
+| Access kind | Typical latency | Typical bandwidth character | Main limiting factor |
+| --- | --- | --- | --- |
+| L1 or L2 cache hit | A few cycles | Extremely high | Core pipeline |
+| Last-level cache hit | Tens of cycles | Very high | Shared cache capacity |
+| Local node memory | Roughly 80 to 100 ns | Hundreds of GB/s per socket | Memory channels on that node |
+| Remote node, one hop | Roughly 130 to 180 ns | Shared interconnect speed | Link width and contention |
+| Remote node, two hops | Often above 200 ns | Lower still | Extra forwarding step |
+| Memory on another machine | Microseconds and up | Network speed | Network interface and protocol |
+
+Latency and bandwidth hurt different workloads. A pointer-chasing program — walking a linked list, traversing a graph, probing a hash table — issues dependent loads, where each address depends on the previous value, so it feels latency directly and cannot hide it. A streaming program — scanning arrays, copying buffers, training models — can issue many independent loads and feels bandwidth instead. Remote memory punishes both, but through different mechanisms, which is why two applications on the same misconfigured machine can degrade by very different amounts. It also explains why benchmarks that fit in cache show no NUMA effect at all: if the working set lives in cache, main memory distance barely matters, and the problem only appears when data grows beyond cache size, exactly when production data replaces test data.
+
+## How the operating system sees the machine
+
+Firmware describes the topology to the operating system through standardized tables, and the kernel builds an internal map of nodes, the cores in each node, the memory in each node, and the relative distance between nodes. Linux exposes this map in a friendly form: the lscpu command prints node assignments, the numactl hardware display lists nodes with their memory sizes and a distance matrix, and the sysfs filesystem contains per-node details. The distance matrix uses a normalized scale where local access is ten and remote values are larger numbers, such as twenty or thirty, expressing relative cost rather than nanoseconds. Schedulers and allocators use these distances to prefer nearby placements.
+
+The default allocation policy on Linux is called first-touch: a page of physical memory is allocated on the node of the thread that first writes to it, not the node of the thread that reserved the virtual address space. This detail surprises many programmers. Allocating a large array in the main thread and then filling it from worker threads spread across sockets will, if the main thread touches every page during initialization, place all the memory on the main thread's node, forcing every other worker into remote access for the life of the program. The correct pattern is parallel initialization: each worker touches the portion of the data it will later process, so pages land on the nodes where they will be used. Many high-performance libraries do exactly this, and many mysterious slowdowns trace back to a single-threaded initialization loop followed by a parallel compute phase.
+
+Beyond first-touch, the kernel offers explicit memory policies. An interleaved policy distributes pages round-robin across nodes, which sacrifices locality in exchange for spreading bandwidth demand evenly; this is useful for large shared datasets accessed uniformly by all cores, where concentrating the data on one node would overload that node's controller. A preferred or bind policy forces allocation onto specified nodes, which is what you want when a process is pinned to one node and must never spill. The numactl tool applies these policies to a program at launch, and the libnuma library exposes them to programs directly. Modern kernels also include automatic NUMA balancing, which periodically scans page tables, detects pages being accessed heavily from a remote node, and migrates either the pages toward the threads or the threads toward the pages. It helps long-running, unpinned workloads, but it adds scanning overhead and page-fault costs, and latency-sensitive services often disable it in favor of explicit pinning.
+
+```bash
+# Inspect the topology of the machine
+lscpu | grep -i numa
+numactl --hardware
+
+# Run a program confined to node 0, memory included
+numactl --cpunodebind=0 --membind=0 ./my_program
+
+# Spread a shared dataset across all nodes instead
+numactl --interleave=all ./my_program
+```
+
+<Callout title="First-touch is a placement decision" tone="orange">
+On Linux, memory lands on the node of the thread that first writes each page. Initializing data from one thread and computing on it from many threads quietly makes most accesses remote. Initialize in parallel, with the same thread layout you will compute with.
+</Callout>
+
+## Scheduling threads near their data
+
+Memory placement is only half of the problem; thread placement is the other half. A thread whose data sits on node zero but which the scheduler migrates to node one has just converted all of its accesses into remote ones, and it has also left its warm caches behind. Operating system schedulers are NUMA-aware to a degree: they try to keep threads on the node where their memory resides and to wake sleeping threads near the data they were using. But the scheduler balances many goals — load balancing, fairness, power management — and under pressure it will move threads. For serious performance work, the standard practice is to pin threads to specific cores or nodes, using CPU affinity, so that placement becomes a decision the application controls rather than a guess the scheduler revises.
+
+Pinning is a commitment with trade-offs. A pinned thread cannot flee a busy core, so if external load lands on that core, the thread suffers while other cores idle. Pinning also interacts with simultaneous multithreading, where two hardware threads share one physical core's execution resources; placing two compute-heavy threads on sibling hardware threads of the same core can halve their speed, a locality problem at an even smaller scale. Good placement therefore considers the whole hierarchy: hardware thread, core, core complex, node, socket. Tools such as taskset, the affinity interfaces in threading libraries, and the topology-aware placement options in OpenMP runtimes exist to express these choices. The OpenMP environment, for example, lets you request that threads be spread across sockets or packed close together, and that binding is sticky, which combined with parallel first-touch initialization is the classic recipe for scalable shared-memory programs.
+
+There is also a subtle interaction between pinning and memory capacity. Each node has a fixed amount of memory. If a pinned process needs more memory than its node holds, allocation either fails, spills to remote nodes, or triggers reclaim, depending on policy. This is why balanced hardware configuration matters: populating memory slots unevenly across sockets creates nodes with different capacities and bandwidths, and firmware interleaving settings can hide or expose that imbalance. A server with all its memory modules installed on one socket is a NUMA machine where half the cores have no local memory at all, and no software tuning can fully rescue it. Checking that memory is populated symmetrically, with the same number of modules per channel per socket, is a basic but frequently skipped step in performance investigations.
+
+## What this means for databases and large services
+
+Database engines were among the first mainstream programs forced to take NUMA seriously, because they manage huge buffer pools and run many threads for years at a time. A buffer pool allocated and first-touched by a single startup thread ends up concentrated on one node, after which every query thread on other nodes pays remote latency for every page it reads, and the one memory controller serving the pool becomes a bandwidth chokepoint. Mature database systems respond in several ways: they interleave the buffer pool across nodes to spread bandwidth, they partition internal structures per node, they use per-node free lists and latches to reduce cross-node coherence traffic, and they provide configuration options to pin instances to nodes. Some deployments run one database instance per node, each with its own data shard, treating the big server as several smaller machines that happen to share a chassis — an admission that locality boundaries are real enough to architect around.
+
+The same pattern appears in other large services. In-memory caches, search engines, message brokers, and language runtimes with large heaps all face the question of where their memory physically resides. A Java virtual machine, for instance, can be told to use NUMA-aware allocation so that young-generation spaces and survivor regions are distributed with locality in mind, and garbage collectors that compact objects must be careful not to migrate data away from the threads that use it. The general lesson repeats: any long-lived, memory-heavy, multithreaded program either cooperates with the topology or pays a tax that grows with core count. The tax is worst exactly when the machine is busiest, because interconnect contention rises with load, so a service can look healthy in staging with light traffic and degrade sharply at production peak.
+
+## Virtualization, containers, and the cloud
+
+Virtualization adds a layer of indirection that can either preserve or destroy locality. A hypervisor that schedules a virtual machine's virtual CPUs across sockets while the guest's memory sits on one node creates a permanently remote workload inside the guest, and the guest operating system cannot see the real topology to fix it. Good practice is to align virtual machines with node boundaries: size a virtual machine to fit within one node when possible, pin its virtual CPUs to that node's cores, allocate its memory from that node, and expose a virtual NUMA topology to the guest when the virtual machine must span nodes, so the guest kernel can apply its own first-touch and scheduling logic. Cloud providers expose some of this through instance choices: instances with dedicated cores, placement options, and in some cases explicit NUMA information, while burstable or heavily oversubscribed instances hide topology entirely, which is one reason performance can vary between nominally identical cloud machines.
+
+Containers face the same issue in a different costume. A container limited to a certain number of CPUs by quota may still float across all sockets, with its memory allocated wherever its threads happened to touch it first. Kubernetes offers topology manager policies that align CPU and memory allocation to the same node for pods that request exclusive resources, precisely because high-performance workloads — telecommunications functions, trading systems, media processing — cannot tolerate accidental remote access. The broader principle is that resource management must be topology-aware: counting cores and gigabytes is not enough when cores and gigabytes have locations. Any orchestration layer that treats the machine as a bag of identical resources will eventually place a workload in a way that looks fine on paper and runs badly in practice.
+
+## High-performance computing and accelerators
+
+High-performance computing took NUMA seriously from the beginning, because scientific codes are often bandwidth-bound and run at scales where a twenty percent loss is measured in days of machine time. The standard pattern is one process per node or per socket, with threads inside the process pinned to that node's cores, data decomposed so each process owns the portion it computes on, and communication between processes handled explicitly through message passing even within the same machine. That last choice surprises newcomers: why send messages between processes on the same computer when they could share memory? Because explicit communication makes data movement visible and schedulable, while shared memory across nodes hides movement inside ordinary-looking loads and stores. The hybrid model — message passing between nodes, threads within a node — remains the backbone of large simulations for exactly this reason.
+
+Accelerators add another locality domain. A graphics processor attached to one node's input-output complex can reach that node's memory more cheaply than the other node's, and data transfers between host memory and device memory are fastest when the host buffer lives on the node the device is attached to. Multi-GPU servers therefore have a topology of GPUs, network cards, storage controllers, and memory nodes, and frameworks that place work well must consider all of it. The same applies to high-speed networking: a network interface card delivers packets into memory, and if that memory is remote from the cores that will process the packets, every packet pays the distance tax twice. This is why network tuning guides insist on aligning interrupt handling, receive queues, application threads, and buffers on the same node as the network card. Locality, in the end, is not only about processors and memory; it is about every device that produces or consumes data.
+
+| Workload type | NUMA sensitivity | Practical response |
+| --- | --- | --- |
+| Pointer-chasing analytics | High, latency bound | Pin threads, first-touch in parallel |
+| Streaming numeric codes | High, bandwidth bound | One process per node, decompose data |
+| Database with large buffer pool | High | Interleave pool or shard per node |
+| Virtual machine spanning sockets | High if misaligned | Align vCPUs and memory, expose vNUMA |
+| Small single-threaded tools | Low | Default policy is fine |
+| Cache-resident benchmarks | Low until data grows | Test with production-sized data |
+
+## Measuring instead of guessing
+
+Because NUMA effects hide inside ordinary-looking slowdowns, measurement tools matter. On Linux, the numastat command reports per-node allocation statistics, including how many pages were allocated on a node other than the one intended, which is often the first clue that memory is spilling. Performance counters can count local versus remote memory accesses directly: processor events distinguish loads served by local memory from loads served by remote memory, and tools such as perf can report the ratio for a running program. A healthy pinned workload should show the overwhelming majority of accesses as local. A workload showing a third or more remote is either unpinned, badly initialized, or genuinely sharing data across nodes, and each cause has a different remedy.
+
+Synthetic benchmarks help calibrate expectations for a specific machine. Memory latency tools walk pointer chains pinned to each node to measure local and remote latency, and bandwidth tools stream arrays from each node to measure achievable throughput. Running such a calibration once per hardware type gives the team concrete numbers to reason with, instead of folklore. It also catches configuration errors: a machine where remote latency is barely worse than local may have firmware interleaving hiding the topology, while a machine where one node shows half the bandwidth of the others probably has unbalanced memory population. In both cases the fix is in firmware or hardware, not in application code, and finding that out early saves weeks of misdirected optimization.
+
+```bash
+# Where did pages actually land?
+numastat -p $(pgrep -f my_program)
+
+# Ratio of local to remote accesses, sampled with perf
+perf stat -e node-loads,node-load-misses ./my_program
+```
+
+<Callout title="Measure the remote ratio" tone="green">
+Before tuning anything, measure what fraction of memory accesses are remote. If the ratio is small, NUMA is not your problem and you should look elsewhere. If it is large, fix placement first; micro-optimizations cannot outrun a bad topology decision.
+</Callout>
+
+## Common mistakes and how to avoid them
+
+The most common mistake is assuming that more threads always help. A program that scales beautifully to the cores of one node may slow down when threads spill onto the second node while the data remains on the first, because the new threads add interconnect traffic and coherence pressure without adding local bandwidth. Testing scaling across the node boundary, and being willing to run two independent instances — one per node — instead of one instance across both, is often the single biggest performance decision available. The second mistake is single-threaded initialization followed by parallel computation, already discussed, which is easy to fix once recognized and invisible until measured. The third is interleaving everything by default: interleaving spreads bandwidth but guarantees that a large share of accesses are remote, which is right for uniformly shared data and wrong for data with natural owners.
+
+Further mistakes involve the platform rather than the program. Firmware settings that interleave memory across sockets can present a falsely uniform machine to the operating system, removing its ability to place anything intelligently; such settings made sense for some legacy workloads but should be a deliberate choice, not an accident. Sub-NUMA clustering modes similarly change the topology the kernel sees, and changing them without retesting placement can shift performance in either direction. In virtualized environments, resizing a virtual machine across a node boundary without exposing virtual NUMA, or migrating a virtual machine to a host with a different topology, can degrade a workload that nobody changed. Finally, there is the mistake of tuning for a benchmark that fits in cache or on one node and then deploying against data ten times larger; NUMA behavior must be validated at production scale, with production data sizes and production concurrency.
+
+A practical checklist follows from all of this. Know your topology: how many nodes, how many cores and how much memory per node, and how devices attach. Decide an ownership model for your data: partitioned per node, interleaved, or replicated. Initialize memory with the threads that will use it. Pin threads when performance matters, and align virtual machines and containers to node boundaries. Measure the remote access ratio before and after changes. Revisit the decisions when hardware, firmware settings, or data sizes change, because a placement that was right for last year's machine may be wrong for this year's. None of these steps requires exotic expertise; they require treating location as a first-class property of data and computation, which is the whole lesson NUMA teaches.
+
+## Frequently asked questions
+
+### Is NUMA only a concern on multi-socket servers?
+
+No. Large single-socket processors are often divided into multiple NUMA nodes internally, through chiplet designs or sub-NUMA clustering, and cloud instances can span nodes invisibly. Any machine with many cores and many memory channels probably has locality domains worth knowing about, even if it has one physical socket.
+
+### Does NUMA ever make programs incorrect, or only slower?
+
+Only slower. The address space is fully shared and coherent; every core can access every byte with correct results. The penalty is latency, bandwidth, and coherence traffic. That correctness guarantee is why NUMA problems hide: nothing breaks, performance simply degrades, often only under load or with large data.
+
+### Should I always pin my application to a single node?
+
+Not always. If the workload needs more cores or memory than one node provides, it must span nodes, and the goal becomes partitioning data so each node mostly touches its own portion. Pinning to one node is ideal when the workload fits, and running one instance per node is a common pattern for services that shard naturally.
+
+### What is the difference between interleaving and first-touch?
+
+First-touch places each page on the node of the thread that first writes it, favoring locality when data has owners. Interleaving distributes pages round-robin across nodes, favoring aggregate bandwidth for data accessed uniformly by everyone. Interleaving guarantees many remote accesses; first-touch can concentrate bandwidth demand. The right choice depends on the access pattern.
+
+### How can I tell whether NUMA is hurting my program?
+
+Check where pages landed with numastat, and measure the local versus remote access ratio with performance counters. A large remote share, scaling that reverses at the node boundary, or improvement when confined to one node with numactl are all strong signs. Confirm with a production-sized dataset, since small tests may fit in cache and hide the effect.
+
+## Conclusion
+
+NUMA architecture exists because the uniform-memory machine could not scale: shared buses and shared controllers turned every additional core into additional contention. Moving memory controllers onto processors and giving each processor group its own memory restored bandwidth and lowered local latency, at the cost of making distance matter. A NUMA node — cores, controllers, local memory, and interconnect links — is the unit of that distance, and remote access typically costs one and a half to two times the latency of local access while sharing a narrower interconnect for bandwidth and coherence traffic. Operating systems expose the topology and offer first-touch allocation, explicit memory policies, automatic balancing, and affinity controls, but they cannot infer which data belongs to which threads; that knowledge lives in the application. Databases, virtual machines, containers, scientific codes, and accelerator workloads all succeed on NUMA hardware by the same principle: decide where data lives and where threads run as one decision, initialize memory in parallel, align resources to node boundaries, and measure the remote access ratio to verify the result. Treat location as a property of every byte and every thread, and the cost of distance becomes a manageable engineering parameter instead of a mysterious tax.
+
+## Free tools to try
+
+These free tools from MeridianParagon are useful companions when you are sizing memory, checking speeds, and converting the numbers that topology work produces:
+
+- [Data Size Converter](https://meridianparagon.com/data-size-converter) — convert between bytes, kilobytes, megabytes, gigabytes, and larger units for capacity planning.
+- [Speed Test](https://meridianparagon.com/speed-test) — measure your connection speed when comparing network and memory throughput figures.
+- [Number Base Converter](https://meridianparagon.com/number-base-converter) — convert values between decimal, binary, octal, and hexadecimal.
+- [Binary Hex Text Converter](https://meridianparagon.com/binary-hex-text-converter) — translate between binary, hexadecimal, and plain text representations.
+- [Unicode ASCII Converter](https://meridianparagon.com/unicode-ascii-converter) — convert characters between Unicode code points and ASCII values.

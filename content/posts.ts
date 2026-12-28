@@ -1,3 +1,13 @@
+import HowNumaArchitectureWorks from './posts/how-numa-architecture-works.mdx';
+import HowDeepSeaCablesAreRepaired from './posts/how-deep-sea-cables-are-repaired.mdx';
+import HowBestOfNSamplingWorks from './posts/how-best-of-n-sampling-works.mdx';
+import HowVolumetricCaptureWorks from './posts/how-volumetric-capture-works.mdx';
+import HowCssNestingWorks from './posts/how-css-nesting-works.mdx';
+import HowDnsRebindingAttacksWork from './posts/how-dns-rebinding-attacks-work.mdx';
+import HowFenwickTreesWork from './posts/how-fenwick-trees-work.mdx';
+import HowAutomatedBusesNavigateCities from './posts/how-automated-buses-navigate-cities.mdx';
+import HowGoGenericsWork from './posts/how-go-generics-work.mdx';
+import HowTreeOfThoughtsPromptingWorks from './posts/how-tree-of-thoughts-prompting-works.mdx';
 import HowCacheCoherenceProtocolsWork from './posts/how-cache-coherence-protocols-work.mdx';
 import HowUnderwaterCommunicationWorks from './posts/how-underwater-communication-works.mdx';
 import HowProcessRewardModelsWork from './posts/how-process-reward-models-work.mdx';
@@ -319,6 +329,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-numa-architecture-works',
+    tags: ['numa','computer architecture','memory','servers'],
+    title: 'How NUMA Architecture Works: Local Memory, Remote Memory, and the Cost of Distance',
+    description: 'Why memory attached to another socket is slower, how operating systems place threads and pages, and how to design software that respects NUMA distance instead of fighting it.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-numa-architecture-works.jpg', popular: 90, Content: HowNumaArchitectureWorks,
+  },
+  {
+    slug: 'how-deep-sea-cables-are-repaired',
+    tags: ['submarine cables','internet','fiber optics','repair ships'],
+    title: 'How Deep-Sea Cables Are Repaired: Grapnels, Splices, and Ships That Fix the Internet',
+    description: 'How crews locate a fault thousands of meters down, grapple a cable to the surface, splice in fresh fiber, and restore the links that carry almost all intercontinental traffic.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-deep-sea-cables-are-repaired.jpg', popular: 90, Content: HowDeepSeaCablesAreRepaired,
+  },
+  {
+    slug: 'how-best-of-n-sampling-works',
+    tags: ['best-of-n','llm inference','reward models','sampling'],
+    title: 'How Best-of-N Sampling Works: Generating Many Answers and Keeping the Best',
+    description: 'Generate several candidate answers, score them with a reward model or verifier, and keep the winner: the inference-time trade-off between compute, diversity, and quality.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-best-of-n-sampling-works.jpg', popular: 90, Content: HowBestOfNSamplingWorks,
+  },
+  {
+    slug: 'how-volumetric-capture-works',
+    tags: ['volumetric capture','3d scanning','holograms','cameras'],
+    title: 'How Volumetric Capture Works: Turning Real People Into 3D Holograms',
+    description: 'Camera rigs, depth sensing, reconstruction, and compression: how studios record a real performance as a three-dimensional object you can walk around.',
+    category: 'Technology', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-volumetric-capture-works.jpg', popular: 90, Content: HowVolumetricCaptureWorks,
+  },
+  {
+    slug: 'how-css-nesting-works',
+    tags: ['css nesting','css','web development','stylesheets'],
+    title: 'How CSS Nesting Works: Native Nested Rules Without a Preprocessor',
+    description: 'Native CSS nesting brings preprocessor-style structure to the browser: the ampersand selector, specificity rules, at-rules inside rules, and when nesting helps or hurts.',
+    category: 'Web Development', date: '2026-12-28', readTime: 35, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-nesting-works.jpg', popular: 90, Content: HowCssNestingWorks,
+  },
+  {
+    slug: 'how-dns-rebinding-attacks-work',
+    tags: ['dns rebinding','cybersecurity','ssrf','browsers'],
+    title: 'How DNS Rebinding Attacks Work: When a Public Name Points at Your Private Network',
+    description: 'A domain that first resolves to the attacker, then to your router: how DNS rebinding bypasses the same-origin policy and how browsers, resolvers, and devices defend against it.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 32, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dns-rebinding-attacks-work.jpg', popular: 90, Content: HowDnsRebindingAttacksWork,
+  },
+  {
+    slug: 'how-fenwick-trees-work',
+    tags: ['fenwick tree','data structures','prefix sums','algorithms'],
+    title: 'How Fenwick Trees Work: Prefix Sums in Logarithmic Time With One Array',
+    description: 'One array, one clever index trick: how Fenwick trees answer prefix-sum queries and point updates in logarithmic time, and how they compare with segment trees.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-fenwick-trees-work.jpg', popular: 90, Content: HowFenwickTreesWork,
+  },
+  {
+    slug: 'how-automated-buses-navigate-cities',
+    tags: ['automated buses','self-driving','lidar','public transit'],
+    title: 'How Automated Buses Navigate Cities: Sensors, Maps, and Cautious Driving',
+    description: 'Lidar, cameras, HD maps, and safety operators: how automated buses perceive busy streets, plan cautious paths, and handle the edge cases of urban transit.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-buses-navigate-cities.jpg', popular: 90, Content: HowAutomatedBusesNavigateCities,
+  },
+  {
+    slug: 'how-go-generics-work',
+    tags: ['go','generics','type parameters','programming languages'],
+    title: 'How Go Generics Work: Type Parameters Without Losing Simplicity',
+    description: 'Type parameters, constraints, and type inference in Go: how generics removed a generation of boilerplate while keeping compile times fast and the language small.',
+    category: 'Programming', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-go-generics-work.jpg', popular: 90, Content: HowGoGenericsWork,
+  },
+  {
+    slug: 'how-tree-of-thoughts-prompting-works',
+    tags: ['tree of thoughts','prompting','reasoning','llm'],
+    title: 'How Tree-of-Thoughts Prompting Works: Searching Over Reasoning Paths',
+    description: 'Instead of one chain of reasoning, explore a tree: generating, evaluating, and pruning candidate thoughts so language models can plan, backtrack, and solve harder problems.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-tree-of-thoughts-prompting-works.jpg', popular: 90, Content: HowTreeOfThoughtsPromptingWorks,
+  },
   {
     slug: 'how-cache-coherence-protocols-work',
     tags: ['cache coherence','mesi','multicore','cpu'],
