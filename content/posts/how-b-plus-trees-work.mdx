@@ -1,0 +1,155 @@
+import { Callout } from '@/components/Callout';
+
+## The quiet structure under almost every query
+
+Every time you look up an account by email, fetch an order by its id, or ask a database for the fifty most recent posts, something has to find a handful of rows hidden inside what may be billions of others. It has to do that in milliseconds, on storage that is thousands of times slower than RAM, while other users insert and delete rows at the same moment. The data structure that makes this routine is more than fifty years old, and it sits underneath PostgreSQL, MySQL, SQLite, SQL Server, Oracle, MongoDB, and nearly every other database you have ever used. It is the B+ tree.
+
+The B+ tree is not glamorous. It does not trend on social media, and its name sounds like a grade you would rather not bring home. But it is arguably the most successful data structure in the history of computing, because it was designed around a brutally practical insight: the expensive thing in a database is not comparing keys, it is fetching data from storage. This guide explains how B+ trees work from first principles — why their shape is so wide and shallow, how searches, insertions, and deletions keep them balanced, how real engines build clustered and secondary indexes out of them, and where the design strains under modern workloads.
+
+![A glowing B+ tree with internal nodes branching down to a linked row of leaf pages above database cylinders](/images/how-b-plus-trees-work.jpg)
+
+## Why databases needed a different kind of tree
+
+To see why the B+ tree looks the way it does, start with the structure every computer science student learns first: the binary search tree. Each node holds one key, smaller keys go left, larger keys go right, and a balanced tree over a billion keys is only about thirty levels deep. In memory, thirty comparisons is nothing. On disk, it is a disaster, because each level of the tree is likely to live in a different place on the storage device, and every hop can mean a separate read. Thirty random reads to find one row, at perhaps a tenth of a millisecond each on a fast SSD and ten milliseconds each on a spinning disk, turns a lookup into something a user can feel.
+
+The mismatch is about granularity. Storage devices do not hand over individual bytes; they move data in blocks. A database reads and writes fixed-size pages, commonly 4 KB, 8 KB, or 16 KB. If a page is going to be fetched anyway, a smart structure packs as many useful keys into that page as possible, so that one read eliminates a huge fraction of the search space. That is the founding idea of the B-tree family, introduced by Rudolf Bayer and Edward McCreight at Boeing in 1970 and published in 1972: make each node a full page, fill it with hundreds of sorted keys, and give every key a pointer to a child page. The tree becomes extremely wide and extremely shallow.
+
+The arithmetic is startling. Suppose each internal page holds 200 keys and therefore 201 child pointers — the branching factor, or fanout, is about 200. A tree of height two (a root plus leaves) can already address 200 leaf pages. Height three addresses 40,000 leaves. Height four addresses 8 million leaves, and if each leaf holds 200 rows, that is 1.6 billion rows reachable in four page reads. In practice the top levels of the tree are almost always cached in memory, so a lookup in a billion-row table often costs one or two actual storage reads. Compare that with thirty for a binary tree, and you see why B-trees conquered the database world within a decade of their invention.
+
+<Callout title="The one idea behind the whole design" tone="green">
+  Storage moves in pages, so the B+ tree makes each node exactly one page and fills it with as many keys as fit. A huge fanout means a tiny height, and a tiny height means a lookup costs only a handful of page reads no matter how large the table grows.
+</Callout>
+
+## Anatomy of a B+ tree
+
+A B+ tree has two kinds of nodes, and the difference between them is the "plus" in the name. **Internal nodes** contain only separator keys and pointers to child pages. They store no row data at all; their entire job is routing. A separator key acts as a signpost: keys smaller than it live in the subtree to its left, keys greater than or equal to it live in the subtree to its right. **Leaf nodes** contain the actual entries — the indexed key together with either the full row or a pointer to it — kept in sorted order. Every key in the tree appears in a leaf, and the leaves are chained together with next-page pointers, forming a sorted linked list that runs through the entire dataset.
+
+This separation buys three things. First, because internal nodes carry no payload, they can hold more separator keys, which raises the fanout and lowers the height. Second, because all data lives at the same depth, every lookup travels the same number of levels; there are no lucky shallow rows and unlucky deep ones, so performance is predictable. Third, the linked leaves make range scans trivial: find the leaf where the range starts, then walk the chain, reading pages in order, until the range ends. Sequential page reads are the cheapest thing storage can do, and the B+ tree turns "all orders from March" into exactly that.
+
+The classic B-tree, by contrast, stores data in internal nodes too, and a search can stop early when it finds the key partway down. That sounds like an advantage, but in practice it wastes space in internal pages, complicates deletion, and breaks the clean leaf chain that range queries depend on. Real database engines almost universally chose the plus variant. When engineers say "B-tree index" in conversation, they almost always mean a B+ tree.
+
+A few rules keep the structure valid. Every node except the root must be at least half full, which guarantees the tree cannot degenerate into a sparse, tall mess and bounds the wasted space. All leaves sit at the same depth, which is what "balanced" means here — not approximately, but exactly. Keys within a node are sorted, and the separator keys in a parent correctly bound the key ranges of its children. The maximum number of children a node can have is sometimes called the order of the tree, though in real engines the order is not a fixed number; it falls out of the page size and the key size. Short keys mean more keys per page, higher fanout, and a shorter tree, which is one reason database designers nag you about narrow primary keys.
+
+## Searching: a walk down the signposts
+
+A point lookup is a guided descent. Start at the root page. Binary-search its separator keys to find which child subtree could contain your key, follow that pointer, and repeat until you reach a leaf. Then binary-search within the leaf. Because each page is sorted, the in-page search is a binary search over a few hundred entries — a handful of comparisons in memory, essentially free next to the cost of fetching the page.
+
+Consider a small example. The root holds separators 100 and 200, pointing to three subtrees: keys below 100, keys from 100 to 199, and keys from 200 upward. To find key 147, you compare against the separators, choose the middle child, and descend. That internal page might hold separators 120, 140, and 160; 147 falls between 140 and 160, so you follow the third pointer to a leaf, where 147 either exists or provably does not. Two or three page reads, and the question is settled — not just for this toy tree, but, with one extra level, for a table with billions of rows.
+
+The table below shows how height grows with table size under typical assumptions: 8 KB pages, roughly 200 entries per leaf, and a fanout of about 200. The exact numbers vary with key length and page size, but the shape of the growth is the point — height increases so slowly that it barely matters.
+
+| Rows in table | Leaf pages | Tree height | Page reads per lookup |
+| --- | --- | --- | --- |
+| 40,000 | 200 | 2 | 2 |
+| 8 million | 40,000 | 3 | 3 |
+| 1.6 billion | 8 million | 4 | 4 |
+| 320 billion | 1.6 billion | 5 | 5 |
+
+Two practical details make lookups even cheaper than the table suggests. The root and the upper internal levels are tiny compared with the leaves — in a four-level tree over a billion rows, everything above the leaves is a few tens of megabytes — so they live permanently in the buffer pool, the database cache of pages in RAM. A lookup then reads only the leaf from storage, and often not even that, if the leaf is cached too. This is why a well-tuned database can answer indexed lookups in well under a millisecond: most of the tree is already in memory, and the descent is just pointer chasing through cached pages.
+
+## Insertions and the art of splitting
+
+Inserting a key starts like a search: descend to the leaf where the key belongs, then slot it into sorted position, shifting later entries within the page. If the leaf has room, you are done, and the operation cost one page write. The interesting case is a full leaf. The engine splits it into two pages, moving roughly half the entries to a new sibling, links the new page into the leaf chain, and inserts a new separator key into the parent pointing at the new page. If the parent is also full, it splits too, and the split can propagate all the way to the root. When the root splits, a new root is created above it, and the tree grows by one level — the only way its height ever increases, and it increases everywhere at once, preserving the all-leaves-at-one-depth guarantee.
+
+Splits sound expensive, but they are rare and amortized. A leaf that just split is half full, so it takes about a hundred more insertions into that key range before it splits again. Spread across all the cheap insertions, the average cost stays tiny, and the half-full minimum is exactly what the balance rules promise. This is also why bulk loading a B+ tree is done differently from inserting row by row: when building an index over existing data, engines sort all the keys first and then pack leaves bottom-up to a chosen fill factor, often leaving a little free space in each page so future inserts do not split immediately.
+
+The pattern of insertions matters enormously. Inserting keys in increasing order — an auto-incrementing id, a timestamp — always appends to the rightmost leaf. That page stays hot in cache, splits cleanly, and the pages left behind are nearly full, so storage is used efficiently. Inserting random keys, such as version 4 UUIDs, scatters writes across the whole tree: every insert touches a different leaf, most of which must be read from storage first, pages end up about 69 percent full on average (a classic result for random insertion into splitting pages), and the working set of dirty pages explodes. This is the mechanical reason behind the common advice to prefer sequential or time-ordered identifiers as clustered primary keys. It is not superstition; it is page physics.
+
+<Callout title="Why random UUID primary keys hurt" tone="orange">
+  A random key lands in a random leaf, so nearly every insert forces a page read, a page write, and eventually a split somewhere in the middle of the tree. Sequential keys append to one hot page instead. Same tree, same code, wildly different cost — the key order decides.
+</Callout>
+
+## Deletions, borrowing, and merging
+
+Deletion mirrors insertion. Remove the entry from its leaf, and if the leaf is still at least half full, stop. If it drops below half, the engine first tries to borrow entries from a sibling leaf, rebalancing the two pages and updating the separator in the parent. If the siblings are also near the minimum, the two pages merge into one, the separator disappears from the parent, and the parent may itself underflow, propagating upward. If the root ends up with a single child, that child becomes the new root and the tree shrinks by a level.
+
+In practice, many engines are lazier than the textbook. PostgreSQL, for example, does not immediately merge pages when rows are deleted; dead space is reclaimed by vacuuming, and index pages are recycled more conservatively, because aggressive merging under concurrent transactions creates contention and complexity. InnoDB similarly marks records deleted and purges them later. The textbook rules describe the invariants that keep the tree shallow; production engines add machinery for concurrency and crash recovery on top, and sometimes trade a little space efficiency for much better behavior under load. The important mental model survives: deletions cannot unbalance the tree, and a table that shrinks does eventually give its pages back.
+
+## Range scans: where the leaf chain pays off
+
+Point lookups are only half the story. Databases constantly ask ordered questions: orders between two dates, users whose names start with a prefix, the ten highest scores, events after a given timestamp in time order. The B+ tree answers all of these with the same move — descend once to the leaf where the range begins, then follow the leaf chain, collecting entries until the range ends. The cost is proportional to the number of matching rows, not the size of the table, and the pages are read sequentially, which storage hardware and operating system readahead both love.
+
+Sorted order also makes several query operations almost free. An ORDER BY on the indexed column needs no separate sort step, because walking the leaves already produces rows in order; a query asking for the first fifty can stop after fifty instead of sorting a million. A MIN or MAX is a descent to the leftmost or rightmost leaf. A composite index on last name then first name serves lookups on last name alone, on both together, and ranges on last name with ordering by first name — but not a lookup on first name alone, because the signposts are organized by last name first. That leftmost-prefix rule, which every SQL developer eventually memorizes, is just the physical layout of the tree showing through the query language.
+
+Prefix searches on text work the same way. Looking for names starting with "Smi" is a range from "Smi" up to but not including "Smj", so an ordinary B+ tree handles it as a range scan. What a B+ tree cannot do is find a substring in the middle of a value or search on a column that is not the leading key — those need different structures, such as trigram or full-text indexes, which is why databases offer several index types but default to this one.
+
+## Clustered and secondary indexes in real engines
+
+So far the leaf has held "the key plus something". What that something is divides database engines into two great families. In a **clustered index**, the leaf holds the entire row. The table itself is the B+ tree, sorted by its primary key. MySQL with InnoDB and SQL Server work this way, as does SQLite for tables declared WITHOUT ROWID. A primary-key lookup descends once and finds the row in the leaf. A secondary index — say, on email — is a separate B+ tree whose leaves hold the email plus the primary key value, so using it means descending the secondary tree, then descending the clustered tree to fetch the row. That second descent is why covering indexes matter: if the secondary index also includes every column the query needs, the engine never makes the second trip.
+
+In a **heap** design, used by PostgreSQL, the table is an unordered pile of pages, and every index is a B+ tree whose leaves hold the key plus a physical pointer to the row location. All indexes are equal citizens, and updating a row can leave the new version in a different place, which interacts with PostgreSQL's multiversion concurrency control. The trade-off is familiar: clustered designs make primary-key access and primary-key range scans superb, and secondary lookups pay a double descent; heap designs treat every access path the same and make some updates cheaper, at the cost of an extra hop for everything.
+
+Either way, the B+ tree is doing the same job, and the design choices you make as a developer — key width, key order, which columns to include — are really choices about page layout. A wide primary key is copied into every secondary index in a clustered design, inflating all of them. A composite index ordered for your most common query pattern turns an expensive sort into a leaf walk. Understanding the tree turns index design from folklore into engineering.
+
+## Pages, fanout, and the buffer pool
+
+Several knobs determine how well a B+ tree performs, and all of them trace back to pages. **Page size** is the first: PostgreSQL uses 8 KB, InnoDB defaults to 16 KB, SQLite defaults to 4 KB. Larger pages hold more keys, raise the fanout, and make sequential scans more efficient, but they also mean more bytes moved for a single-row update and more contention when many transactions touch the same page. **Fill factor** controls how full pages are packed during index builds; leaving headroom delays splits for insert-heavy tables at the cost of a bigger index. **Key compression** attacks the same problem from the other side: separator keys in internal pages share long common prefixes, and techniques such as prefix truncation store only enough of each separator to route correctly, squeezing more signposts into every internal page.
+
+Above all of this sits the buffer pool, and its interaction with the tree explains a classic performance cliff. As long as the frequently touched leaves fit in memory, lookups are CPU-bound and fast. Once the working set outgrows RAM — especially with random access patterns, where every lookup wants a different leaf — each query starts paying storage latency, and throughput can fall by an order of magnitude even though nothing about the queries changed. This is why database tuning so often comes down to memory sizing and access-pattern discipline: the tree is shallow, but its leaves are numerous, and only the cached ones are cheap.
+
+## Concurrency: many hands in one tree
+
+A textbook B+ tree assumes one operation at a time. A production database may run thousands of transactions concurrently, all descending the same tree, splitting pages while other transactions are reading them. The standard technique is latch crabbing, also called lock coupling: a transaction latches a child page before releasing its parent, hand over hand, so the path it is walking cannot be restructured underneath it. For reads, shared latches suffice; for inserts that might split, the engine holds write latches on pages that could be affected, releasing ancestors as soon as it knows a child has room and no split will propagate up.
+
+Modern engines refine this with B-link trees, a variant from the early 1980s that adds right-sibling pointers and high keys to every node. With those, a search that arrives at a page in the middle of a split can follow the sibling link to the correct page instead of restarting, which lets the engine release latches earlier and hold fewer of them at once. PostgreSQL's B-tree implementation is based on this design. Layered on top are the transaction mechanisms — row locks, multiversion snapshots, write-ahead logging for crash recovery — that make the tree safe to modify in place. When you hear that a database index is "just a B+ tree", remember that the just conceals decades of concurrency and recovery engineering wrapped around a beautifully simple core.
+
+## B+ trees versus the alternatives
+
+The B+ tree is the default, not the only option, and comparing it with its rivals clarifies what it is for. A **hash index** maps keys to buckets through a hash function and answers exact-match lookups in roughly one page read, but it destroys ordering, so ranges, prefixes, sorting, and min-max queries are impossible. A **log-structured merge tree**, used by RocksDB, Cassandra, and LevelDB, buffers writes in memory and merges sorted runs in the background, turning random writes into sequential ones; it sustains far higher write throughput than a B+ tree at the cost of read amplification and more complex space management. A **radix tree** or trie shares key prefixes explicitly and excels at in-memory prefix search. Skip lists, used in some in-memory stores, offer similar guarantees with simpler concurrent implementations but no page-friendly layout.
+
+| Structure | Point lookup | Range scan | Ordered output | Write pattern | Typical home |
+| --- | --- | --- | --- | --- | --- |
+| B+ tree | A few page reads | Excellent, leaf chain | Yes, free | In-place page updates | PostgreSQL, MySQL, SQLite |
+| Hash index | About one page read | Not supported | No | In-place bucket updates | Equality-only lookups |
+| LSM tree | Several runs to check | Good, with merging | Yes | Sequential, buffered | RocksDB, Cassandra |
+| Radix tree | Key-length steps | Good for prefixes | Yes | In-place, pointer-heavy | In-memory indexes, routing |
+
+The pattern is that each rival wins by giving something up. The B+ tree gives up the least: it is good at point lookups, ranges, ordering, and updates simultaneously, degrades gracefully, and keeps its promises under concurrency. For a general-purpose database that must answer queries nobody predicted when the schema was designed, that versatility is exactly what you want, which is why the default index type in nearly every relational engine is this one.
+
+## Where B+ trees struggle, and how to help them
+
+Knowing the mechanics tells you where the pain will be. Random-key inserts into a clustered tree cause scattered page writes and mediocre page fill, as discussed; time-ordered identifiers such as UUIDv7 or ULIDs keep the uniqueness of UUIDs while restoring append-like locality. Wide keys bloat every index that copies them; narrow surrogate keys keep fanout high. Indexes on low-cardinality columns, such as a boolean flag, rarely help, because a range covering half the table is cheaper as a sequential scan than as millions of leaf entries followed by row fetches. And every additional index taxes every insert and update, since each one is another tree to maintain — the write cost of an index is paid forever, while its read benefit only counts when queries actually use it.
+
+There is also a subtler failure mode: page splits and free space fragmentation over time. A tree that has endured years of updates may hold pages far below their original fill, inflating the index and the buffer pool footprint. Periodic index rebuilds, or the online reindexing features modern engines provide, repack the leaves. None of this is a flaw in the design so much as the physics of maintaining a sorted structure in place; the same in-place updates that make reads so direct are what scatter free space around.
+
+<Callout title="Designing with the tree in mind" tone="blue">
+  Prefer narrow, ever-increasing primary keys, order composite index columns by how your queries filter and sort, include the columns your hot queries select so the index covers them, and delete indexes nobody uses. Each rule is really a statement about pages, fanout, and leaf walks.
+</Callout>
+
+## Frequently asked questions
+
+### What is the difference between a B-tree and a B+ tree?
+
+In a B-tree, keys and their data can live in internal nodes, and a search may finish partway down the tree. In a B+ tree, internal nodes hold only separator keys for routing, all data lives in the leaves, and the leaves are linked in sorted order. The B+ variant packs more separators per page, gives every lookup the same depth, and makes range scans a simple walk along the leaf chain, which is why real databases use it.
+
+### Why are B+ trees so shallow compared with binary search trees?
+
+Because each node is a full storage page holding hundreds of keys instead of one. A binary tree doubles its capacity with each level, while a B+ tree multiplies its capacity by the fanout — often around two hundred — with each level. Four levels of a B+ tree can therefore address billions of rows, where a binary tree would need about thirty levels and thirty potential page reads.
+
+### How many page reads does a typical index lookup take?
+
+Usually one or two from storage, even in a huge table. The root and upper internal pages are small enough to stay permanently in the buffer pool, so the descent through them is just memory accesses. Only the leaf page may need to be fetched, and frequently it is cached as well. A secondary index lookup in a clustered design adds a second descent to fetch the row, unless the index covers the query.
+
+### Do B+ trees work well for range queries and sorting?
+
+They are arguably the best general-purpose structure for both. A range query descends once to the first matching leaf and then follows the linked leaves in order, reading pages sequentially. Sorting by the indexed column is free, because the leaf chain is already sorted, and queries that take only the first few rows can stop early instead of sorting the whole result.
+
+### When should I choose something other than a B+ tree index?
+
+Choose a hash index only for pure equality lookups where ordering never matters. Choose an LSM-based store when write throughput dominates and reads can tolerate checking several sorted runs. Choose full-text, trigram, or spatial indexes when queries search inside values or over geometry rather than by key order. For everything else — the mixed, unpredictable workload of a typical application — the B+ tree remains the right default.
+
+## Conclusion
+
+The B+ tree endures because it was designed around the true cost model of storage. By making each node a page, packing it with separator keys, keeping every leaf at the same depth, and chaining the leaves into a sorted list, it turns the fundamental database operations — find this row, give me that range, show me the first fifty in order — into a short descent and a sequential walk. Splits and merges keep it balanced under constant change, latch coupling and B-link pointers let thousands of transactions share it safely, and the buffer pool keeps its upper levels in memory so most lookups barely touch storage at all.
+
+Once you see the tree, a great deal of database folklore becomes mechanics. Sequential keys append to a hot page; random keys scatter writes. Composite indexes obey the leftmost-prefix rule because signposts are ordered. Covering indexes save a second descent. Index bloat is pages drifting below their fill. None of it is magic, and all of it follows from a fifty-year-old structure that fits the hardware so well that every generation of database builders has kept it. The next time a query returns in a millisecond from a billion-row table, you will know what did the work: a wide, shallow, beautifully balanced tree.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with the database ideas in this guide:
+
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format and tidy SQL queries so joins, filters, and index hints are easy to read.
+- [JSON Schema Generator](https://meridianparagon.com/json-schema-generator) — infer a JSON Schema from sample data when designing document columns and payloads.
+- [JSONPath Tester](https://meridianparagon.com/jsonpath-tester) — test JSONPath expressions against sample JSON before using them in queries.
+- [CSV to Excel](https://meridianparagon.com/csv-to-excel) — turn database CSV exports into spreadsheets you can sort, filter, and chart.
+- [Excel to CSV](https://meridianparagon.com/excel-to-csv) — extract clean CSV from spreadsheets, ready to load into a database table.

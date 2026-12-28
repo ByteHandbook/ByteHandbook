@@ -1,0 +1,163 @@
+import { Callout } from '@/components/Callout';
+
+## The pyramid of doom that Swift concurrency replaced
+
+Every experienced Apple-platform developer knows the shape of the old code. A network request takes a completion handler. Inside that handler, you parse the response and start a second request, with another handler nested inside the first. Inside that one, you hop to the main queue to update the interface, handling an error branch at every level, capturing self weakly in every closure, and hoping that whoever maintains the code next can still follow the order in which things actually happen. Grand Central Dispatch made the mechanics of concurrency accessible, and operation queues added dependencies and cancellation, but neither solved the deeper problem: asynchronous code written with callbacks does not look like the sequence of steps it represents. Control flow hides inside closures, errors travel through optional parameters, cancellation is an afterthought, and shared mutable state is protected, if at all, by conventions and locks that the compiler cannot check. The result was a generation of apps plagued by data races, deadlocks, forgotten completion handlers, and bugs that appeared only under load, on a particular device, once a week.
+
+Swift concurrency, introduced in Swift 5.5 in 2021 and refined through Swift 6, is Apple's answer to that entire class of problems. It is not a single feature but a coherent model built from a few interlocking ideas: async and await for writing asynchronous code that reads top to bottom, structured concurrency for giving concurrent work a lifetime and a hierarchy, actors for protecting shared mutable state without manual locks, and the Sendable protocol for letting the compiler verify that values crossing concurrency boundaries are safe to share. Underneath, a cooperative thread pool executes the work efficiently without spawning a thread per task. This article explains how each piece works, why the design choices were made, where the sharp edges remain, and how to think about concurrent Swift code so that the compiler becomes a partner in correctness rather than an obstacle. The free MeridianParagon tools linked at the end help with the JSON, code formatting, and pattern-matching chores that surround everyday Swift development.
+
+![Illustration of an orange swift bird trailing glowing parallel streams of light that pause at suspension points, pass through translucent actor spheres guarding data cores, and merge into orderly task lanes](/images/how-swift-concurrency-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Swift concurrency lets you write asynchronous code that reads like ordinary sequential code, organizes concurrent work into a structured hierarchy of tasks with automatic cancellation, and protects shared mutable state with actors, so the compiler can prove at build time that whole categories of data races cannot happen.
+</Callout>
+
+## Async and await: suspension instead of blocking
+
+The foundation is the async function. Marking a function async declares that it may suspend: at certain points it can pause its execution, give up its thread, and resume later, possibly on a different thread, when the thing it was waiting for is ready. The await keyword marks each potential suspension point, which is a deliberate design decision. In Swift, you can see exactly where control may leave your function, because every call that might suspend is visibly marked. That visibility matters enormously for reasoning about state, because anything could have changed while your function was suspended: other tasks may have run, properties may have been mutated, the user may have navigated away. Languages that hide suspension points make code look simpler while making its behavior harder to predict; Swift chose honesty over illusion.
+
+```swift
+func loadProfile(for userID: String) async throws -> Profile {
+    let data = try await network.fetch(path: "/users/\(userID)")
+    let profile = try decoder.decode(Profile.self, from: data)
+    let avatar = try await network.fetchImage(profile.avatarURL)
+    return Profile(details: profile, avatar: avatar)
+}
+```
+
+Read that function and you know the story: fetch, decode, fetch the avatar, return. Errors propagate with ordinary throws, so there is one error path instead of a pyramid of optional error parameters. When the first await suspends, the thread is released back to the cooperative pool to run other work; no thread sits blocked waiting for the network. This is the crucial economic difference from the old model. Blocking a thread wastes a scarce resource, and creating more threads to compensate causes memory bloat and scheduling overhead, a failure mode Apple calls thread explosion. Suspension is cheap: the function's local state is preserved in a heap-allocated continuation, and thousands of suspended tasks can wait on the network while a handful of threads do the actual work. The async function is, in effect, a state machine the compiler generates for you, with await points as the states.
+
+It is worth being precise about what await does not do. It does not make code parallel. An async function runs its steps in order, suspending at each await, and a single task executes one thing at a time. Parallelism comes from creating multiple tasks. Nor does await guarantee a thread switch; if the awaited work completes immediately, execution may continue on the same thread without ever yielding. The guarantee is about correctness and resource use, not about which thread runs what. That separation, between the logical flow of your program and the physical threads executing it, is what allows the runtime to schedule work efficiently while your code stays readable.
+
+## Tasks: the unit of concurrent work
+
+A task is Swift's unit of asynchronous execution, roughly analogous to a lightweight thread but far cheaper and, crucially, structured. When you write `Task { ... }` you create an unstructured task that inherits context such as priority and actor isolation from where it is created. When you use async let or a task group, you create child tasks that are bound to a parent scope. The distinction between structured and unstructured is the heart of the model, borrowed from decades of research on structured programming: just as structured control flow replaced goto with loops and functions that have clear entry and exit, structured concurrency replaces fire-and-forget threads with tasks whose lifetimes nest inside the scope that created them.
+
+```swift
+func loadDashboard() async throws -> Dashboard {
+    async let profile = loadProfile(for: currentUserID)
+    async let notifications = fetchNotifications()
+    async let recommendations = fetchRecommendations()
+    return try await Dashboard(
+        profile: profile,
+        notifications: notifications,
+        recommendations: recommendations
+    )
+}
+```
+
+Here three child tasks start immediately and run concurrently, yet the function cannot return until all three finish, because awaiting their results is part of the scope. If one throws, the others are cancelled automatically. If the parent task is cancelled, the cancellation propagates to every child. There is no way to leak a child task that outlives its parent and touches state that no longer exists, which was a perennial source of crashes and retain cycles in callback-based code. The hierarchy also gives the runtime a tree to reason about: priorities propagate down, cancellation propagates down, and task-local values, a kind of scoped context similar to thread-local storage but correct under suspension, flow through the tree.
+
+Task groups generalize async let for dynamic numbers of children. You add tasks in a loop, then collect results as they complete, either in completion order through the group's async sequence or by gathering them into an array. A throwing task group propagates the first error and cancels the remaining children, which is exactly the semantics you want for fan-out work such as downloading a batch of images or querying several services. The discipline required is real: you must consume the group's results, and the group scope waits for every child before exiting, even cancelled ones. That waiting is a feature. It means when a function returns, you know its concurrent work is genuinely finished, not merely abandoned, so resources are released and invariants hold.
+
+<Callout title="Structured means the scope owns the work" tone="blue">
+If a task is created with async let or inside a task group, its parent scope guarantees three things: the child finishes before the scope exits, cancellation of the parent cancels the child, and errors from the child surface in the parent. Unstructured Task creation gives up those guarantees, so reserve it for bridging from synchronous entry points such as view lifecycle methods and button actions.
+</Callout>
+
+## Cancellation is cooperative, and that is a strength
+
+Cancelling a task in Swift does not kill it mid-instruction. It sets a flag, and the task is expected to check that flag, or to be suspended in an operation that responds to cancellation, and then wind down gracefully, usually by throwing CancellationError. Standard library and framework operations such as Task.sleep and URLSession's async methods check cancellation automatically and throw promptly. Your own long-running loops should check Task.isCancelled or call Task.checkCancellation() at sensible intervals, especially between units of work. This cooperative model avoids the dangers of asynchronous thread termination, where a thread could be stopped while holding a lock or halfway through mutating a data structure, leaving the program in a corrupt state. The trade-off is that cancellation is only as responsive as the code makes it: a task stuck in a long synchronous computation, or blocked on a semaphore, will not notice cancellation until it next checks or suspends.
+
+Cancellation handlers, registered with withTaskCancellationHandler, cover the bridging cases: when you wrap a callback-based API in a continuation, the handler lets you cancel the underlying operation, such as an in-flight network request, the moment the surrounding task is cancelled. Used well, this makes interfaces feel responsive in the way users expect. When a user types quickly in a search field, each new keystroke can cancel the previous search task; the network request aborts, the parsing never happens, and only the latest result reaches the screen. In the callback era, achieving that reliably required manual bookkeeping of request objects and generation counters. In structured concurrency, it falls out of the task hierarchy almost for free, which is why SwiftUI's task modifier, which cancels its work automatically when a view disappears, feels so natural.
+
+## Actors: shared mutable state without locks
+
+Concurrency bugs ultimately come from shared mutable state accessed from multiple execution contexts without synchronization. Actors attack that problem directly. An actor is a reference type, like a class, that isolates its mutable state: only one task at a time may execute code inside the actor, and access from outside is asynchronous, requiring await, because the caller may have to wait its turn in the actor's mailbox. Inside the actor, code accesses properties directly and synchronously, with no locks, no queues, and no possibility of another task interleaving between two statements, except at await points, a subtlety we will return to. The compiler enforces the isolation. You cannot reach in and mutate an actor's property from outside; you must call a method and await it, and the runtime serializes those calls.
+
+```swift
+actor BankAccount {
+    private var balance: Int = 0
+
+    func deposit(_ amount: Int) {
+        balance += amount
+    }
+
+    func withdraw(_ amount: Int) -> Bool {
+        guard balance >= amount else { return false }
+        balance -= amount
+        return true
+    }
+}
+```
+
+The withdraw method is safe not because of a lock the programmer remembered to take, but because the actor guarantees that deposit and withdraw never execute simultaneously, and the check-then-act sequence inside withdraw cannot be interrupted by another task. Compare that with the traditional approach: a class, a concurrent queue, barrier writes, and a prayer that every future maintainer routes every access through the queue. Actors move that discipline into the type system. Nonisolated members can opt out for immutable data or pure computations that do not touch isolated state, and global actors, of which MainActor is the famous example, extend the same idea to code that must run in a particular isolation domain.
+
+MainActor deserves special attention because it solves the most common concurrency bug in app development: updating the user interface from a background thread. Annotating a type or function with @MainActor guarantees it executes on the main thread, and the compiler enforces that callers from other contexts await the hop. SwiftUI views are main-actor isolated, so view state mutations are checked at compile time. The old pattern of sprinkling DispatchQueue.main.async through networking callbacks, and forgetting one, becomes a compile error instead of a heisenbug. Custom global actors let you define other isolation domains, for example a database actor that serializes all access to a store, with the same compile-time guarantees.
+
+## Actor reentrancy: the subtlety that bites
+
+Actors are reentrant, and understanding this is the difference between using them safely and being surprised. When a method inside an actor suspends at an await, the actor is free to process other messages while that method is paused. This is necessary to avoid deadlocks and to keep the actor responsive, but it means invariants can change across an await. Consider a cache actor whose load method checks whether a value exists, awaits a network fetch, and then stores the result. Two concurrent calls can both miss the cache, both fetch, and both store, which may be harmless duplication or a genuine bug depending on the semantics. Worse, a method that checks a balance, awaits something, and then deducts may find the balance changed underneath it.
+
+The discipline is to treat every await inside an actor as a point where state may have changed, and to re-validate assumptions after resuming, or to structure code so that the check and the mutation happen without an intervening suspension. A common technique is to store the in-flight task itself in the actor, so subsequent callers await the same task instead of starting duplicate work. None of this diminishes the value of actors; they eliminate data races, which are undefined behavior, while reentrancy is merely ordinary logic you must reason about, with the await points visibly marked to help you. But teams migrating lock-based code often assume actor methods are atomic end to end, and that assumption produces exactly the kind of intermittent bug actors were meant to prevent.
+
+## Sendable and the Swift 6 data-race safety guarantee
+
+Isolating state inside actors only works if values passed between isolation domains cannot smuggle shared mutable state across the boundary. That is the job of the Sendable protocol. A Sendable type is safe to share between concurrent tasks: value types whose stored properties are themselves Sendable qualify automatically, immutable classes with Sendable contents can conform, and actors are implicitly Sendable because their state is isolated. A class with mutable properties that is not synchronized is not Sendable, and the compiler will warn or, in Swift 6 language mode, error when you try to capture it in a task or pass it to an actor. This checking is the culmination of the design. Swift 6's complete concurrency checking aims to guarantee, for code that compiles without warnings, that data races are impossible, not merely unlikely. Few mainstream languages offer that guarantee, and it is the strongest argument for adopting the model fully rather than dipping a toe in.
+
+In practice, migrating a large codebase surfaces a flood of Sendable diagnostics, and handling them well requires understanding rather than silencing. The @unchecked Sendable conformance is an assertion by the programmer that a type is safe despite the compiler being unable to verify it, appropriate for types protected by their own internal locking, and dangerous everywhere else. Region-based isolation analysis, added in later Swift versions, made the checker smarter about values that are created locally and transferred rather than shared, eliminating many false positives. The pragmatic path is to enable checking incrementally, module by module, fix the genuine races the compiler finds, and there will be genuine ones, and reserve unchecked conformances for small, audited wrappers. The payoff is a codebase where concurrency correctness is a compile-time property, reviewed by the machine on every build.
+
+## Async sequences, streams, and bridging the old world
+
+Not every asynchronous source produces a single value. Notifications, location updates, sensor readings, and lines from a network stream produce values over time, and AsyncSequence models them with the same ergonomics as ordinary sequences: for await element in sequence, with cancellation automatically terminating iteration when the consuming task is cancelled. AsyncStream and AsyncThrowingStream let you adapt push-based sources, delegates and callbacks, into pull-based sequences, with buffering policies that decide what happens when the producer outruns the consumer. That buffering decision matters: an unbounded buffer can grow memory without limit if the consumer is slow, while dropping policies suit high-frequency sources where only the latest value matters. Choosing consciously, rather than accepting a default, is part of designing a correct pipeline.
+
+Continuations bridge single-shot callback APIs. withCheckedContinuation and its throwing variant hand you a continuation object you resume exactly once when the callback fires, converting a completion-handler API into an async function. The checked variants trap on misuse during development, catching double-resume and leaked continuations, while the unsafe variants trade safety for a little performance. The rules are strict because the stakes are: resume twice and you corrupt the runtime, never resume and the task hangs forever. Many framework APIs now offer native async versions, so continuations are increasingly a tool for wrapping your own legacy code and third-party libraries, ideally paired with a cancellation handler so abandoning the task also abandons the underlying operation. Done carefully, a small bridging layer lets the rest of the codebase live entirely in the async world.
+
+## The cooperative thread pool and why blocking is poison
+
+Underneath everything sits a cooperative thread pool sized to the number of CPU cores. Tasks run on these threads, suspend by releasing them, and resume when ready. Because the pool is deliberately small, blocking a thread is catastrophic in a way it never was with Grand Central Dispatch, which would spawn more threads to compensate. If every pool thread blocks on a semaphore, a synchronous network call, or a lock held by a suspended task, no thread remains to run the work that would unblock them, and the program deadlocks or stalls. This is called the forward-progress problem, and Swift's contract is explicit: code running on the cooperative pool must never block. Use async APIs, use Task.sleep instead of Thread.sleep, and if you must call a blocking legacy API, dispatch it to a separate queue outside the pool and bridge back with a continuation.
+
+Executors are the customization point. Every actor runs on an executor that decides where its jobs execute; by default actors share the cooperative pool, MainActor uses the main thread, and custom executors, formalized through the SerialExecutor and TaskExecutor protocols in recent Swift versions, let specialized code run on dedicated threads or integrate with other runtimes. Most developers never write an executor, but knowing they exist explains how the model adapts to contexts from server-side Swift to embedded systems. Task priority, meanwhile, flows through the hierarchy: child tasks inherit their parent's priority, the system can escalate the priority of work that a high-priority task is waiting on, and the quality-of-service classes familiar from Dispatch map onto task priorities. Priority inversion, where low-priority work holds up high-priority work, is mitigated by this escalation but not abolished, so structuring dependencies so the interface never waits on bulk background work remains good design.
+
+| Concept | What it replaces | What it guarantees |
+| --- | --- | --- |
+| async and await | Completion-handler pyramids | Sequential-looking code, visible suspension points, one error path |
+| Structured tasks | Fire-and-forget threads and queues | Children finish before the parent scope exits, cancellation and errors propagate |
+| Task groups | Manual fan-out and join bookkeeping | Dynamic parallelism with automatic cancellation of siblings on failure |
+| Actors | Locks, barrier queues, conventions | Serialized access to mutable state, enforced by the compiler |
+| MainActor | DispatchQueue.main.async sprinkled by hand | UI work provably runs on the main thread |
+| Sendable | Hope and code review | Values crossing isolation domains are safe to share, checked at compile time |
+| AsyncSequence | Delegate callbacks and notification observers | Streams consumed with for await, cancellation built in |
+| Continuations | Hand-rolled callback adapters | Checked bridging from legacy APIs into async functions |
+| Cooperative pool | Thread-per-task and thread explosion | A core-sized pool, cheap suspension, no blocked threads |
+
+## Migrating real code without breaking it
+
+Adoption works best from the leaves inward and the boundaries outward. Start by wrapping callback-based services in async functions using continuations, so call sites become readable immediately. Annotate view models and UI-facing types with MainActor, and let the compiler find the background-thread UI updates you did not know you had. Replace shared mutable singletons, the classic data-race habitat, with actors, accepting that call sites become async and rippling that change honestly through the call graph rather than hiding it. Enable strict concurrency checking in one module at a time, fix diagnostics by redesigning ownership rather than by sprinkling unchecked conformances, and treat every warning as a bug report from a very thorough reviewer. SwiftUI's task and task(id:) modifiers deserve early adoption too, because they tie asynchronous work to view lifetime and cancel it automatically, eliminating a whole category of stale-result bugs in list and detail screens.
+
+Testing improves in ways that are easy to underestimate. Because structured tasks complete before their scope exits, an async test function that awaits the operation under test knows the work is done, with no expectations, polling, or arbitrary sleeps. Actors make state assertions safe without synchronization gymnastics. Cancellation becomes testable: start the task, cancel it, assert that it throws and leaves state consistent. Deterministic testing of concurrent code is still hard in the absolute sense, since scheduling order varies, but the model removes the flakiness that came from work escaping the scope that was supposed to own it, which was most of the flakiness in practice.
+
+## Frequently asked questions
+
+### Does async and await make my code run in parallel?
+
+No. An async function executes its steps in order and suspends at await points, freeing its thread while it waits, but it is still one logical flow of execution. Parallelism comes from creating multiple tasks, through async let, task groups, or unstructured tasks, which the runtime then schedules across the cooperative thread pool. Confusing asynchrony with parallelism leads to code that is correct but slower than expected, because sequential awaits of independent operations serialize work that could have overlapped. When operations are independent, start them as child tasks first and await their results afterward.
+
+### When should I use an actor instead of a class with a lock?
+
+Use an actor whenever shared mutable state is accessed from multiple tasks, which in modern Swift code is nearly always. Actors give you serialized access enforced by the compiler, integrate with cancellation and priority, and never block a thread while waiting. A lock-based class remains appropriate in narrow cases: synchronous contexts that cannot await, such as certain low-level callbacks, or performance-critical sections where suspension is unacceptable. Even then, prefer wrapping the locked state in a small audited type with an unchecked Sendable conformance over scattering locks through a codebase. If you find yourself reaching for a lock inside async code, that is usually a sign an actor belongs there instead.
+
+### What is actor reentrancy and why does it matter?
+
+When a method inside an actor suspends at an await, the actor can process other messages before that method resumes, so the actor's state may be different when execution continues. This keeps actors responsive and avoids deadlocks, but it means a check performed before an await cannot be trusted after it. Re-validate state after suspension, avoid holding assumptions across await points, and consider storing in-flight tasks so duplicate callers share one operation. Data races remain impossible; what reentrancy demands is ordinary logical care at visibly marked suspension points.
+
+### Why does Swift 6 produce so many concurrency warnings in my project?
+
+Because complete concurrency checking verifies things earlier versions let pass: mutable classes captured by tasks, non-Sendable values sent to actors, and global mutable state accessed from multiple isolation domains. Many diagnostics point at real races that simply had not manifested yet. Migrate incrementally, module by module, redesign ownership where the compiler complains, and use unchecked Sendable only for small types you have genuinely audited. Region-based isolation in recent compilers has removed many false positives, so upgrading the toolchain before starting a migration is worthwhile.
+
+### Can I still use Grand Central Dispatch alongside Swift concurrency?
+
+Yes, and during migration you will. Dispatch queues remain useful for blocking legacy APIs, which must never run on the cooperative pool, and for interfacing with frameworks that expect queue-based callbacks. The rule is to bridge at the boundary: perform blocking work on a dispatch queue, then resume a continuation so the async world sees a clean suspension. Avoid the reverse, blocking inside a task while waiting for a queue, because that can starve the cooperative pool and deadlock. Over time, most application logic should live in tasks and actors, with Dispatch confined to a thin compatibility layer.
+
+## Conclusion
+
+Swift concurrency is best understood as a single idea applied consistently: concurrent work should have structure, and the compiler should be able to verify that structure. Async and await make asynchronous flow readable and suspension cheap. Structured tasks give concurrent work a lifetime, a hierarchy, and automatic cancellation. Actors isolate mutable state so synchronization is a property of the type, not a habit of the programmer. Sendable checking closes the loop, letting Swift 6 promise freedom from data races for code that compiles cleanly. The model asks for discipline in return: never block the cooperative pool, respect reentrancy at await points, cancel cooperatively and check for it, and treat unstructured tasks as bridges rather than a default. Developers who internalize those rules find that the compiler stops being a source of friction and becomes what it was designed to be in this system, a tireless reviewer that catches, at build time, the bugs that used to wake them up at night. That is a trade worth making on every Apple-platform project, and it is why Swift concurrency has become the default way to write asynchronous Swift.
+
+## Free tools to try
+
+These free tools from MeridianParagon support the code and data chores around Swift development:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy code snippets into clean, readable form before sharing or reviewing them.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn a JSON payload into model code, a handy starting point for decoding API responses in Swift.
+- [Regex Generator](https://meridianparagon.com/regex-generator) — build and test regular expressions for parsing logs, identifiers, and user input.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — compress JavaScript when your app embeds web content or shares code with a web front end.
+- [JSON Diff](https://meridianparagon.com/json-diff) — compare two JSON documents side by side to spot exactly what changed between API responses.

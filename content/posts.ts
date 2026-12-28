@@ -1,3 +1,13 @@
+import HowBPlusTreesWork from './posts/how-b-plus-trees-work.mdx';
+import HowUnderseaCablesAreLaidAndRepaired from './posts/how-undersea-cables-are-laid-and-repaired.mdx';
+import HowSpeechSynthesisTtsWorks from './posts/how-speech-synthesis-tts-works.mdx';
+import HowMriMachinesImageTheBody from './posts/how-mri-machines-image-the-body.mdx';
+import HowWebrtcWorks from './posts/how-webrtc-works.mdx';
+import HowCredentialStuffingWorks from './posts/how-credential-stuffing-works.mdx';
+import HowTimeSeriesCompressionGorillaWorks from './posts/how-time-series-compression-gorilla-works.mdx';
+import HowWarehouseAutomationWorks from './posts/how-warehouse-automation-works.mdx';
+import HowSwiftConcurrencyWorks from './posts/how-swift-concurrency-works.mdx';
+import HowKnowledgeDistillationWorks from './posts/how-knowledge-distillation-works.mdx';
 import HowLinkersAndLoadersWork from './posts/how-linkers-and-loaders-work.mdx';
 import HowLeoConstellationsRouteTraffic from './posts/how-leo-constellations-route-traffic.mdx';
 import HowVectorDatabasesWork from './posts/how-vector-databases-work.mdx';
@@ -169,6 +179,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-b-plus-trees-work',
+    tags: ['b+ tree','database indexes','data structures','storage engines'],
+    title: 'How B+ Trees Work: The Index Structure Behind Every Database',
+    description: 'Fanout, page-sized nodes, splits and merges, clustered versus secondary indexes, and why the B+ tree still anchors relational databases.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-b-plus-trees-work.jpg', popular: 90, Content: HowBPlusTreesWork,
+  },
+  {
+    slug: 'how-undersea-cables-are-laid-and-repaired',
+    tags: ['undersea cables','internet infrastructure','fiber optics','networks'],
+    title: 'How Undersea Cables Are Laid and Repaired: The Internet\'s Ocean Floor',
+    description: 'Cable construction, route surveys, sea plows, repeaters, fault location with OTDR, and grapnel repairs on the ocean floor.',
+    category: 'Technology', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-undersea-cables-are-laid-and-repaired.jpg', popular: 87, Content: HowUnderseaCablesAreLaidAndRepaired,
+  },
+  {
+    slug: 'how-speech-synthesis-tts-works',
+    tags: ['speech synthesis','text to speech','ai voices','audio'],
+    title: 'How Speech Synthesis Works: From Text to a Human-Like Voice',
+    description: 'Text normalization, phonemes, prosody, neural vocoders, and voice cloning: how machines learned to speak naturally.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-speech-synthesis-tts-works.jpg', popular: 89, Content: HowSpeechSynthesisTtsWorks,
+  },
+  {
+    slug: 'how-mri-machines-image-the-body',
+    tags: ['mri','medical imaging','magnets','resonance'],
+    title: 'How MRI Machines Image the Body: Magnets, Radio Waves, and Resonance',
+    description: 'Superconducting magnets, proton precession, gradient encoding, and Fourier reconstruction behind magnetic resonance imaging.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mri-machines-image-the-body.jpg', popular: 85, Content: HowMriMachinesImageTheBody,
+  },
+  {
+    slug: 'how-webrtc-works',
+    tags: ['webrtc','real-time video','browsers','peer to peer'],
+    title: 'How WebRTC Works: Real-Time Video in the Browser Without Plugins',
+    description: 'Signaling, ICE, STUN and TURN, DTLS-SRTP, and adaptive codecs: peer-to-peer media built into every browser.',
+    category: 'Web Development', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-webrtc-works.jpg', popular: 92, Content: HowWebrtcWorks,
+  },
+  {
+    slug: 'how-credential-stuffing-works',
+    tags: ['credential stuffing','passwords','account security','cybersecurity'],
+    title: 'How Credential Stuffing Works: Why Reused Passwords Open Every Door',
+    description: 'Breach corpora, automated login attempts, bot defenses, and why unique passwords and passkeys shut the attack down.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 15, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-credential-stuffing-works.jpg', popular: 88, Content: HowCredentialStuffingWorks,
+  },
+  {
+    slug: 'how-time-series-compression-gorilla-works',
+    tags: ['time series','compression','gorilla','databases'],
+    title: 'How Time-Series Compression Works: The Gorilla Algorithm Explained',
+    description: 'Delta-of-delta timestamps, XOR-encoded floats, and the Facebook Gorilla scheme that shrinks metrics by an order of magnitude.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-time-series-compression-gorilla-works.jpg', popular: 86, Content: HowTimeSeriesCompressionGorillaWorks,
+  },
+  {
+    slug: 'how-warehouse-automation-works',
+    tags: ['warehouse automation','robotics','logistics','software'],
+    title: 'How Warehouse Automation Works: Robots, Conveyors, and the Software That Orchestrates Them',
+    description: 'AMRs, goods-to-person systems, warehouse management software, and the orchestration layer behind modern fulfillment.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-warehouse-automation-works.jpg', popular: 84, Content: HowWarehouseAutomationWorks,
+  },
+  {
+    slug: 'how-swift-concurrency-works',
+    tags: ['swift','concurrency','async await','actors'],
+    title: 'How Swift Concurrency Works: Async/Await, Actors, and Structured Tasks',
+    description: 'Suspension points, structured task trees, actors, Sendable, and compile-time data-race safety in modern Swift.',
+    category: 'Programming', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-swift-concurrency-works.jpg', popular: 83, Content: HowSwiftConcurrencyWorks,
+  },
+  {
+    slug: 'how-knowledge-distillation-works',
+    tags: ['knowledge distillation','machine learning','model compression','ai'],
+    title: 'How Knowledge Distillation Works: Teaching Small Models What Big Models Know',
+    description: 'Dark knowledge, temperature-softened targets, feature matching, and how student models inherit teacher behavior.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-knowledge-distillation-works.jpg', popular: 91, Content: HowKnowledgeDistillationWorks,
+  },
   {
     slug: 'how-linkers-and-loaders-work',
     tags: ['linkers','loaders','compilers','binaries','operating systems'],

@@ -1,0 +1,191 @@
+import { Callout } from '@/components/Callout';
+
+## The database that learned to forget almost everything
+
+Every second, a modern server farm produces an avalanche of numbers: CPU utilization on thousands of machines, request latency on every service, temperature in every rack, packets through every network interface. Each of those numbers is a **time-series point** — a timestamp paired with a value — and together they form the raw material of monitoring, alerting, capacity planning, and debugging. The problem is scale. A single large company can generate billions of these points per day, and keeping them all, at full resolution, for months, would require an absurd amount of memory and disk if each point were stored naively.
+
+Naive storage is expensive. A timestamp as a 64-bit integer plus a value as a 64-bit floating-point number is 16 bytes per point before any index, metadata, or overhead. A billion points is 16 gigabytes; a trillion points is 16 terabytes — and that is for one retention window, before replication. Worse, monitoring data is most valuable when it lives in RAM, where dashboards and alerts can query it instantly, and RAM is the most expensive storage there is. Something has to give, and what gives is the representation: time-series data is far more predictable than it looks, and a clever encoding can exploit that predictability to shrink each point to a tiny fraction of its naive size.
+
+The most influential demonstration of that idea came from Facebook in 2015, in a paper describing a system called **Gorilla**: an in-memory time-series database built to store two days of high-resolution monitoring data for the entire company, queryable in milliseconds. Gorilla's compression scheme — now simply called Gorilla compression — squeezed each point down to an average of about **1.37 bytes**, roughly a twelve-fold reduction from the naive 16 bytes, while still decompressing fast enough for interactive queries. The ideas were so clean that they were adopted, adapted, and extended by Prometheus, InfluxDB, TimescaleDB, and many other systems. This guide explains how Gorilla compression works from first principles: the two observations it is built on, the exact bit-level encoding for timestamps and values, why it works so well on real monitoring data, where it struggles, and how later algorithms such as Chimp improved on it.
+
+![A glowing stream of time-series data points compressing into a compact stream of bits](/images/how-time-series-compression-gorilla-works.jpg)
+
+## What time-series data actually looks like
+
+A time series is a sequence of measurements of the same quantity over time: the CPU load of one host sampled every minute, the temperature of one sensor sampled every second, the request count of one service sampled every ten seconds. Two properties distinguish this data from, say, a table of user accounts, and both properties are gifts to a compression algorithm.
+
+The first property is that **timestamps are regular**. Monitoring systems sample on a schedule. If a metric is collected every 60 seconds, the timestamps march forward in nearly equal steps: 12:00:00, 12:01:00, 12:02:00, and so on. There is jitter — collection takes time, clocks drift, a scrape may be a second late — but the pattern is overwhelmingly predictable. You do not need to store each timestamp in full; you mostly need to store the small ways in which reality deviates from the schedule.
+
+The second property is that **values change slowly**. CPU utilization does not jump randomly between 3 percent and 97 percent every minute; it drifts. Temperature creeps. Memory usage climbs and occasionally drops. Even noisy metrics usually stay in the same neighborhood from one sample to the next, which means consecutive values, viewed as raw bit patterns, share a great deal of structure. A floating-point number that moves from 42.1 to 42.3 differs from its predecessor in only a handful of bits.
+
+Gorilla's design is essentially these two observations turned into a bitstream. Timestamps are encoded by how their spacing changes. Values are encoded by how their bit patterns change. Everything else — the block structure, the control bits, the special cases — exists to make those two ideas fast, simple, and robust.
+
+<Callout title="The core idea in one sentence" tone="green">
+  Gorilla stores almost nothing absolute: each timestamp is described by how its gap differs from the previous gap, and each value is described by the bits that changed since the previous value — and in real monitoring data, both differences are usually tiny or zero.
+</Callout>
+
+## The setting: blocks, streams, and bits
+
+Gorilla organizes data into **blocks**. In the original Facebook system, each block covers a fixed two-hour window for one time series, and blocks are stored in memory in a compressed bitstream. The first point in a block is stored in full — a complete timestamp and a complete 64-bit value — because there is nothing before it to compare against. Every subsequent point in the block is encoded relative to its predecessors, using a variable number of bits. Points are appended as they arrive, so the encoding must be **online**: it can only look backward, never forward, and it must decide how many bits to spend on each point the moment that point arrives.
+
+This online, bit-packed design has consequences. Because points use variable numbers of bits, there is no random access into the middle of a block; to read the thousandth point you decode the 999 before it. That sounds like a limitation, but for monitoring queries — which typically scan a contiguous range and aggregate it — sequential decoding is exactly the access pattern anyway, and decoding is extremely fast because the operations are a few integer ops and bit shifts per point. The two-hour block size bounds the cost: a query never has to decode more than one block's worth of history to reach the data it wants, and old blocks can be evicted from memory wholesale when they age out.
+
+It is also worth noting what Gorilla deliberately does not do. It does not use a general-purpose compressor such as gzip or Zstandard, even though those would also shrink the data. General compressors work on bytes, look for repeated strings, and carry dictionaries and windows; they are comparatively slow, they do not support cheap appends one point at a time, and they cannot exploit the numeric structure of timestamps and floats as directly. Gorilla is a **special-purpose, lossless, streaming** encoding: every point round-trips exactly, each point is encoded the instant it arrives, and the whole scheme is simple enough to implement in a few hundred lines of code. That simplicity is a large part of why it spread so widely.
+
+## Compressing timestamps: delta of delta
+
+Start with timestamps. The naive encoding stores each timestamp in full: 64 bits. The first improvement is **delta encoding**: store the difference between consecutive timestamps. If samples arrive every 60 seconds, every delta is 60, which fits in a few bits instead of 64. But Gorilla goes one step further, to **delta-of-delta encoding**: store the difference between consecutive deltas.
+
+Here is why that extra step matters. Suppose samples are scheduled every 60 seconds but actually arrive at offsets of 0, 60, 121, 180, 240 seconds. The deltas are 60, 61, 59, 60. Those deltas are small numbers, but encoding each one still costs several bits, and the values keep changing. The delta-of-deltas — each delta minus the previous delta — are 1, -2, 1: numbers clustered tightly around zero. And in the ideal case, where samples arrive exactly on schedule, every delta is identical and every delta-of-delta is exactly zero. Zero is the cheapest thing in the world to encode: Gorilla spends a **single bit** on it.
+
+Concretely, Gorilla encodes the delta-of-delta of each timestamp with a small prefix code. The encoder writes a control prefix that announces which case applies, followed by just enough bits for the value:
+
+| Case | Delta-of-delta range | Prefix bits | Value bits | Total bits |
+| --- | --- | --- | --- | --- |
+| Perfectly regular | 0 | 0 | 0 | 1 |
+| Tiny jitter | -63 to 64 | 10 | 7 | 9 |
+| Small jitter | -255 to 256 | 110 | 9 | 12 |
+| Larger jitter | -2047 to 2048 | 1110 | 12 | 16 |
+| Anything else | Full range | 1111 | 32 | 36 |
+
+Read the table from the top and you can see the bet the algorithm is making: most timestamps in a well-behaved monitoring system arrive exactly on schedule or within a second or two of it, so most timestamps should cost one bit, and almost all the rest should cost nine or twelve. Only a genuinely irregular gap — a missed collection, a restarted agent, a long outage — falls through to the expensive 36-bit case, and those events are rare enough that their cost disappears in the average.
+
+The decoder mirrors the encoder exactly. It keeps track of the previous timestamp and the previous delta. For each new point it reads the prefix, reconstructs the delta-of-delta, adds it to the previous delta to get the new delta, and adds that to the previous timestamp. No multiplication, no tables, no floating point — just additions and bit reads. The same scheme, with tuned ranges, appears in many later systems because the underlying fact is universal: scheduled sampling produces near-constant gaps, and near-constant gaps have near-zero second differences.
+
+There is a subtlety worth appreciating. Delta-of-delta encoding does not require the sampling interval to be known in advance, or even to be the same across series. A series sampled every 10 seconds and a series sampled every 5 minutes both compress well, because the encoding adapts to whatever the previous delta was. It also handles gradual drift gracefully: if the effective interval slowly lengthens, each delta-of-delta is a small positive number rather than a shock. The encoding is, in effect, a tiny predictor — it predicts the next gap will equal the last gap — and stores only the prediction error. That framing, **predict and store the error**, is the unifying idea behind almost all time-series compression, and Gorilla applies it twice: once to time, and once, more cleverly, to values.
+
+## Compressing values: the XOR trick
+
+Values are harder. A measurement is typically a 64-bit IEEE 754 floating-point number: 1 sign bit, 11 exponent bits, and 52 mantissa bits. Storing it in full costs 64 bits. Delta encoding, so effective for timestamps, works poorly here, because floating-point arithmetic does not preserve bit-level similarity — the difference between 42.1 and 42.3, computed as a float, is itself a full-precision float with plenty of nonzero bits. Gorilla instead uses a bitwise operation: **exclusive or**, XOR.
+
+The XOR of two bit patterns has a 1 exactly where the patterns differ and a 0 where they agree. If two consecutive values are identical, their XOR is all zeros. If they are close — same sign, same exponent range, similar mantissa — their XOR has long runs of zeros at the top and bottom, with the differing bits concentrated in the middle. That shape is the key. Gorilla encodes the XOR by describing where the meaningful bits are: how many **leading zeros** it has, how many **trailing zeros** it has, and then the meaningful bits in between. The leading and trailing zeros are not stored at all; only their counts are, and even those counts are often reused from the previous point.
+
+The encoding proceeds in cases, announced by control bits, just as with timestamps:
+
+- **Identical value.** If the XOR is zero — the value did not change at all — the encoder writes a single `0` bit and is done. For metrics that sit still for long stretches, such as a configuration value, a capacity number, or a gauge that updates rarely, this is enormously common and costs one bit per point.
+- **Similar shape to before.** If the XOR is nonzero but its meaningful bits fit within the leading-zero and trailing-zero bounds of the previous XOR, the encoder writes `10` followed by just the meaningful bits. This is the workhorse case for a slowly drifting metric: the value changed, but it changed in the same bit positions as last time, so no new bounds need to be described.
+- **New shape.** Otherwise the encoder writes `11`, then 5 bits for the count of leading zeros, then 6 bits for the length of the meaningful-bit region, then the meaningful bits themselves. This case resets the bounds for subsequent points. It is the most expensive case, but still far cheaper than 64 bits whenever the value is at all similar to its predecessor.
+
+A concrete example makes this tangible. Suppose a metric reads 42.0, then 42.5, then 42.25. In binary floating point, these numbers share their sign and exponent bits and most of their high mantissa bits; they differ only in a few mantissa positions. The XOR of each consecutive pair therefore has perhaps 50 leading zeros and a long tail of trailing zeros, with only a couple of meaningful bits in between. Gorilla might spend a few bits on the first transition to establish the bounds, and then two control bits plus a couple of meaningful bits on the next — a total that rounds to almost nothing compared with 64 bits per value.
+
+The elegance here is that XOR encoding is **lossless and type-agnostic**. It does not care whether the value represents a temperature, a ratio, or a counter; it does not round, quantize, or approximate; it simply notices that consecutive bit patterns overlap heavily and declines to store the overlapping parts again. The decoder keeps the previous value, reads the control bits, reconstructs the XOR by placing the meaningful bits between the known runs of zeros, and XORs it with the previous value to recover the new one exactly, bit for bit.
+
+<Callout title="Why XOR instead of subtraction" tone="blue">
+  Subtracting two similar floats produces a new float whose bit pattern can be just as complex as the originals, because floating-point representation is not linear. XOR-ing them produces a pattern that is mostly zeros precisely where the two values agree — and runs of zeros are exactly what a variable-length encoding can describe cheaply.
+</Callout>
+
+## Putting the two halves together
+
+Each point in a Gorilla block is therefore two small variable-length codes back to back: a timestamp code (often 1 bit) and a value code (often 1 bit, or a few bits). The first point is stored in full to seed the predictors, and from then on the stream is self-describing — the decoder's state (previous timestamp, previous delta, previous value, previous leading and trailing zero counts) evolves deterministically as it reads.
+
+The measured result in the original Facebook deployment was an average of about 1.37 bytes per point across an enormous, diverse monitoring workload, with roughly half of all values compressing to a single bit because they were unchanged from the previous sample. That last statistic surprises people until they think about what monitoring data contains: thousands of gauges that move rarely, counters sampled faster than they increment, capacities and limits that are constant for weeks. Gorilla harvests all of that stillness for one bit per point.
+
+Just as important as the ratio is the speed. Both encoding and decoding are simple integer operations on a bitstream, with no dictionary lookups, no entropy coding, and no floating-point math. Facebook reported that Gorilla could answer queries over its in-memory data fast enough to power interactive dashboards and alerting, which was the entire point: compression was not an archival trick but the thing that made it affordable to keep two days of everything in RAM. In time-series systems, as in columnar analytics, compression is a speed feature — fewer bytes in memory means more history online, and fewer bytes to scan means faster queries.
+
+
+## A worked example, point by point
+
+Abstract schemes are easier to trust after tracing one. Imagine a metric sampled every 60 seconds with values that drift slowly and sometimes repeat: timestamps at offsets 0, 60, 120, 180, 241, 301 seconds, and values 42.0, 42.0, 42.5, 42.5, 42.25, 42.25.
+
+The first point is stored in full: the complete timestamp and the complete 64-bit pattern of 42.0. That is the expensive seed, amortized over the whole block. The second point arrives exactly 60 seconds later, establishing the delta, and its value is unchanged, so the value code is a single `0` bit. The third point is again exactly on schedule — delta-of-delta zero, one bit for the timestamp — and its value moves from 42.0 to 42.5. The XOR of those two patterns has many leading and trailing zeros and a tiny meaningful region; since there is no previous XOR shape to reuse, the encoder pays the new-shape cost: control bits, the leading-zero count, the meaningful length, and the meaningful bits. The fourth point is on schedule and unchanged: one bit plus one bit. The fifth point arrives one second late, so its delta is 61 against a previous delta of 60, a delta-of-delta of 1, which fits the tiny-jitter case at nine bits; its value moves from 42.5 to 42.25, a change in the same bit region as before, so the value code reuses the stored bounds and costs two control bits plus the meaningful bits. The sixth point is back to a 60-second gap — delta-of-delta of -1, nine bits — with an unchanged value at one bit.
+
+Total the stream after the seed point and the pattern is clear: most points cost somewhere between two and a dozen bits, against 128 bits for the naive pair of 64-bit words. Nothing was approximated. Every timestamp and every value can be reconstructed exactly. The savings came entirely from refusing to re-store what the decoder could already predict.
+
+Notice also how gracefully the scheme absorbs imperfection. The one-second-late sample did not break anything; it cost a few extra bits once, and then the predictor adapted. A missing sample — a gap of 120 seconds where 60 was expected — produces a delta-of-delta of 60, still inside the tiny-jitter range. Even a ten-minute outage produces one moderately expensive timestamp code, after which regular sampling resumes at one bit per point. Robustness to real-world messiness, without any special-case machinery, is a hallmark of the design.
+
+## Where Gorilla struggles
+
+No encoding is universally good, and Gorilla's assumptions point directly at its weak spots. Understanding them matters, because choosing or tuning a time-series store means knowing which of your series will compress and which will not.
+
+**Irregular timestamps.** If points arrive at genuinely random times — user events, sporadic sensor readings, log-derived metrics — delta-of-delta values are large and varied, and timestamp codes balloon toward the 36-bit fallback. The encoding still works, but the headline ratio evaporates. Systems facing event-like data often bucket or regularize timestamps before compression, or choose a different scheme.
+
+**Values that jump around.** A metric that oscillates wildly, or one whose low mantissa bits are essentially noise — a high-precision float computed from many inputs, for instance — produces XORs with few leading or trailing zeros and wide meaningful regions. In the worst case, a value code can approach or even exceed 64 bits once control bits and bound descriptions are included. Gorilla never expands data catastrophically, but on noisy floats it may save little. This is one reason some systems round or quantize values before storage when full float precision is not meaningful: trimming meaningless mantissa bits creates trailing zeros, and trailing zeros are free.
+
+**Counters and integers.** A monotonically increasing counter, such as total bytes transferred, changes on almost every sample and its float representation shifts in structured but nontrivial ways. XOR encoding handles counters reasonably — consecutive values share high bits — but schemes designed for integers, based on delta encoding with variable-length integer codes, often do better. Several production systems therefore use different encodings for different value types, or store counters as integers rather than floats.
+
+**Out-of-order and late points.** Gorilla's stream is append-only and each point is encoded relative to its predecessor, so inserting a point into the middle of a block means re-encoding everything after it. Real systems handle late-arriving data with buffering windows, separate head blocks, or by accepting that very late points go into a side structure. This is a systems-level constraint that the compression format imposes on ingestion design.
+
+**No random access, limited parallelism.** Decoding is inherently sequential within a block. You cannot jump to the middle, and you cannot easily split one block across threads. Short blocks mitigate this — a two-hour block decodes in microseconds-to-milliseconds — but query engines must be designed around scan-and-aggregate rather than point lookups.
+
+None of these weaknesses undermined Gorilla's purpose, because monitoring data at Facebook matched its assumptions almost perfectly. But they explain why the algorithm family kept evolving after 2015.
+
+## Life after Gorilla: Chimp, Elf, and friends
+
+Gorilla's paper opened a small research field, and later algorithms attacked its specific inefficiencies while keeping its spirit. The best known successor is **Chimp**, published in 2022, which observed that Gorilla's value encoding wastes bits in two places: it spends control bits and bound descriptions even when the XOR's shape could be inferred, and its reuse of previous leading/trailing bounds is often suboptimal because it forces the meaningful region to be as wide as the previous one. Chimp uses a small table of recent values and chooses, for each new value, whichever recent predecessor XORs most cheaply, along with a leaner encoding of leading zeros. On benchmark datasets it improved compression over Gorilla by roughly a fifth to a third while decoding faster, because the simpler cases dominate.
+
+Other work explored different angles. **Elf** and its variants focus on floating-point specifics, erasing meaningless mantissa bits before XOR encoding to manufacture trailing zeros. **Sprintz** and related schemes target integer series and use forecasting predictors — predicting the next value from recent trends rather than merely copying the previous value — which helps on smoothly trending data. Learned and model-based compressors go further still, fitting small predictors per series. The trade-off is consistent: more prediction power buys better ratios at the cost of complexity, encode time, and implementation risk. Gorilla remains the reference point because it sits at a sweet spot — most of the benefit, almost none of the machinery.
+
+In production systems, you will meet Gorilla's ideas everywhere, sometimes under other names. **Prometheus** stores samples in chunks using an XOR-based encoding closely derived from Gorilla, with delta-of-delta timestamps. **InfluxDB** uses delta-of-delta for timestamps and a family of value encodings including XOR for floats. **TimescaleDB** offers Gorilla compression for float columns in its columnar compression. **VictoriaMetrics**, **QuestDB**, **ClickHouse**, and **Apache IoTDB** each implement related schemes tuned to their storage engines. When a vendor claims a time-series database stores a point in a byte or two, some descendant of this 2015 design is almost always doing the work.
+
+| System or algorithm | Timestamp encoding | Value encoding | Notes |
+| --- | --- | --- | --- |
+| Gorilla (Facebook, 2015) | Delta of delta | XOR with leading/trailing zero bounds | About 1.37 bytes per point in the original deployment |
+| Prometheus chunks | Delta of delta | XOR, Gorilla-derived | Two-hour chunks in the TSDB head and blocks |
+| InfluxDB (TSM) | Delta of delta | XOR for floats, delta variants for integers | Encoding chosen per field type |
+| TimescaleDB | Delta of delta | Gorilla for floats, delta-delta for integers | Applied per column in compressed chunks |
+| Chimp (2022) | Delta of delta | XOR against best of several recent values | Better ratio and decode speed than Gorilla on benchmarks |
+
+## Why this matters beyond monitoring
+
+It is tempting to file Gorilla under database internals, but the underlying lesson generalizes across computer science. The algorithm wins not by being clever about bits in the abstract, but by **modeling the data**: knowing that samples are scheduled and values drift, it builds predictors matched to those facts and stores only prediction errors. General-purpose compressors model bytes; Gorilla models the process that generated the bytes. Whenever you understand how your data is produced — regular timestamps, slowly changing gauges, repeated values — a purpose-built encoding that encodes that understanding will beat a generic one, often by a lot, and will usually be simpler and faster as well.
+
+The same pattern recurs throughout systems design. Columnar databases compress columns because values in a column resemble each other. Video codecs store frame differences because consecutive frames resemble each other. Delta encoding in version control, XOR tricks in bitmap indexes, prefix compression in search indexes — all are predict-and-store-the-error applied to different domains. Learning to see that pattern, and to ask what is predictable about a given dataset, is one of the most transferable skills in performance engineering.
+
+There is also a lesson about averages hiding structure. A naive analysis says a point is 16 bytes and a trillion points is 16 terabytes, full stop. Gorilla shows that the information content of the data is far lower than its naive representation, because most points are almost entirely predictable from their neighbors. Capacity planning, retention policy, and even product decisions — how much history can users query, at what resolution — all change when the true cost per point drops by an order of magnitude. Facebook built Gorilla precisely to change that equation: with compression, keeping everything at full resolution stopped being extravagant and became the default.
+
+<Callout title="Predict, then store the error" tone="green">
+  Gorilla is two predictors in a trench coat: the next timestamp gap will equal the last gap, and the next value will share most of its bits with the last value. Almost all of its compression comes from those predictions being right almost all of the time.
+</Callout>
+
+## Practical guidance for your own systems
+
+If you operate a time-series system, a few habits will help whatever encoding it uses, because they make your data more predictable in exactly the ways these algorithms exploit.
+
+Sample on a regular schedule and keep jitter small. Delta-of-delta encoding rewards punctuality; a scraper that fires at consistent offsets produces one-bit timestamps, while one that drifts randomly pays several bits per point forever. Align collection intervals across hosts where you can, and avoid mixing multiple sampling rates into a single series.
+
+Do not store precision you do not have. A gauge computed to fifteen significant digits but meaningful to three is carrying twelve digits of noise in its low mantissa bits, and those bits defeat XOR compression. Rounding values to a sensible precision before ingestion — or choosing a 32-bit float where appropriate — can improve compression dramatically with no loss of real information. Be deliberate about this: it is a data-modeling decision, and it should be made consciously rather than by accident.
+
+Choose types honestly. Counters stored as integers can use integer delta encodings that beat float XOR; booleans and enums compress to almost nothing if stored as small integers rather than strings or floats. Many disappointing compression ratios trace back to type choices made casually at ingestion time.
+
+Watch cardinality and series churn. Compression works within a series; it cannot help if you create millions of short-lived series, each paying seed costs and metadata overhead. Label discipline — keeping high-cardinality identifiers out of metric labels — matters as much to storage as the encoding does.
+
+Finally, measure bytes per point on your own data rather than trusting headline numbers. Gorilla's 1.37 bytes was measured on Facebook's monitoring workload; your workload, with different jitter, noise, and value types, will differ. The ratio is a diagnostic: if it is far worse than expected, something about your data — irregular sampling, noisy floats, wrong types — is worth investigating, and fixing it usually pays off in query speed as well as storage.
+
+
+## Frequently asked questions
+
+### What is Gorilla compression, in plain terms?
+
+Gorilla compression is a lossless encoding for time-series data, introduced by Facebook in 2015, that stores each point relative to the previous one. Timestamps are stored as the change in the gap between samples, which is usually zero and costs one bit. Values are stored as the XOR with the previous value, describing only the bits that changed. On real monitoring data this averaged about 1.37 bytes per point instead of 16.
+
+### Is Gorilla compression lossless?
+
+Yes. Every timestamp and every value is reconstructed bit-for-bit exactly. The encoding never rounds, samples, or approximates; it only declines to re-store information the decoder can already predict. Any precision loss in a time-series pipeline comes from choices made before compression, such as rounding values at ingestion, not from Gorilla itself.
+
+### Why does XOR work so well on floating-point values?
+
+Consecutive measurements are usually close, and close floats share their sign bit, most exponent bits, and the high mantissa bits. XOR produces zeros wherever the two bit patterns agree, so the result is long runs of zeros with a small region of meaningful bits in the middle. Gorilla stores only that region plus a compact description of where it sits, which is far cheaper than 64 bits.
+
+### Which databases use Gorilla-style compression?
+
+Prometheus uses a Gorilla-derived XOR encoding for its sample chunks. InfluxDB uses delta-of-delta timestamps and XOR encoding for float fields. TimescaleDB offers Gorilla compression for float columns, and systems such as VictoriaMetrics, QuestDB, and ClickHouse implement related schemes. The ideas from the 2015 paper are now standard across the time-series ecosystem.
+
+### What data compresses poorly with Gorilla?
+
+Irregularly timed points, because delta-of-delta values stop clustering near zero, and noisy high-precision floats, because their XORs have few leading or trailing zeros. Wildly oscillating values and very short-lived series also compress poorly. Later algorithms such as Chimp and Elf improve some of these cases, and rounding meaningless precision before ingestion helps a great deal.
+
+## Conclusion
+
+Gorilla compression endures because it is a perfect match between a data model and an encoding. Monitoring data arrives on a schedule and changes slowly; Gorilla predicts exactly that — the next gap equals the last gap, the next value shares most bits with the last value — and spends bits only where reality disagrees. The result, an order-of-magnitude reduction to roughly a byte and a third per point, turned full-resolution in-memory monitoring from a luxury into a default, and its delta-of-delta timestamps and XOR values now live inside Prometheus, InfluxDB, TimescaleDB, and much of the modern observability stack.
+
+The deeper takeaway reaches beyond time series. Compression is applied prediction: understand how your data is generated, build the cheapest predictor that captures that process, and store the errors. Do that well and storage, memory, and query speed all improve together — which is why a 2015 paper about squeezing monitoring points still shapes how systems are built today.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with the data ideas in this guide:
+
+- [CSV to JSON](https://meridianparagon.com/csv-to-json) — convert tabular CSV exports, such as metric dumps, into structured JSON for APIs and pipelines.
+- [JSON to CSV](https://meridianparagon.com/json-to-csv) — flatten JSON records back into rows and columns you can analyze in a spreadsheet.
+- [Data Size Converter](https://meridianparagon.com/data-size-converter) — convert between bytes, kilobytes, megabytes, and larger units when estimating storage for billions of points.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format and tidy analytical SQL queries so they are easy to read, review, and share.
+- [JSON Formatter](https://meridianparagon.com/json-formatter) — pretty-print and validate JSON payloads from monitoring APIs and export tools.
