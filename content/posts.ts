@@ -1,3 +1,13 @@
+import HowCompilersParseCodeAst from './posts/how-compilers-parse-code-ast.mdx';
+import HowEdgeComputingWorks from './posts/how-edge-computing-works.mdx';
+import HowDiffusionModelsWork from './posts/how-diffusion-models-work.mdx';
+import HowMechanicalKeyboardsWork from './posts/how-mechanical-keyboards-work.mdx';
+import HowGraphqlWorks from './posts/how-graphql-works.mdx';
+import HowZeroTrustSecurityWorks from './posts/how-zero-trust-security-works.mdx';
+import HowTimeSeriesDatabasesWork from './posts/how-time-series-databases-work.mdx';
+import HowAugmentedRealityWorks from './posts/how-augmented-reality-works.mdx';
+import HowFunctionalProgrammingWorks from './posts/how-functional-programming-works.mdx';
+import HowQuantumErrorCorrectionWorks from './posts/how-quantum-error-correction-works.mdx';
 import HowErrorCorrectingCodesWork from './posts/how-error-correcting-codes-work.mdx';
 import HowMessageQueuesWork from './posts/how-message-queues-work.mdx';
 import HowGenerativeAdversarialNetworksWork from './posts/how-generative-adversarial-networks-work.mdx';
@@ -129,6 +139,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-compilers-parse-code-ast',
+    tags: ['compilers','parsing','ast','lexing','grammars'],
+    title: 'How Compilers Parse Code: Lexing, Grammars, and Abstract Syntax Trees',
+    description: 'Lexers, tokens, recursive descent and table-driven parsers, precedence, error recovery, and how an abstract syntax tree becomes the backbone every later compiler stage works on.',
+    category: 'Programming', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-compilers-parse-code-ast.jpg', popular: 89, Content: HowCompilersParseCodeAst,
+  },
+  {
+    slug: 'how-edge-computing-works',
+    tags: ['edge computing','latency','cdn','iot','distributed systems'],
+    title: 'How Edge Computing Works: Moving Computation Closer to the Data',
+    description: 'Why distance is latency, how edge tiers from device to regional data center work, and how caching, consistency, and orchestration change when compute moves near users.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-edge-computing-works.jpg', popular: 88, Content: HowEdgeComputingWorks,
+  },
+  {
+    slug: 'how-diffusion-models-work',
+    tags: ['diffusion models','generative ai','image generation','score matching','latent diffusion'],
+    title: 'How Diffusion Models Work: Denoising, Score Matching, and Latent Diffusion in Detail',
+    description: 'The forward noising process, score matching, DDIM and consistency sampling, classifier-free guidance, and latent diffusion: the full machinery behind modern image generators.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-diffusion-models-work.jpg', popular: 87, Content: HowDiffusionModelsWork,
+  },
+  {
+    slug: 'how-mechanical-keyboards-work',
+    tags: ['mechanical keyboards','switches','polling rate','debounce','input devices'],
+    title: 'How Mechanical Keyboards Work: Switches, Polling, and Debounce',
+    description: 'Switch anatomy, key matrices and ghosting, debounce algorithms, polling rates, firmware, and why latency and feel are engineered properties, not marketing.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mechanical-keyboards-work.jpg', popular: 86, Content: HowMechanicalKeyboardsWork,
+  },
+  {
+    slug: 'how-graphql-works',
+    tags: ['graphql','api design','web development','schemas','resolvers'],
+    title: 'How GraphQL Works: Schemas, Resolvers, and the End of Over-Fetching',
+    description: 'Schemas, queries, mutations, resolvers, the N+1 problem and DataLoader, federation, caching, and security: how GraphQL reshaped API design and where it hurts.',
+    category: 'Web Development', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-graphql-works.jpg', popular: 85, Content: HowGraphqlWorks,
+  },
+  {
+    slug: 'how-zero-trust-security-works',
+    tags: ['zero trust','cybersecurity','identity','microsegmentation','access control'],
+    title: 'How Zero Trust Security Works: Never Trust, Always Verify',
+    description: 'Identity-centric access, device posture, microsegmentation, continuous verification, and how zero trust replaces the castle-and-moat network model in practice.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-zero-trust-security-works.jpg', popular: 84, Content: HowZeroTrustSecurityWorks,
+  },
+  {
+    slug: 'how-time-series-databases-work',
+    tags: ['time series','databases','compression','metrics','downsampling'],
+    title: 'How Time-Series Databases Work: Compression, Retention, and Downsampling',
+    description: 'Delta-of-delta and XOR compression, columnar chunks, retention policies, continuous aggregates, and why metrics data breaks general-purpose databases.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-time-series-databases-work.jpg', popular: 83, Content: HowTimeSeriesDatabasesWork,
+  },
+  {
+    slug: 'how-augmented-reality-works',
+    tags: ['augmented reality','slam','tracking','spatial computing','computer vision'],
+    title: 'How Augmented Reality Works: Tracking, SLAM, and Spatial Anchors',
+    description: 'Visual-inertial odometry, SLAM, plane detection, occlusion, lighting estimation, and spatial anchors: how AR keeps virtual objects glued to the real world.',
+    category: 'Technology', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-augmented-reality-works.jpg', popular: 82, Content: HowAugmentedRealityWorks,
+  },
+  {
+    slug: 'how-functional-programming-works',
+    tags: ['functional programming','immutability','pure functions','composition','programming'],
+    title: 'How Functional Programming Works: Immutability, Pure Functions, and Composition',
+    description: 'Pure functions, immutability, higher-order functions, algebraic data types, effects, and why functional ideas now live inside every mainstream language.',
+    category: 'Programming', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-functional-programming-works.jpg', popular: 81, Content: HowFunctionalProgrammingWorks,
+  },
+  {
+    slug: 'how-quantum-error-correction-works',
+    tags: ['quantum computing','error correction','surface codes','fault tolerance','qubits'],
+    title: 'How Quantum Error Correction Works: Surface Codes and Fault Tolerance',
+    description: 'Physical versus logical qubits, stabilizers, surface codes, magic states, and the threshold theorem: how fragile quantum information can be made reliable.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-quantum-error-correction-works.jpg', popular: 80, Content: HowQuantumErrorCorrectionWorks,
+  },
   {
     slug: 'how-error-correcting-codes-work',
     tags: ['error correction','hamming code','reed-solomon','ldpc','information theory'],
