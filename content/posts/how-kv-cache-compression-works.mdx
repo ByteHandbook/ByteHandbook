@@ -1,0 +1,166 @@
+import { Callout } from '@/components/Callout';
+
+## The memory bill behind every long conversation
+
+Ask a large language model to read a 128,000-token document and answer questions about it, and the model weights are not the hard part. The weights are fixed. What grows, token by token, layer by layer, is a structure most users never see: the key-value cache, usually shortened to the KV cache. For every token the model has processed, and for every layer of the transformer, the cache stores two vectors, a key and a value, so that future tokens can attend to the past without recomputing it. That convenience is what makes autoregressive generation fast enough to be practical. It is also what makes long contexts expensive. At large context lengths the KV cache can exceed the size of the model itself, consume most of the memory on a GPU, and dominate the time spent generating each new token, because every generation step must stream the entire cache through the processor.
+
+KV cache compression is the family of techniques that shrinks this structure while trying not to damage the model's answers. The approaches are surprisingly diverse. Some throw tokens away, keeping only the ones that attention seems to care about. Some store each number with fewer bits, trading numerical precision for space. Some discover that the cache is mathematically redundant and can be represented in a lower-dimensional form. Some change the architecture so the cache is smaller by design, sharing keys and values across heads or even across layers. Others keep the full cache but move parts of it to cheaper memory, or load only the pages a given query actually needs. Each family makes a different bet about where the redundancy lives, and each fails in a different way when the bet is wrong.
+
+This article explains how KV cache compression works from first principles. It starts with the arithmetic of cache size, so the scale of the problem is concrete. It then walks through the main families: eviction and pruning, quantization, low-rank compression, token merging, architectural redesign, and sparse or offloaded access. Along the way it covers the empirical regularities researchers have found about attention, such as attention sinks, heavy hitters, and the different statistical behavior of keys and values, because those regularities are what make compression possible at all. It closes with evaluation pitfalls, practical guidance for choosing a strategy, and the open problems that remain as contexts stretch toward a million tokens and beyond.
+
+![Diagram of a transformer key-value cache being compressed into a smaller glowing block while a long stream of tokens flows past it](/images/how-kv-cache-compression-works.jpg)
+
+## What the KV cache is and why it exists
+
+A decoder-only transformer generates text one token at a time. At each step, the new token is embedded, and in every layer its query vector is compared against the key vectors of all previous tokens. The resulting attention weights mix the corresponding value vectors into a summary of the relevant past, which flows upward through the layers until the model predicts the next token. Naively, this would require recomputing keys and values for the entire history at every step, turning generation of a sequence of length n into work proportional to n squared in the prefill-like recomputation sense, and making long outputs painfully slow.
+
+The KV cache eliminates that waste. When a token is first processed, its key and value vectors in each layer are stored. Later steps reuse them directly. The per-step cost of attention still grows linearly with context length, because the new query must be compared against every stored key, but the expensive projection computations for old tokens are never repeated. This is the standard trade: memory in exchange for compute. During the initial prompt-processing phase, called prefill, the cache is built for the whole prompt at once, which is compute-heavy and parallel. During generation, called decode, one token at a time is appended, and the work is dominated by reading the cache and the weights from memory.
+
+The size arithmetic is simple and unforgiving. Cache bytes equal two, for keys and values, multiplied by the number of layers, multiplied by the number of key-value heads, multiplied by the dimension of each head, multiplied by the number of tokens, multiplied by the bytes per stored number. Consider a representative 70-billion-parameter model with 80 layers, 8 key-value heads per layer under grouped-query attention, a head dimension of 128, and 16-bit storage. Per token, that is 2 times 80 times 8 times 128 times 2 bytes, which works out to about 327 kilobytes per token. A single 128,000-token conversation therefore needs roughly 42 gigabytes of cache, comparable to a large fraction of the memory of a high-end data center GPU, before counting the model weights at all. Serve many users at once, as any production system must, and the cache, not the weights, becomes the binding constraint on how many requests fit on one machine.
+
+<Callout title="The one-sentence version" tone="green">
+KV cache compression shrinks the stored key and value vectors that let a transformer attend to its past, by discarding unimportant tokens, storing numbers with fewer bits, exploiting mathematical redundancy, or redesigning attention so less needs to be stored in the first place.
+</Callout>
+
+## Why the cache hurts twice: capacity and bandwidth
+
+The cache imposes two distinct costs, and compression techniques differ in which cost they relieve. The first is capacity. GPU memory is finite and expensive. Every gigabyte spent on cache is a gigabyte unavailable for model weights, activations, or other users' caches. In serving systems, throughput is often limited by how many sequences can be batched together, and batch size is limited by cache memory. Halving the cache can roughly double the number of concurrent requests, which translates directly into lower cost per token.
+
+The second cost is bandwidth. During decode, generating one token requires reading essentially the entire cache, because the new query attends to all previous positions in every layer. Modern accelerators can perform far more arithmetic per second than they can fetch bytes from memory, so decode is typically memory-bandwidth-bound rather than compute-bound. A 42-gigabyte cache read once per token, on hardware with a few terabytes per second of bandwidth, sets a hard floor on latency per token no matter how fast the arithmetic units are. Compression that reduces bytes read per step therefore speeds up generation directly, while compression that only reduces capacity, such as offloading to CPU memory, may help throughput while hurting latency.
+
+This dual cost explains why so many different techniques coexist. Eviction reduces both capacity and bandwidth, because discarded tokens are neither stored nor read, but risks losing information. Quantization reduces both as well, at the price of dequantization work and numerical error. Offloading reduces GPU capacity pressure but adds transfer latency. Sparse attention keeps the full cache stored but reads only a selected subset per step, saving bandwidth without saving capacity. A serious deployment often combines several of these, and evaluating any one of them requires stating which cost it is meant to relieve.
+
+## The structure that makes compression possible
+
+If attention used the cache uniformly, compression would be hopeless. It does not. Decades of measurement, compressed into a few years of intense research, have revealed strong regularities. First, attention is sparse in practice: for a given query, a small fraction of past tokens receives most of the weight. Second, some tokens are persistent heavy hitters, receiving high attention from many later positions; these often include delimiters, key entities, and instruction tokens. Third, the very first tokens attract disproportionate attention as attention sinks, a parking spot for softmax probability mass, and removing them destabilizes generation even though their content is nearly irrelevant. Fourth, recent tokens matter disproportionately for local coherence, grammar, and style. Fifth, different layers and heads behave differently: some heads are local, some are retrieval-oriented, some are nearly uniform, and lower and upper layers tend to need different amounts of history.
+
+Keys and values also have different statistical personalities, which matters for quantization. Keys, especially after rotary position embeddings are applied, tend to contain outlier channels: a few dimensions with consistently large magnitudes across tokens. Values tend to have outlier tokens: a few positions whose vectors are unusually large across many dimensions. These patterns are stable enough that compression schemes can be designed around them, choosing per-channel scales for keys and per-token scales for values, for example.
+
+Finally, the cache is redundant in a linear-algebraic sense. The key and value matrices for a long context often have rapidly decaying singular values, meaning most of their energy lives in a low-dimensional subspace. Neighboring tokens, especially in middle layers, have similar representations. And adjacent layers frequently produce correlated keys and values. Every compression family is, at heart, an attempt to cash in one of these regularities before it runs out.
+
+## Eviction and pruning: deciding which tokens to forget
+
+The most intuitive family simply deletes cache entries. The design questions are which tokens to keep, how many, and whether the decision is made once or continuously. The simplest policy, a sliding window that keeps only recent tokens, fails catastrophically unless the initial sink tokens are also retained, as the StreamingLLM work demonstrated. With sinks plus a recent window, a model can generate coherently for effectively unbounded lengths with fixed memory, which is ideal for streaming chat but useless when the task requires recalling a fact from the middle of a long document.
+
+Heavy-hitter eviction, exemplified by H2O, keeps tokens that have accumulated the most attention weight so far, alongside recent tokens. The intuition is that past attention predicts future attention: a token many queries have needed is likely to be needed again. H2O-style policies can typically discard half or more of the cache with modest quality loss on many benchmarks, and they work online during generation without knowing future queries.
+
+A different moment to prune is right after prefill, when the whole prompt is available and a small set of observation queries, often the last few prompt tokens or the instruction portion, can be used to estimate which prompt tokens will matter. SnapKV is the best-known example: it clusters attention from an observation window to select important positions per head, then keeps those plus recent tokens. Because different heads select different positions, the retained set is per-head rather than global. PyramidKV adds the observation that lower layers need more retained tokens than upper layers, allocating a fixed budget in a pyramid shape across depth. Related methods score tokens by attention weighted by value norms, or by gradient-based importance, to avoid protecting tokens that receive weight but transfer little information, the sink-token trap in reverse.
+
+Eviction has a fundamental weakness: it is irreversible and query-blind about the future. A token that looks unimportant during prefill may be exactly what a later question asks about. Needle-in-a-haystack tests, where a single fact is buried in a long document and then queried, expose this brutally. Eviction policies tuned on perplexity can look excellent while quietly destroying exact recall. This does not make eviction useless; for open-ended generation, summarization, and chat, aggressive eviction is often nearly free. It means the acceptable eviction rate depends on whether the workload is recall-critical, and honest evaluation must include retrieval-style tests, not just average-case language modeling.
+
+<Callout title="The recall trap" tone="amber">
+Eviction methods can preserve average perplexity while deleting the one token a later question needs. Any cache policy intended for document question answering, code bases, or legal and medical records must be validated on exact-retrieval tests, not only on perplexity or generic benchmarks.
+</Callout>
+
+## Quantization: fewer bits per number
+
+Quantization keeps every token but stores each number more cheaply, typically reducing 16-bit floating point values to 8, 4, or even 2 bits. An 8-bit cache halves memory with usually negligible quality loss and is close to a free win. Four bits quarters the cache and is the current sweet spot for many deployments. Two bits is where research gets interesting and quality gets fragile.
+
+The naive approach, applying one scale to a whole tensor, fails because of outliers. A single large value forces a coarse grid that crushes small values to zero. Modern KV quantization is therefore mostly about grouping and scale placement. KIVI, an influential method, quantizes keys per channel and values per token, matching the outlier structure described earlier, and keeps a small recent window in full precision because the newest tokens are both sensitive and not yet accumulated into groups. With 2-bit storage plus that residual window, KIVI reported near-lossless behavior on several long-context tasks while shrinking the cache several-fold. KVQuant pushes further with per-channel scales, non-uniform quantization grids fitted to the actual distribution, and special handling that stores a tiny fraction of outlier values in full precision.
+
+Other refinements include rotating vectors before quantization so energy spreads evenly across dimensions, an idea borrowed from weight quantization, and using vector quantization, where small groups of numbers are replaced by indices into a learned codebook. Product quantization and related codebook methods can reach very low effective bit rates, but they add lookup and reconstruction complexity in the attention inner loop.
+
+Quantization interacts with hardware. The benefit is realized only if the attention kernel can consume low-bit data efficiently, ideally fusing dequantization into the attention computation so the full-precision cache is never materialized. Fused kernels that read 4-bit keys and values, expand them on the fly in registers, and accumulate in higher precision are what turn a theoretical memory saving into measured latency and throughput gains. Without kernel support, quantization can save capacity while saving no time, or even costing time.
+
+## Low-rank compression: the cache lives in a smaller subspace
+
+Low-rank methods start from a linear-algebra observation: the matrix of keys for a long context, and likewise the matrix of values, often has most of its variance concentrated in a modest number of directions. If so, each key can be approximated by its coordinates in that reduced basis, storing perhaps half or a quarter as many numbers per token, and the original vectors can be reconstructed approximately when needed, or the attention computation can be rearranged to work directly in the compressed space.
+
+Palu is a representative approach: it decomposes the key and value projection matrices themselves, so the model produces low-dimensional keys and values directly, storing the compressed form and reconstructing during attention with fused kernels. Because the decomposition is applied to the weights offline, there is no per-request fitting cost. Other methods perform singular value decomposition on the actual cache at runtime, adapting to the specific context, which can compress harder but costs time and complicates serving. LoRC and related work explore caching in a transformed space with corrections for the approximation error.
+
+Low-rank compression has an attractive property: it degrades gracefully. Rank is a smooth dial, and error is spread across all tokens rather than concentrated in deleted ones, so exact-recall behavior tends to survive better than under aggressive eviction at the same budget. Its weakness is that the achievable rank reduction varies by layer and head, and the reconstruction arithmetic can eat the bandwidth savings if kernels are not carefully fused. It also composes well with quantization: compress to a lower dimension first, then store those coordinates in few bits, multiplying the savings.
+
+## Token merging and pooling: many tokens, fewer entries
+
+Between deleting tokens and keeping them all sits merging: combine several cache entries into one representative entry. Adjacent tokens often carry similar information, especially in repetitive or boilerplate text, so averaging their keys and values, possibly weighted by attention importance, can halve the cache with less damage than discarding half the tokens outright. Pooling approaches apply the same idea in blocks, and some methods learn or fit merging decisions based on key similarity.
+
+Merging is particularly appealing for values, where an averaged value still conveys roughly the right content, and more delicate for keys, because attention scores are sensitive to key geometry and position information embedded by rotary embeddings. Merged entries also raise a positional question: a merged token occupies which position for future rotary computations? Practical systems handle this by keeping position handling in the keys as stored, accepting approximation. Merging shines in multimodal models, where image or audio tokens are numerous and highly redundant, and it is an active area there. For pure text, it is usually a secondary tool compared with eviction and quantization, but it composes with both.
+
+## Architectural compression: store less by design
+
+The deepest savings come from changing the model so the cache is smaller before any compression is applied. Multi-query attention shares a single key-value head across all query heads, shrinking the cache by the head count, at some quality cost. Grouped-query attention, now standard in open models, is the compromise: a handful of key-value heads shared among groups of query heads. The example earlier, 8 key-value heads serving 64 query heads, already reflects an eightfold architectural saving relative to classic multi-head attention.
+
+Multi-head latent attention, introduced with DeepSeek's models, goes further. Instead of caching keys and values per head, the model caches a single compressed latent vector per token, from which per-head keys and values are reconstructed on the fly. The cache per token can be several times smaller than grouped-query attention at comparable quality, at the cost of extra reconstruction compute during decode, which is a good trade when decode is bandwidth-bound and arithmetic is comparatively free.
+
+Cross-layer sharing attacks the layer multiplier. In cross-layer attention, some layers reuse the keys and values computed by a neighboring layer instead of maintaining their own cache, halving or better the total. YOCO-style designs go further, sharing a single global cache across many decoder layers. These ideas require training or at least careful adaptation; they cannot be bolted onto an arbitrary pretrained model. But for new model designs, architectural compression is often the largest single lever, and it stacks with quantization and eviction on top.
+
+<Callout title="Where the biggest wins usually are" tone="blue">
+For an existing model, 4-bit quantization plus moderate eviction is usually the best effort-to-benefit ratio. For a new model, architectural choices such as grouped-query or latent attention and cross-layer sharing shrink the cache before any runtime technique is applied, and everything else stacks on top.
+</Callout>
+
+## Sparse access, paging, and offloading: keep everything, read less
+
+A final family refuses to discard or degrade anything and instead changes how the cache is accessed. PagedAttention, the memory management scheme behind vLLM, stores the cache in fixed-size blocks allocated on demand, eliminating fragmentation and enabling sharing of common prefixes across requests. It does not compress the logical cache, but by wasting far less memory it often delivers compression-like gains in serving throughput, and prefix sharing means a long shared system prompt or document is stored once for many users.
+
+Sparse attention methods such as Quest and SparQ estimate, cheaply, which blocks or tokens a query will attend to, then load only those. Quest keeps per-block statistics of key ranges to bound possible attention scores and selects the most promising pages per query. The full cache remains in memory, so capacity is unchanged, but bytes read per decode step fall sharply, which is exactly what latency-bound generation needs. The risk is estimation error: if the selector misses a token the true attention would have weighted heavily, quality dips for that step.
+
+Offloading moves some or all of the cache to CPU memory or even disk, streaming it back as needed, sometimes with the GPU computing attention on the portion it holds while transfers proceed in parallel. Offloading enables contexts far beyond GPU memory and is valuable for single-user, latency-tolerant workloads. For high-throughput serving it usually loses to compression, because bandwidth to CPU memory is far lower than GPU memory bandwidth. Hybrid systems combine everything: quantized cache on GPU, eviction for the least useful entries, offloading for the rest, and sparse selection to decide what to fetch.
+
+## Comparing the families
+
+| Family | What it reduces | Typical saving | Main risk | Needs retraining |
+| --- | --- | --- | --- | --- |
+| Eviction and pruning | Capacity and bandwidth | 2x to 8x | Irreversible loss of recall-critical tokens | No |
+| Quantization | Capacity and bandwidth | 2x to 4x, more at 2 bits | Numerical error, kernel complexity | No |
+| Low-rank compression | Capacity and bandwidth | About 2x, more when combined | Reconstruction compute, variable rank | Usually no |
+| Token merging | Capacity and bandwidth | About 2x | Blurred keys and positions | No |
+| Architectural redesign | Capacity and bandwidth | 4x to 16x versus classic attention | Must be designed into the model | Yes |
+| Sparse access | Bandwidth only | Large latency gains | Selector misses important tokens | No |
+| Paging and prefix sharing | Wasted capacity | Workload-dependent | Implementation complexity | No |
+| Offloading | GPU capacity only | Enables very long contexts | Transfer latency | No |
+
+## Evaluation pitfalls and honest measurement
+
+KV cache compression papers are easy to misread, and deployment decisions made from headline numbers often disappoint. Perplexity on generic text is the weakest signal: it averages over tokens, most of which are predictable from local context, so it barely notices the loss of a distant fact. Long-context question answering, needle retrieval at multiple depths, multi-document reasoning, and code completion with distant definitions are far more discriminating. A method should be reported at a stated memory budget, including scales, codebooks, indices, and any full-precision residual window, because auxiliary data can quietly consume the claimed savings, especially at 2 bits where metadata overhead is proportionally large.
+
+Speed claims need the same care. Compression that is not fused into the attention kernel may save memory while adding dequantization passes that cost more time than they save. Batch size matters too: at small batch, decode latency is dominated by weight reads, and cache compression barely moves it; at large batch or long context, cache reads dominate and compression shines. Prefill cost is separate again: eviction decisions, decomposition, and quantization during prefill add latency before the first token, which matters for interactive use. The honest report includes quality on retrieval-sensitive tasks, true bytes per token, prefill overhead, decode latency at realistic batch sizes, and maximum concurrent sequences, all against the same uncompressed baseline.
+
+There is also a subtle interaction with sampling and generation length. Small cache errors compound over long generations, so a method that looks lossless over 100 output tokens may drift over 4,000. Reasoning models that generate very long chains of thought are an especially demanding case, because the cache holds the model's own intermediate reasoning, and corrupting or deleting early steps can derail later ones. Evaluating compression on long-generation reasoning tasks is increasingly essential and still not standard.
+
+## Choosing a strategy in practice
+
+For most teams serving an existing open model, the pragmatic path is staged. Start with grouped-query attention as given, enable paged cache management with prefix sharing, and turn on 8-bit then 4-bit KV quantization with fused kernels, verifying quality on your own retrieval-heavy evals. That combination is close to free and often doubles effective capacity. If contexts are long and recall demands are moderate, add conservative eviction that protects sink tokens, recent tokens, and heavy hitters, and measure needle retrieval before and after. If the workload is streaming generation without long-range recall, aggressive sink-plus-window policies give fixed memory and are hard to beat.
+
+If you are training or fine-tuning a model, invest in architecture: latent or grouped-query attention, possible cross-layer sharing, and training-time awareness of quantization so the model tolerates low-bit caches gracefully. If you are building a research system for million-token contexts, expect to combine everything and to lean on sparse access and offloading, accepting that exact attention over the full cache at every step is simply not the right algorithm at that scale. In all cases, treat the cache budget as a product decision: it trades cost, latency, context length, and recall against each other, and the right point depends on what users actually ask the model to remember.
+
+## Open problems
+
+Several questions remain genuinely open. Learned compression, where a small network is trained to compress cache entries for future queries, could beat hand-designed policies but must generalize across tasks. Adaptive budgets that spend memory where the current request needs it, per layer, per head, and per token, are promising but complicate serving systems built around uniform blocks. The interaction between compression and reasoning models, mixture-of-experts routing, and multimodal token streams is only beginning to be mapped. And there is a theoretical itch: attention with a compressed cache is an approximation to a computation whose exact form may itself be wasteful, and architectures with inherently sublinear memory, such as state-space and linear-attention hybrids, may eventually make the KV cache a transitional technology. Until then, compressing it well is one of the highest-leverage engineering problems in applied artificial intelligence.
+
+## Frequently asked questions
+
+### What exactly is stored in the KV cache?
+
+For every processed token and every transformer layer, the cache stores that token's key vector and value vector for each key-value head. Future tokens compute queries, compare them against the stored keys to get attention weights, and mix the stored values accordingly. Storing these vectors avoids recomputing them at every generation step, at the cost of memory that grows linearly with context length.
+
+### How much memory does the KV cache use for a long context?
+
+It depends on layers, key-value heads, head dimension, and precision. A representative 70-billion-parameter model with grouped-query attention uses roughly 327 kilobytes per token in 16-bit precision, so a 128,000-token conversation needs about 42 gigabytes of cache for one user. That is why cache compression, rather than model size, often limits long-context serving.
+
+### Does compressing the KV cache hurt answer quality?
+
+It can, and the failure mode depends on the method. Quantization to 8 or 4 bits is usually nearly lossless, while 2-bit storage needs careful outlier handling. Eviction preserves average quality well but can delete tokens needed for exact recall. Low-rank methods degrade gracefully. The only reliable answer comes from evaluating on retrieval-sensitive tasks resembling your workload.
+
+### What is the difference between eviction and quantization?
+
+Eviction deletes entire tokens from the cache, keeping the survivors in full precision; it bets that some tokens will never be needed again. Quantization keeps every token but stores each number with fewer bits; it bets that numerical precision is the redundancy. They compose well, and many systems use moderate amounts of both rather than an extreme of either.
+
+### Why must the first tokens be kept in the cache?
+
+Because of attention sinks: heads park excess softmax probability mass on the initial tokens, which are visible to every position. Removing them forces that mass onto arbitrary remaining tokens, destabilizing activations and collapsing generation quality, even though the initial tokens carry little semantic content. Eviction policies therefore always protect a few initial tokens.
+
+## Conclusion
+
+The KV cache is the price transformers pay for fast autoregressive generation, and at long contexts that price dominates both memory capacity and generation latency. Compression works because the cache is deeply redundant: attention is sparse, a few tokens are heavy hitters, the first tokens serve as sinks, keys and values have predictable outlier structure, the stored matrices are approximately low-rank, and neighboring layers and heads repeat each other. Each compression family cashes in a different part of that redundancy. Eviction deletes, quantization coarsens, low-rank methods project, merging averages, architectural redesigns store less from the start, and sparse or paged access reads less of what is stored.
+
+No single technique wins everywhere. The right choice depends on whether the bottleneck is capacity or bandwidth, whether the workload needs exact recall or fluent generation, and whether you control the model's architecture or only its serving stack. What is clear is that cache efficiency has become a first-class design criterion for language models, on par with parameter count and training data. As contexts grow from thousands of tokens to millions, the models that thrive will be the ones whose memory of the past is not just long, but cheap.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair nicely with the artificial intelligence and writing ideas in this article:
+
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long research papers on KV cache compression and long-context inference into clear summaries.
+- [Grammar Checker](https://meridianparagon.com/grammar-checker) — polish the writing in your artificial intelligence explainers and technical documentation.
+- [Paraphrasing Tool](https://meridianparagon.com/paraphrasing-tool) — rephrase dense technical passages into clearer language for your readers.
+- [Plagiarism Checker](https://meridianparagon.com/plagiarism-checker) — verify that your published content is original before sharing it.
+- [Hashtag Generator](https://meridianparagon.com/hashtag-generator) — find fitting hashtags when you share your transformer and inference articles on social media.

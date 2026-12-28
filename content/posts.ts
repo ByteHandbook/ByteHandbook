@@ -1,3 +1,13 @@
+import HowEccMemoryAndMemoryControllersWork from './posts/how-ecc-memory-and-memory-controllers-work.mdx';
+import HowWifi8ResearchWorks from './posts/how-wifi-8-research-works.mdx';
+import HowKvCacheCompressionWorks from './posts/how-kv-cache-compression-works.mdx';
+import HowSmartRingsMeasureHealth from './posts/how-smart-rings-measure-health.mdx';
+import HowCssSubgridWorks from './posts/how-css-subgrid-works.mdx';
+import HowSessionHijackingAndTokenTheftWork from './posts/how-session-hijacking-and-token-theft-work.mdx';
+import HowConsistentHashingWorks from './posts/how-consistent-hashing-works.mdx';
+import HowDeliveryRobotsNavigateSidewalks from './posts/how-delivery-robots-navigate-sidewalks.mdx';
+import HowPythonAsyncioEventLoopWorks from './posts/how-python-asyncio-event-loop-works.mdx';
+import HowFlashAttentionWorks from './posts/how-flash-attention-works.mdx';
 import HowSsdReadDisturbDataRetentionWork from './posts/how-ssd-read-disturb-data-retention-work.mdx';
 import HowWifiAwareNanWorks from './posts/how-wifi-aware-nan-works.mdx';
 import HowMixtureOfRecursionsModelsWork from './posts/how-mixture-of-recursions-models-work.mdx';
@@ -279,6 +289,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-ecc-memory-and-memory-controllers-work',
+    tags: ['ecc memory', 'memory controllers', 'dram', 'reliability'],
+    title: 'How ECC Memory and Memory Controllers Work: Correcting Bit Flips Before They Crash Systems',
+    description: 'SECDED codes, scrubbing, Chipkill and on-die ECC: how memory controllers detect and correct bit flips in DRAM.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ecc-memory-and-memory-controllers-work.jpg', popular: 93, Content: HowEccMemoryAndMemoryControllersWork,
+  },
+  {
+    slug: 'how-wifi-8-research-works',
+    tags: ['wi-fi 8', '802.11bn', 'wireless', 'reliability'],
+    title: 'How Wi-Fi 8 Research Works: Ultra-High Reliability Beyond Raw Speed',
+    description: 'Multi-AP coordination, seamless roaming and worst-case latency: what 802.11bn Wi-Fi 8 research is trying to fix.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wifi-8-research-works.jpg', popular: 92, Content: HowWifi8ResearchWorks,
+  },
+  {
+    slug: 'how-kv-cache-compression-works',
+    tags: ['kv cache', 'transformers', 'llm inference', 'compression'],
+    title: 'How KV Cache Compression Works: Shrinking Transformer Memory for Long Contexts',
+    description: 'Quantization, eviction, head sharing and low-rank methods: how KV cache compression makes long-context inference fit.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kv-cache-compression-works.jpg', popular: 95, Content: HowKvCacheCompressionWorks,
+  },
+  {
+    slug: 'how-smart-rings-measure-health',
+    tags: ['smart rings', 'wearables', 'sleep tracking', 'sensors'],
+    title: 'How Smart Rings Measure Health: Sleep, Recovery and Heart Rate From Your Finger',
+    description: 'PPG sensors, temperature and motion data: how smart rings estimate sleep, recovery and heart rate, and where they fall short.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-smart-rings-measure-health.jpg', popular: 91, Content: HowSmartRingsMeasureHealth,
+  },
+  {
+    slug: 'how-css-subgrid-works',
+    tags: ['css', 'subgrid', 'grid layout', 'web design'],
+    title: 'How CSS Subgrid Works: Aligning Nested Layouts to the Parent Grid',
+    description: 'How CSS subgrid lets nested elements align to parent grid tracks, with practical card and form layout patterns.',
+    category: 'Web Development', date: '2026-12-28', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-subgrid-works.jpg', popular: 90, Content: HowCssSubgridWorks,
+  },
+  {
+    slug: 'how-session-hijacking-and-token-theft-work',
+    tags: ['session hijacking', 'token theft', 'authentication', 'security'],
+    title: 'How Session Hijacking and Token Theft Work: Stealing Logins Without Passwords',
+    description: 'Cookie theft, infostealers and adversary-in-the-middle kits: how session tokens are stolen and how to defend them.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-session-hijacking-and-token-theft-work.jpg', popular: 96, Content: HowSessionHijackingAndTokenTheftWork,
+  },
+  {
+    slug: 'how-consistent-hashing-works',
+    tags: ['consistent hashing', 'distributed systems', 'caching', 'databases'],
+    title: 'How Consistent Hashing Works: Distributing Data Without Reshuffling Everything',
+    description: 'Hash rings, virtual nodes and bounded loads: how consistent hashing distributes data across changing server fleets.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-consistent-hashing-works.jpg', popular: 94, Content: HowConsistentHashingWorks,
+  },
+  {
+    slug: 'how-delivery-robots-navigate-sidewalks',
+    tags: ['delivery robots', 'robotics', 'lidar', 'cities'],
+    title: 'How Delivery Robots Navigate Sidewalks: Sensors, Maps and Curbside Manners',
+    description: 'Lidar, cameras, localization and remote assistance: how sidewalk delivery robots find their way safely.',
+    category: 'Technology', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-delivery-robots-navigate-sidewalks.jpg', popular: 92, Content: HowDeliveryRobotsNavigateSidewalks,
+  },
+  {
+    slug: 'how-python-asyncio-event-loop-works',
+    tags: ['python', 'asyncio', 'event loop', 'concurrency'],
+    title: "How Python's Asyncio Event Loop Works: Cooperative Concurrency on One Thread",
+    description: 'Coroutines, tasks, selectors and callbacks: how the asyncio event loop juggles thousands of operations on one thread.',
+    category: 'Programming', date: '2026-12-28', readTime: 33, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-python-asyncio-event-loop-works.jpg', popular: 94, Content: HowPythonAsyncioEventLoopWorks,
+  },
+  {
+    slug: 'how-flash-attention-works',
+    tags: ['flashattention', 'transformers', 'gpu', 'llm inference'],
+    title: 'How FlashAttention Works: Exact Attention Without the Memory Wall',
+    description: 'Tiling, online softmax and SRAM-aware IO: how FlashAttention computes exact attention far faster on GPUs.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-flash-attention-works.jpg', popular: 95, Content: HowFlashAttentionWorks,
+  },
   {
     slug: 'how-ssd-read-disturb-data-retention-work',
     tags: ['ssd', 'nand flash', 'data retention', 'storage'],
