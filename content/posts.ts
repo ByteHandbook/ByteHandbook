@@ -1,3 +1,13 @@
+import HowLinkersAndLoadersWork from './posts/how-linkers-and-loaders-work.mdx';
+import HowLeoConstellationsRouteTraffic from './posts/how-leo-constellations-route-traffic.mdx';
+import HowVectorDatabasesWork from './posts/how-vector-databases-work.mdx';
+import HowHearingAidsProcessSound from './posts/how-hearing-aids-process-sound.mdx';
+import HowServiceWorkersAndPwasWork from './posts/how-service-workers-and-pwas-work.mdx';
+import HowSimSwappingAttacksWork from './posts/how-sim-swapping-attacks-work.mdx';
+import HowLsmTreeStorageEnginesWork from './posts/how-lsm-tree-storage-engines-work.mdx';
+import HowIndustrialRobotsAreProgrammed from './posts/how-industrial-robots-are-programmed.mdx';
+import HowKotlinCoroutinesWork from './posts/how-kotlin-coroutines-work.mdx';
+import HowModelQuantizationWorks from './posts/how-model-quantization-works.mdx';
 import HowCompilersGenerateMachineCode from './posts/how-compilers-generate-machine-code.mdx';
 import How6gResearchWorks from './posts/how-6g-research-works.mdx';
 import HowRetrievalAugmentedGenerationWorks from './posts/how-retrieval-augmented-generation-works.mdx';
@@ -159,6 +169,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-linkers-and-loaders-work',
+    tags: ['linkers','loaders','compilers','binaries','operating systems'],
+    title: 'How Linkers and Loaders Work: Symbols, Relocation, and the Moment a Program Comes Alive',
+    description: 'Object files, symbol resolution, relocation, GOT and PLT, static versus dynamic linking, and the loader steps that turn a file on disk into a running process.',
+    category: 'Programming', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-linkers-and-loaders-work.jpg', popular: 84, Content: HowLinkersAndLoadersWork,
+  },
+  {
+    slug: 'how-leo-constellations-route-traffic',
+    tags: ['satellite internet','leo','laser links','routing','networks'],
+    title: 'How Low-Earth-Orbit Constellations Route Traffic: Laser Links, Handoffs, and a Network That Never Sits Still',
+    description: 'Phased-array terminals, laser inter-satellite links, handoffs every few minutes, and routing across a topology that rearranges itself continuously.',
+    category: 'Technology', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-leo-constellations-route-traffic.jpg', popular: 86, Content: HowLeoConstellationsRouteTraffic,
+  },
+  {
+    slug: 'how-vector-databases-work',
+    tags: ['vector databases','embeddings','ann','hnsw','rag'],
+    title: 'How Vector Databases Work: Embeddings, ANN Indexes, and Searching by Meaning',
+    description: 'Embeddings, similarity metrics, HNSW and IVF indexes, product quantization, metadata filtering, and hybrid search: the machinery behind search by meaning.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-vector-databases-work.jpg', popular: 93, Content: HowVectorDatabasesWork,
+  },
+  {
+    slug: 'how-hearing-aids-process-sound',
+    tags: ['hearing aids','audio processing','dsp','beamforming','accessibility'],
+    title: 'How Hearing Aids Process Sound: Microphones, Feedback Cancellation, and Personalized Amplification',
+    description: 'Directional microphones, wide dynamic range compression, adaptive feedback cancellation, and neural noise reduction inside a device smaller than a coin.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-hearing-aids-process-sound.jpg', popular: 81, Content: HowHearingAidsProcessSound,
+  },
+  {
+    slug: 'how-service-workers-and-pwas-work',
+    tags: ['service workers','pwa','offline','web development','caching'],
+    title: 'How Service Workers and PWAs Work: Offline Caching, Background Sync, and Apps Without an App Store',
+    description: 'The service worker lifecycle, cache strategies, background sync, push, and installability: how web apps keep working with no connection at all.',
+    category: 'Web Development', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-service-workers-and-pwas-work.jpg', popular: 88, Content: HowServiceWorkersAndPwasWork,
+  },
+  {
+    slug: 'how-sim-swapping-attacks-work',
+    tags: ['sim swapping','social engineering','account security','2fa','cybersecurity'],
+    title: 'How SIM Swapping Attacks Work: Social Engineering, Number Takeover, and Defending Your Accounts',
+    description: 'How attackers talk carriers into moving your number, why SMS codes fail afterward, and the carrier locks and passkeys that actually stop the takeover.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sim-swapping-attacks-work.jpg', popular: 90, Content: HowSimSwappingAttacksWork,
+  },
+  {
+    slug: 'how-lsm-tree-storage-engines-work',
+    tags: ['lsm tree','storage engines','databases','compaction','rocksdb'],
+    title: 'How LSM-Tree Storage Engines Work: Memtables, Compaction, and Why Writes Got Fast',
+    description: 'Memtables, write-ahead logs, SSTables, leveled compaction, and bloom filters: the write-optimized design inside RocksDB, Cassandra, and LevelDB.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-lsm-tree-storage-engines-work.jpg', popular: 85, Content: HowLsmTreeStorageEnginesWork,
+  },
+  {
+    slug: 'how-industrial-robots-are-programmed',
+    tags: ['industrial robots','robotics','kinematics','automation','safety'],
+    title: 'How Industrial Robots Are Programmed: Kinematics, Teach Pendants, and Safety-Critical Control',
+    description: 'Forward and inverse kinematics, teach pendants, trajectory planning, vision guidance, and the safety systems that let robots work beside people.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-industrial-robots-are-programmed.jpg', popular: 82, Content: HowIndustrialRobotsAreProgrammed,
+  },
+  {
+    slug: 'how-kotlin-coroutines-work',
+    tags: ['kotlin','coroutines','concurrency','android','programming'],
+    title: 'How Kotlin Coroutines Work: Suspension, Structured Concurrency, and Dispatchers',
+    description: 'Suspension points, continuations, structured concurrency, dispatchers, and flows: how Kotlin runs thousands of concurrent tasks on a handful of threads.',
+    category: 'Programming', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-coroutines-work.jpg', popular: 87, Content: HowKotlinCoroutinesWork,
+  },
+  {
+    slug: 'how-model-quantization-works',
+    tags: ['quantization','neural networks','int8','llm','edge ai'],
+    title: 'How Model Quantization Works: Shrinking Neural Networks From Float32 to INT4',
+    description: 'Post-training quantization, quantization-aware training, GPTQ and AWQ, and the accuracy trade-offs of running large models in 8, 4, or fewer bits.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-model-quantization-works.jpg', popular: 92, Content: HowModelQuantizationWorks,
+  },
   {
     slug: 'how-compilers-generate-machine-code',
     tags: ['compilers','code generation','register allocation','instruction selection','assembly'],

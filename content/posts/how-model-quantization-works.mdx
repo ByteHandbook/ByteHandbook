@@ -1,0 +1,193 @@
+import { Callout } from '@/components/Callout';
+
+## The arithmetic of fitting intelligence into smaller boxes
+
+A modern neural network is, at bottom, an enormous collection of numbers. A large language model with seventy billion parameters stores seventy billion weights, and if each weight is a 32-bit floating-point number, the weights alone occupy 280 gigabytes — more memory than most servers have, let alone a laptop or a phone. Even at 16 bits per weight, the model needs 140 gigabytes just to exist in memory, before accounting for the activations, caches, and overhead of actually running it. For years, this arithmetic confined large models to data centers with racks of specialized accelerators, and every inference request paid the cost of moving those gigabytes from memory to compute units, over and over, token after token.
+
+**Model quantization** is the set of techniques that break this arithmetic. Quantization represents weights — and sometimes activations — with fewer bits: 8 bits instead of 16, 4 bits instead of 8, occasionally even fewer. A 70-billion-parameter model quantized to 4 bits per weight fits in roughly 35 gigabytes, small enough for a single high-end consumer graphics card or a well-equipped workstation. An 8-billion-parameter model at 4 bits fits in about 4 gigabytes and can run on a phone. The startling part is not that this compression is possible; it is that it works so well. Carefully quantized models often lose only a small fraction of their accuracy, sometimes almost none that benchmarks can detect, while running faster and using a fraction of the memory and energy.
+
+This guide explains how quantization actually works: the mathematics of mapping floating-point values onto small integer grids, the difference between quantizing after training and training with quantization in mind, the calibration methods that protect accuracy, the modern algorithms — GPTQ, AWQ, SmoothQuant, and their relatives — that made 4-bit language models practical, and the hardware realities that decide when fewer bits genuinely mean faster inference. It also covers the failure modes, because quantization done carelessly produces models that are smaller, faster, and quietly wrong.
+
+![Illustration of a large glowing neural network gradually compressing into a compact dense chip, with floating particles becoming fewer larger blocks along a staircase of decreasing precision tiles](/images/how-model-quantization-works.jpg)
+
+## Why fewer bits help so much
+
+Quantization pays off through three separate mechanisms, and it is worth distinguishing them because different techniques exploit different ones.
+
+**Memory capacity.** The most obvious benefit is simply fitting. Model weights must reside in memory, and memory is often the binding constraint: a graphics card with 24 gigabytes either holds the model or it does not. Halving the bits per weight halves the footprint, which can move a model from a multi-GPU server to a single card, or from a card to a laptop, or from a laptop to a phone. This is a threshold effect — below the threshold, deployment is impossible; above it, everything else is optimization.
+
+**Memory bandwidth.** Inference, especially generating text one token at a time, is usually limited not by arithmetic but by how fast weights can be streamed from memory into the compute units. For each token, essentially the entire model must be read. If the weights occupy half as many bytes, they can be read in roughly half the time, and token generation speeds up accordingly — even if the arithmetic itself is performed after converting values back to higher precision. This is why weight-only quantization speeds up language model decoding so dramatically on consumer hardware: the bottleneck was never multiplication, it was delivery.
+
+**Compute throughput.** When both weights and activations are quantized to integers, the arithmetic itself can run on integer units that perform more operations per second and per watt than floating-point units. Eight-bit integer matrix multiplication on modern accelerators is typically two or more times faster than 16-bit floating point, and the gap grows at lower precision on hardware that supports it. This benefit matters most for large-batch inference and for training-adjacent workloads, where arithmetic rather than bandwidth dominates.
+
+There is also an energy dimension that cuts across all three: moving and processing fewer bits consumes less power, which matters enormously at data-center scale and decides battery life on edge devices. Quantization is therefore not a niche compression trick. It is one of the main reasons capable AI models now run in browsers, phones, cars, and laptops instead of only in the cloud.
+
+<Callout title="Smaller is not automatically faster" tone="orange">
+  Quantization only speeds up inference if the hardware and software stack can exploit the lower precision, or if memory bandwidth was the bottleneck. On hardware without fast low-bit kernels, a 4-bit model may run no faster than an 8-bit one, because values are unpacked back to floating point before use. Always measure on the target device rather than assuming the bit-width ratio becomes a speed ratio.
+</Callout>
+
+## Number formats: from float32 down to int4
+
+To understand quantization, start with what is being replaced. A **float32** value uses 32 bits: a sign bit, an exponent that sets the scale, and a mantissa that sets the precision within that scale. This gives it enormous dynamic range — it can represent both 0.0000001 and 100,000,000 — and about seven decimal digits of precision. Neural network weights, however, use almost none of that range. Trained weights typically cluster near zero, mostly within a range like minus two to plus two, with a bell-shaped distribution. Storing them in float32 is like measuring the height of a doorway with an instrument designed for interplanetary distances.
+
+**Float16** and **bfloat16** cut the format to 16 bits. Float16 keeps more mantissa precision but a narrower range; bfloat16 keeps float32's exponent range with a shorter mantissa, which makes it forgiving during training. Most large models are trained and served in one of these 16-bit formats today, so they are the realistic baseline: quantization usually means going below 16 bits, not below 32.
+
+**INT8** quantization stores each weight as an 8-bit integer, one of 256 possible values, together with scale information that maps those integers back to real numbers. **INT4** goes further: 16 possible values per weight. At that point the representation is extremely coarse — a weight that was 0.137 might become the grid point nearest to it, with an error that is large relative to the value itself. That models survive this at all is a testament to redundancy: billions of weights, each slightly wrong, can still compute nearly the right function, especially when the errors are chosen cleverly rather than by naive rounding. Research formats push further still — 3-bit, 2-bit, and even 1-bit schemes exist — but accuracy degrades sharply, and 4-bit remains the practical sweet spot for large language models while 8-bit is the safe standard for many vision and speech models.
+
+| Format | Bits per weight | 70B model size | Typical role |
+| --- | --- | --- | --- |
+| Float32 | 32 | about 280 GB | Training master weights, reference |
+| Float16 / BFloat16 | 16 | about 140 GB | Standard training and serving |
+| INT8 | 8 | about 70 GB | Safe quantization, wide hardware support |
+| INT4 | 4 | about 35 GB | Aggressive LLM compression, consumer GPUs |
+| INT3 / INT2 | 3 or 2 | about 26 GB or 17.5 GB | Experimental, noticeable quality loss |
+
+## The core mathematics: scales and zero points
+
+Quantization is a mapping between real numbers and a small set of integers. In the standard **affine** scheme, a real value `x` is converted to an integer `q` using a **scale** `s` and a **zero point** `z`:
+
+```text
+q = round(x / s) + z          (quantize, then clamp to the integer range)
+x ≈ s * (q - z)               (dequantize, approximately recovering x)
+```
+
+The scale is the size of one quantization step: the distance between adjacent representable values. The zero point shifts the grid so that real zero is represented exactly, which matters because zero is a meaningful value in neural networks — padding, sparsity, and rectified activations all depend on it. In **symmetric** quantization, the zero point is fixed at zero and the grid is centered, which simplifies the arithmetic considerably: dequantization is just multiplication by the scale. Symmetric schemes work well for weights, whose distributions are roughly symmetric around zero. **Asymmetric** schemes use the zero point to fit lopsided distributions, such as activations after a ReLU that are never negative, at the cost of slightly more complex math.
+
+The crucial design question is the granularity at which scales are computed. **Per-tensor** quantization uses one scale for an entire weight matrix — simple, but a single outlier weight stretches the scale and wastes precision on everything else. **Per-channel** quantization gives each output channel its own scale, which matches how weight magnitudes vary across neurons and is standard for INT8. **Group-wise** quantization, essential at 4 bits, divides each row of weights into groups — commonly 32, 64, or 128 consecutive weights — and gives every group its own scale and zero point. The scales themselves cost memory (a 16-bit scale per 64 four-bit weights adds a quarter of a bit per weight on average), but the accuracy they buy is worth far more than the overhead. Finer groups track local weight ranges more closely; coarser groups compress better. Group size is one of the main knobs on the size-versus-quality dial.
+
+Why do outliers matter so much? Because the scale must cover the full range of values in the group. If one weight is ten times larger than the rest, the quantization step becomes ten times coarser, and the small weights — the majority — get rounded to a handful of grid points, losing most of their information. Much of modern quantization research is, at heart, outlier management: detecting the few values that would wreck the grid and handling them specially so the rest can be represented finely.
+
+## What gets quantized: weights, activations, and caches
+
+Weights are the easy target. They are fixed after training, known in advance, and can be analyzed offline for as long as needed. **Weight-only quantization** — typically INT4 or INT8 weights with 16-bit activations — is the dominant approach for language models, because decoding is bandwidth-bound and shrinking the weights attacks the bottleneck directly, while keeping activations in floating point preserves accuracy where it is most fragile.
+
+**Activations** are harder. They are produced at runtime, vary with every input, and contain notorious outliers: in large transformer models, a few activation channels develop magnitudes hundreds of times larger than the rest, and naive INT8 quantization of activations collapses accuracy. Quantizing activations is nevertheless valuable when compute is the bottleneck, because integer matrix multiplication requires both operands as integers. Schemes that achieve it — SmoothQuant and its descendants — work by mathematically migrating difficulty from activations to weights, scaling activation channels down and weight channels up by the same factor so the product is unchanged but both sides become quantizable.
+
+A third target has grown important with long-context models: the **key-value cache**. During text generation, a transformer stores key and value vectors for every previous token, and at long context lengths this cache can rival the weights in size. Quantizing the KV cache to 8 or 4 bits extends usable context length on fixed hardware, with care needed because errors in cached keys affect attention patterns for all subsequent tokens.
+
+## Post-training quantization versus quantization-aware training
+
+There are two fundamentally different moments to quantize: after training is finished, or during training itself.
+
+**Post-training quantization (PTQ)** takes a finished model and converts it, using at most a small calibration dataset to measure value ranges. It requires no retraining, works on models you did not train yourself, and can be applied in minutes to hours. This is how nearly all quantized large language models are produced, because retraining a frontier model is out of the question. PTQ's challenge is that the model never had a chance to adapt to quantization error, so the conversion must be gentle and clever.
+
+**Quantization-aware training (QAT)** simulates quantization during training: weights and activations are rounded to the target grid in the forward pass (with gradients passed through approximately, using the straight-through estimator), so the model learns parameters that are robust to being quantized. QAT generally achieves better accuracy at very low precision — it is how some INT4 and even lower-bit models retain quality, and it is common for small models deployed on phones and microcontrollers, where training is cheap. Its cost is obvious: you need the training pipeline, the data, and the compute. For large pretrained models, PTQ is the only realistic option, which is why so much research effort goes into making PTQ nearly lossless.
+
+Between them sits fine-tuning approaches that adapt a quantized model with a small amount of additional training, and parameter-efficient methods that keep a quantized frozen base and train small adapter layers in full precision — the idea behind QLoRA, which made fine-tuning large models on a single consumer GPU practical by combining 4-bit weights with trainable low-rank adapters.
+
+<Callout title="Calibration data quietly decides quality" tone="green">
+  Most post-training methods measure weight and activation statistics on a small calibration set, often a few hundred examples. If that set does not resemble real inputs — wrong language, wrong domain, too little variety — the chosen scales will be wrong for production data, and accuracy will suffer in ways benchmarks on similar data may not reveal. Representative calibration is unglamorous and decisive.
+</Callout>
+
+## The algorithms that made 4-bit language models work
+
+Naive round-to-nearest quantization of a large language model to 4 bits loses noticeable quality, and to 8-bit activations it can fail catastrophically. The breakthroughs of the last few years are algorithms that choose quantized values not merely close to the original weights, but close in their effect on the model's outputs.
+
+**GPTQ** is built on a classical idea from optimal brain quantization: when you round one weight, you can adjust the remaining unquantized weights in the same row to compensate for the error, using second-order information — an approximation of the Hessian matrix that captures how sensitive the layer's output is to each weight. GPTQ processes weights column by column, quantizing each and updating the rest to absorb the damage, guided by calibration data that measures the layer's actual inputs. The result is 4-bit weight-only quantization with very small accuracy loss, computed layer by layer in a few GPU-hours even for very large models. GPTQ made the first wave of consumer-GPU language model deployments possible.
+
+**AWQ (activation-aware weight quantization)** starts from an observation: not all weights matter equally. A small fraction of weight channels — roughly one percent — are disproportionately important because they multiply large activation values. AWQ identifies these salient channels from calibration activations and protects them by scaling them up before quantization (and scaling the corresponding activations down, leaving the math unchanged), so their relative quantization error shrinks. AWQ achieves quality comparable to or better than GPTQ at 4 bits, quantizes quickly, and pairs with efficient kernels, which made it popular for serving.
+
+**SmoothQuant** targets the harder problem of quantizing both weights and activations to INT8. It observes that activation outliers are concentrated in specific channels, and applies a per-channel smoothing factor that shifts quantization difficulty from activations to weights: activations are divided by the factor, weights multiplied by it. With the right balance, both become INT8-friendly, unlocking fast integer matrix multiplication for large-batch serving where compute, not bandwidth, is the limit.
+
+Around these headline methods sits a broader ecosystem. **GGUF** formats from the llama.cpp project define a family of block quantization schemes — Q4_K_M, Q5_K_S, Q8_0 and relatives — that mix precisions across layers, keeping more sensitive tensors at higher precision, and are optimized for CPU and consumer GPU inference. **HQQ** and related methods optimize quantization parameters directly without calibration data. **SpQR** isolates outlier weights and stores them in higher precision while quantizing the rest aggressively. The pattern across all of them is the same: spend bits where sensitivity is high, save bits where it is low, and use calibration statistics to tell the difference.
+
+| Method | Target | Core idea | Typical use |
+| --- | --- | --- | --- |
+| Round-to-nearest | Weights | Round each weight to nearest grid point | Baseline, INT8 weights |
+| GPTQ | Weights, INT4 | Compensate rounding error using Hessian information | Large LLM compression |
+| AWQ | Weights, INT4 | Protect salient channels identified from activations | Fast LLM serving |
+| SmoothQuant | Weights and activations, INT8 | Migrate outlier difficulty from activations to weights | Compute-bound serving |
+| QLoRA | Weights, INT4 plus adapters | Frozen 4-bit base, trainable low-rank adapters | Fine-tuning on one GPU |
+| GGUF K-quants | Weights, mixed 2 to 8 bits | Block schemes with per-layer precision choices | CPU and consumer inference |
+
+## A concrete look at the arithmetic
+
+It helps to see how small the core operation is. Quantizing one group of weights symmetrically to INT4 looks like this:
+
+```python
+import numpy as np
+
+def quantize_group(weights, bits=4):
+    qmax = 2 ** (bits - 1) - 1          # 7 for signed INT4
+    scale = np.max(np.abs(weights)) / qmax
+    q = np.round(weights / scale).clip(-qmax - 1, qmax).astype(np.int8)
+    return q, scale
+
+def dequantize_group(q, scale):
+    return q.astype(np.float32) * scale
+
+weights = np.array([0.012, -0.083, 0.041, 0.137, -0.026, 0.058])
+q, scale = quantize_group(weights)
+restored = dequantize_group(q, scale)
+print("integers:", q)                    # values in the range -8..7
+print("scale:", scale)
+print("max error:", np.max(np.abs(weights - restored)))
+```
+
+The largest weight in the group sets the scale, and every other weight is rounded to the nearest multiple of that scale. With only sixteen grid points, the rounding errors are substantial relative to small weights — which is precisely why group size, outlier handling, and error-compensating algorithms matter. Real implementations pack two INT4 values into each byte, store scales per group, and fuse dequantization into the matrix multiplication kernel so the full-precision weight matrix is never materialized in memory. That fusion is essential: if you dequantize everything back to float16 first and then multiply, you have paid the unpacking cost and lost the bandwidth advantage that justified quantization in the first place.
+
+## Measuring whether quantization worked
+
+A quantized model must be evaluated, not assumed. The standard first check for language models is **perplexity** on held-out text: how surprised the model is by real text, compared between the original and quantized versions. A good 4-bit quantization typically raises perplexity by only a few hundredths to a few tenths of a point; a bad one raises it by whole points and produces visibly degraded text. Perplexity is a useful smoke alarm but not a complete verdict, because small perplexity changes can hide larger drops on specific capabilities.
+
+Serious evaluation therefore adds task benchmarks — question answering, reasoning, coding, instruction following — run identically on both versions, plus latency and memory measurements on the actual target hardware. The comparison that matters is never quantized versus nothing; it is quantized versus the best alternative that fits the same budget, which might be a smaller model at higher precision. A 4-bit 70-billion-parameter model usually beats a 16-bit 13-billion-parameter model of similar footprint on quality, which is the economic engine behind the whole field: quantization lets you spend a fixed memory budget on more parameters at lower precision, and that trade is usually favorable down to about 4 bits.
+
+Evaluation should also probe the edges: long contexts, rare languages, numerical reasoning, and structured output such as JSON or code, where small weight errors can flip a bracket or a digit. Quantization error is not uniformly distributed across capabilities, and the capabilities that degrade first are often the ones users notice most.
+
+## Hardware and software realities
+
+Bits on disk are only half the story; the other half is whether the execution stack can use them. Modern data-center GPUs include tensor cores for INT8 and FP8 arithmetic, and newer generations add support for 4-bit formats, but support varies widely across consumer cards, mobile chips, and CPUs. Where native low-bit arithmetic is absent, weight-only quantization still helps through bandwidth, provided kernels fuse dequantization into the multiplication. Where even fused kernels are missing, quantization may shrink the download without speeding anything up.
+
+The software ecosystem reflects these realities. Serving frameworks such as vLLM and TensorRT-LLM implement AWQ, GPTQ, and FP8 paths with fused kernels for data-center GPUs. llama.cpp and its GGUF format dominate CPU and consumer inference, with hand-tuned kernels for its block quantization schemes. On phones, vendor neural accelerators often prefer INT8 with per-channel scales, and frameworks such as Core ML and TensorFlow Lite quantize accordingly. Choosing a quantization method is therefore partly an algorithms decision and partly a compatibility decision: the best scheme is the best one your target stack actually accelerates.
+
+It is also worth noting the rise of **FP8**, an 8-bit floating-point format supported by recent accelerators. Because it retains an exponent, FP8 handles wide value ranges more gracefully than INT8 and has become popular for both training and inference in data centers, sometimes with less calibration fuss. Quantization, in other words, is not only about integers; it is about matching the number format to the statistics of the data and the capabilities of the silicon.
+
+## Failure modes and honest limits
+
+Quantization has real limits, and vendors who omit them are selling something. Below 4 bits, quality falls off a cliff for most models unless quantization-aware training or very sophisticated methods are used; 2-bit models exist and are impressive research, but they are not equivalent to their full-precision parents. Small models suffer more than large ones, because they have less redundancy to absorb error — quantizing a 1-billion-parameter model to 4 bits hurts proportionally more than doing the same to a 70-billion-parameter model. Certain layers are unusually sensitive, which is why mixed-precision schemes keep embeddings, output heads, or specific blocks at higher precision. And quantization interacts with other techniques: a model that is both heavily pruned and heavily quantized, or fine-tuned after quantization without care, can degrade in ways neither technique would cause alone.
+
+There is also a subtle distributional risk. Calibration-based methods optimize for data resembling the calibration set. A model quantized with English calibration text may degrade more on other languages; one calibrated on chat may behave worse on code. The degradation is usually modest, but it is real, and it argues for calibration sets that cover the intended deployment distribution — and for evaluating the quantized artifact, not the original model, before shipping.
+
+Finally, quantization is lossy compression of a function, and like all lossy compression it should be judged by the task. For summarization, drafting, classification, and casual chat, 4-bit models are typically indistinguishable from their parents. For exacting work — precise arithmetic, long legal documents, safety-critical extraction — the small probability shifts quantization introduces deserve explicit testing. The right question is never whether quantization loses information; it always does. The question is whether what it loses matters for what you are doing, measured rather than assumed.
+
+## Where quantization is already working
+
+The applications are now ordinary. Open-weight language models run locally on laptops and desktops through llama.cpp and similar tools, quantized to 4 or 5 bits, answering questions with no network connection and no per-token bill. Phones run on-device models for summarization, transcription, and photo features using INT8 and INT4 weights on neural accelerators. Data centers serve chat traffic with FP8 and INT8 quantization to cut cost per token, passing the savings into prices that have fallen by orders of magnitude. Cars, cameras, and industrial sensors run quantized vision models at the edge, where sending video to the cloud would be too slow, too expensive, or too private to allow. In each case the pattern is identical: quantization moves the model to where the data and the user already are, instead of forcing the data to travel to the model.
+
+## Frequently asked questions
+
+### How much accuracy does 4-bit quantization actually lose?
+
+For large language models quantized with modern methods such as GPTQ or AWQ, surprisingly little: perplexity typically rises by a few hundredths to a few tenths of a point, and benchmark scores often drop by less than one percentage point. Smaller models lose more, naive round-to-nearest loses more, and going below 4 bits loses much more. The honest answer is that it depends on the model, the method, and the task, which is why the quantized model itself should always be benchmarked before deployment.
+
+### What is the difference between GPTQ and AWQ?
+
+Both are post-training, weight-only, 4-bit methods, but they protect accuracy differently. GPTQ quantizes weights one column at a time and adjusts the remaining weights to compensate for each rounding error, using second-order sensitivity information from calibration data. AWQ identifies the small fraction of weight channels that matter most, based on activation magnitudes, and scales those channels to reduce their relative quantization error. In practice their quality is comparable, with AWQ often quantizing faster and pairing well with serving kernels, while GPTQ has the longer track record across model families.
+
+### Why not quantize everything to 1 or 2 bits and shrink models tenfold?
+
+Because accuracy collapses. Neural networks have redundancy, but not that much: at 2 bits, each weight has only four possible values, and post-training methods lose substantial quality, especially on reasoning and knowledge tasks. Research on extreme quantization, often combined with quantization-aware training, keeps improving the frontier, and mixed schemes that keep sensitive layers at higher precision help. For production use today, 4 bits is the practical floor for large models and 8 bits the comfortable standard, with lower precisions reserved for specialized cases.
+
+### Does quantization make a model faster, or only smaller?
+
+Both, when the stack cooperates. Smaller weights mean less memory traffic, and since token generation is usually limited by memory bandwidth, weight-only quantization directly speeds up decoding on most hardware. When activations are also quantized and the hardware has fast integer or FP8 units, the arithmetic itself accelerates too. The caveat is kernel support: without fused dequantization kernels for the chosen format, a quantized model can be smaller without being faster. Measure on the target device with the target framework.
+
+### Should I use a bigger quantized model or a smaller full-precision one?
+
+Given a fixed memory budget, the bigger quantized model usually wins. A 70-billion-parameter model at 4 bits generally outperforms a 13-billion-parameter model at 16 bits in a similar footprint, because parameter count contributes more capability than per-weight precision beyond a point. The exception is when latency, hardware support, or a specific precision-sensitive task dominates, or when the smaller model is newer and better trained. Compare candidates on your own tasks and hardware rather than by parameter count alone.
+
+## Conclusion
+
+Model quantization works by mapping the bell-shaped distribution of neural network weights onto small integer grids — 8 bits for safety, 4 bits for aggressive compression — using scales and zero points computed per channel or per group, with calibration data revealing where precision matters. Post-training methods such as GPTQ, AWQ, and SmoothQuant choose quantized values that preserve the model's outputs rather than merely approximating its weights, handling the outliers that would otherwise wreck the grid. Quantization-aware training goes further when retraining is possible, teaching the model to be robust to its own compression. The payoff is threefold: models fit in far less memory, stream from that memory far faster, and can run on integer hardware that is quicker and more energy-efficient than floating point.
+
+The deeper significance is distributional. Quantization is what moved capable AI from a handful of data centers onto laptops, phones, and edge devices, changing who can run these models, at what cost, and with what privacy. It trades a measurable sliver of accuracy for an enormous gain in reach — and the craft lies in measuring that sliver honestly, on the real model, the real tasks, and the real hardware, rather than assuming the trade is free. Done with that discipline, quantization is not a compromise. It is the reason modern models fit into the world.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with the artificial intelligence work in this guide:
+
+- [What Is a GPU](https://meridianparagon.com/blog/what-is-a-gpu) — understand the hardware that quantized models run on and why memory bandwidth matters.
+- [Data Size Converter](https://meridianparagon.com/data-size-converter) — convert between bytes, megabytes, and gigabytes when planning model footprints.
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long technical documents into their essential points.
+- [Grammar Checker](https://meridianparagon.com/grammar-checker) — catch grammar, spelling, and punctuation errors before you publish.
+- [Paraphrasing Tool](https://meridianparagon.com/paraphrasing-tool) — rewrite passages in fresh wording while keeping the original meaning intact.

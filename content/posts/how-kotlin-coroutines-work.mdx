@@ -1,0 +1,266 @@
+import { Callout } from '@/components/Callout';
+
+## Concurrency without drowning in threads
+
+Every responsive application is quietly juggling. A mobile app fetches data from a network while the user scrolls. A server handles thousands of simultaneous requests, most of them waiting on databases, caches, and other services. A desktop tool reads files, updates a progress bar, and stays ready to cancel the moment the user clicks a button. The work itself is rarely the hard part. The hard part is coordinating work that waits — waiting for the network, waiting for disk, waiting for a lock, waiting for another computation — without freezing the interface, wasting memory, or losing track of errors.
+
+For decades, the default answer was the thread. Threads are powerful, but they are also expensive and unforgiving. Each operating system thread carries its own stack, often measured in hundreds of kilobytes or more, and the scheduler must save and restore state every time it switches between them. A program that creates a thread per request can work beautifully at a hundred concurrent users and collapse at a hundred thousand, not because the computer lacks processing power, but because it spends its resources managing waiters instead of doing work. Worse, threads have no built-in sense of hierarchy. If a parent task fails, its child threads keep running. If the user leaves a screen, the background thread fetching data for that screen may keep going, then try to update a user interface that no longer exists. Cancellation, error propagation, and lifetime management all become manual, error-prone bookkeeping.
+
+**Kotlin coroutines** are a different answer to the same problem. A coroutine is a lightweight, suspendable computation: a piece of code that can pause in the middle of its execution, release the thread it was running on, and later resume exactly where it left off — possibly on a different thread — with all of its local variables intact. Coroutines are not threads, and they are not a replacement for threads. They run on top of threads, multiplexing many waiting computations onto a small pool of real threads. Where a thread blocks and wastes its stack while waiting, a coroutine suspends and costs little more than the objects needed to remember where it paused. That single difference changes the economics of concurrency: launching ten thousand coroutines is routine, while launching ten thousand threads is a way to crash a program.
+
+This guide explains how Kotlin coroutines actually work under the hood. It covers the `suspend` keyword and the state machines the compiler generates, structured concurrency and why it matters more than any single API, dispatchers and coroutine contexts, cancellation and exception handling, and the practical patterns — and pitfalls — that separate code that merely compiles from code that behaves correctly under load, failure, and cancellation.
+
+![Illustration of many lightweight glowing threads of execution weaving, pausing, and resuming in parallel lanes above a smartphone and code editor, branching into a structured tree of cooperative tasks](/images/how-kotlin-coroutines-work.jpg)
+
+## The problem coroutines solve
+
+To appreciate coroutines, it helps to be precise about what goes wrong with the alternatives.
+
+**Blocking threads.** In classic blocking code, a function that reads from the network simply waits. The thread executing it can do nothing else until the response arrives. If the wait is ten milliseconds and you have a thousand such waits, you need either a thousand threads or a lot of patience. Thread pools help by capping the number of threads, but then tasks queue up behind each other even when the machine is mostly idle, waiting on remote systems. The fundamental waste is that a blocked thread holds memory and a scheduling slot while contributing nothing.
+
+**Callbacks.** The traditional escape from blocking is asynchronous callbacks: start the network request, register a function to be called when it completes, and return immediately. This frees the thread, but it shreds the logic. A sequence that reads naturally as fetch, then parse, then save, then display becomes nested callbacks, each with its own error handling. Loops, conditionals, and try-catch blocks stop working across asynchronous boundaries because the code after the callback registration runs before the result exists. Developers call the result callback hell, and it is not merely ugly — it is where bugs breed, because control flow becomes invisible.
+
+**Futures and promises.** Futures improve on callbacks by representing an eventual value as an object you can chain operations onto. They compose better, but the code still reads inside-out: instead of writing statements in order, you build pipelines of transformations, and error handling, cancellation, and resource cleanup remain awkward. A future also typically starts running immediately and cannot be paused; it is a handle to work already in motion, not a computation you control.
+
+Coroutines aim to keep the best of all three worlds: the sequential readability of blocking code, the thread efficiency of callbacks, and the composability of futures — plus structured lifetime management that none of the older approaches provide natively. A suspending function looks like an ordinary function, calls other suspending functions in order, uses ordinary loops and try-catch, and yet never blocks the thread while it waits.
+
+<Callout title="Suspending is not blocking" tone="orange">
+  This is the single most important distinction in the whole topic. Blocking means a thread sits idle, holding its stack, unable to do other work. Suspending means a coroutine pauses and frees its thread to run other coroutines. The waiting still happens; the waste does not. Almost every coroutine performance and correctness rule follows from keeping these two ideas separate.
+</Callout>
+
+## The suspend keyword and the state machine underneath
+
+The heart of the mechanism is the `suspend` modifier. Marking a function `suspend` declares that it may pause its execution and resume later, and that it may only be called from another suspending function or from a coroutine builder. That restriction is not bureaucracy; it is what allows the compiler to transform the function into something resumable.
+
+Under the hood, the Kotlin compiler rewrites every suspending function using a technique called **continuation-passing style**. Each suspending function receives an extra hidden parameter: a `Continuation` object, which represents everything needed to resume the computation — essentially a callback that receives the result when the paused operation completes. The body of the function is compiled into a **state machine**. Every suspension point — every call to another suspending function — becomes a labeled state. Local variables that must survive across a suspension point are stored as fields in a generated object, because the ordinary stack frame will be gone when the function pauses. When the function first runs, it executes until it hits a suspension point; if the operation it is waiting for is not immediately ready, the function saves its current state and local variables, returns a special marker called `COROUTINE_SUSPENDED` to its caller, and the thread is free. Later, when the awaited operation completes, the continuation is invoked, the state machine jumps to the label after the suspension point, restores the saved variables, and continues as if nothing happened.
+
+A simplified mental model looks like this:
+
+```kotlin
+suspend fun loadUser(id: String): User {
+    val profile = fetchProfile(id)      // suspension point 1
+    val avatar = fetchAvatar(profile)   // suspension point 2
+    return User(profile, avatar)
+}
+```
+
+The compiler turns this into something conceptually like a class with fields for `profile`, an integer `label` recording where execution paused, and a method that switches on the label. At label 0 it starts the profile fetch; if the fetch suspends, the function returns the suspended marker. When the fetch completes and resumes the continuation, execution re-enters at label 1 with the profile value in hand, starts the avatar fetch, and so on. No thread was blocked during either wait, and yet the source code reads as three sequential statements.
+
+Several consequences follow from this implementation. First, suspension is cheap: pausing a coroutine allocates or reuses a small state object rather than reserving a thread stack, which is why coroutines are often described as lightweight threads, though the phrase is a metaphor, not a definition. Second, a coroutine can resume on a different thread than the one it suspended on, because nothing about its state is tied to a particular stack. Third, suspending functions are not automatically asynchronous. A `suspend` function that never actually suspends — because the data is already cached, for example — simply runs to completion synchronously. Suspension is a capability, not a guarantee of a thread switch. Fourth, because local variables live in a heap object across suspension points, code after a suspension point cannot assume it is running on the same thread, with the same thread-local values, or with locks still held in the same way. Many subtle bugs come from forgetting that the world may have changed while a coroutine was paused.
+
+It is also worth understanding what `suspend` does not do. It does not make blocking code non-blocking. If a suspending function calls a blocking library — a synchronous file read, a `Thread.sleep`, a JDBC query — the thread still blocks, because the compiler transformation only helps at suspension points. Wrapping blocking work correctly is the job of dispatchers, which we will reach shortly.
+
+## Coroutine builders: launch, async, and runBlocking
+
+Suspending functions cannot be called from ordinary code, because ordinary code has no continuation to pass. **Coroutine builders** bridge the two worlds: they start a coroutine from a regular function and connect it to a scope and a dispatcher.
+
+**`launch`** starts a coroutine that runs concurrently and returns a `Job`, a handle representing its lifecycle. Use `launch` for fire-and-forget work whose result you do not need as a value: updating the interface, writing a log, kicking off a refresh. The job lets you cancel the work or wait for it to finish with `join`, but it carries no result.
+
+**`async`** starts a coroutine that produces a value and returns a `Deferred`, which is a job with a result. Calling `await` on the deferred suspends until the value is ready and then returns it — or rethrows the exception if the coroutine failed. `async` is the tool for parallel decomposition: start two independent fetches with `async`, then await both, and the total time is roughly the slower of the two rather than their sum.
+
+```kotlin
+suspend fun loadDashboard(): Dashboard = coroutineScope {
+    val userDeferred = async { fetchUser() }
+    val feedDeferred = async { fetchFeed() }
+    val alertsDeferred = async { fetchAlerts() }
+    Dashboard(userDeferred.await(), feedDeferred.await(), alertsDeferred.await())
+}
+```
+
+Here all three fetches start immediately and run concurrently; the awaits merely collect results. Writing the same code with sequential calls would serialize three network round trips for no reason. This pattern — start everything, then await — is one of the most valuable habits coroutines enable.
+
+**`runBlocking`** is the odd one out. It starts a coroutine and blocks the current thread until it completes. That makes it useful at the boundary of a program — in a `main` function or a test — where you need to enter the coroutine world from blocking code. Inside application code, `runBlocking` is almost always a mistake, because it reintroduces exactly the thread blocking coroutines exist to avoid, and calling it on a user interface thread freezes the interface. Treat it as a bridge to be crossed once, at the edge.
+
+| Builder | Returns | Result value | Typical use |
+| --- | --- | --- | --- |
+| `launch` | `Job` | None | Fire-and-forget tasks, UI updates |
+| `async` | `Deferred<T>` | Yes, via `await` | Parallel work whose results are needed |
+| `runBlocking` | The computed value | Yes, directly | `main` functions, tests, bridging to blocking code |
+| `coroutineScope` | The block's value | Yes | Structured grouping of child coroutines |
+| `supervisorScope` | The block's value | Yes | Grouping where child failures stay isolated |
+
+## Structured concurrency: the idea that changes everything
+
+If suspension is the mechanism, **structured concurrency** is the philosophy, and it is arguably the more important contribution. The principle is simple to state: coroutines should not outlive the scope that launched them. Every coroutine belongs to a **scope**, scopes form a tree through parent and child jobs, and the lifetime rules are enforced by the library rather than left to programmer discipline.
+
+Concretely, structured concurrency gives three guarantees. First, when a scope completes, all of its child coroutines have completed; a `coroutineScope` block does not return until every coroutine launched inside it finishes, even if the block itself reaches its end early. Second, when a scope is cancelled, all of its children are cancelled with it, recursively down the tree. Third, when a child coroutine fails with an uncaught exception, the failure propagates to the parent, which cancels the other children and reports the error — unless the scope is specifically a supervisor, as discussed below.
+
+These guarantees eliminate whole categories of bugs that plague unstructured concurrency. There are no orphaned background tasks quietly running after the screen that launched them is gone, because leaving the screen cancels its scope. There is no forgotten error in a fire-and-forget thread, because failures travel up the tree to somewhere they must be handled. There is no ambiguity about when a group of parallel operations is done, because the scope itself is the join point. Code that launches work in a scope can reason locally: when this block returns, everything it started has finished, one way or another.
+
+The practical rule that follows is to always launch coroutines in a scope whose lifetime matches the work. In Android, that might be a view model scope that lives as long as the screen's data, or a lifecycle scope tied to a visible component. On a server, it might be a request scope that dies when the request ends. The notorious `GlobalScope` — a scope with no parent and no lifetime limit — breaks the structure entirely: coroutines launched there are nobody's children, so nothing cancels them and nothing receives their failures. It exists for rare, deliberate cases, and reaching for it in ordinary code is a reliable sign that a scope is missing somewhere in the design.
+
+<Callout title="Structure is the safety net" tone="green">
+  Beginners often treat structured concurrency as ceremony and look for ways around it. Experienced developers treat it as the main reason to use coroutines at all. Suspension makes concurrent code readable; structure makes it safe. When a coroutine leaks, hangs, or swallows an error, the cause is almost always a scope that did not match the lifetime of the work.
+</Callout>
+
+## Dispatchers: deciding which threads run the work
+
+A coroutine suspends and resumes, but something must decide which thread executes it when it resumes. That decision belongs to the **dispatcher**. A dispatcher is part of the coroutine context, and it determines the thread or thread pool a coroutine is confined to. Choosing dispatchers well is the difference between a smooth application and one that stutters, starves, or deadlocks.
+
+The standard dispatchers in the Kotlin coroutines library cover the common cases. **`Dispatchers.Main`** runs coroutines on the main user interface thread in environments that have one, such as Android or desktop UI frameworks. Interface updates must happen there, and only there — but because it is a single thread, any long computation or blocking call on it freezes the interface. **`Dispatchers.Default`** is a pool sized to the number of CPU cores, intended for computation-heavy work: sorting, parsing, image processing, cryptography. Oversubscribing it with blocking waits wastes cores, because its threads are meant to be busy computing. **`Dispatchers.IO`** is a larger pool designed for blocking input and output — file access, network calls through blocking libraries, database drivers that block. Its threads are expected to spend most of their time waiting, so the pool can afford many of them. **`Dispatchers.Unconfined`** starts the coroutine in the current thread and resumes it in whatever thread the suspension completes on; it is mainly useful in tests and specialized library code, and it can cause surprising thread switches in application code.
+
+Switching dispatchers inside a coroutine is done with `withContext`, which suspends, moves execution to the specified dispatcher, runs the block, and returns the result — restoring the original dispatcher afterward. The canonical pattern for a screen that loads data looks like this:
+
+```kotlin
+suspend fun refresh() {
+    val data = withContext(Dispatchers.IO) { repository.fetchFromDisk() }
+    val processed = withContext(Dispatchers.Default) { transform(data) }
+    updateUi(processed)  // back on the caller's dispatcher, e.g. Main
+}
+```
+
+Notice what this achieves. The blocking disk read happens on a pool built for waiting. The CPU work happens on a pool built for computing. The interface update happens on the main thread. And the code still reads top to bottom, because `withContext` is just a suspending function call. This pattern — push blocking and heavy work off the main thread, return results to it — is the everyday core of coroutine programming in user-facing applications.
+
+Two refinements matter in larger systems. First, dispatchers can be limited or custom: `Dispatchers.IO.limitedParallelism(4)` creates a view that allows at most four concurrent executions, useful for protecting a resource such as a database connection pool, and applications can build dispatchers from their own executors when they need dedicated threads. Second, dispatcher choice is a property of the work, not of the caller. A repository function that performs blocking IO should switch to the IO dispatcher internally, so that callers cannot accidentally block the main thread by calling it. Making suspending functions safe to call from any dispatcher — often called being main-safe — is a hallmark of well-designed coroutine APIs.
+
+| Dispatcher | Thread pool | Designed for | Avoid |
+| --- | --- | --- | --- |
+| `Dispatchers.Main` | Single UI thread | Interface updates, light work | Blocking calls, heavy computation |
+| `Dispatchers.Default` | Sized to CPU cores | CPU-intensive computation | Blocking IO that wastes cores |
+| `Dispatchers.IO` | Large, elastic pool | Blocking file, network, database calls | Pure computation that could use Default |
+| `Dispatchers.Unconfined` | No confinement | Tests, specialized library code | General application code |
+
+## Coroutine context: the invisible luggage
+
+Every coroutine carries a **coroutine context**, an immutable set of elements that travel with it across suspension points and thread switches. The dispatcher is one element. The job is another. Others include a coroutine name for debugging, an exception handler, and application-defined elements. When you launch a child coroutine, it inherits the parent's context, with its own job replacing the parent's job in the hierarchy, and any elements you specify in the builder overriding the inherited ones.
+
+Context is the answer to a classic problem with thread-based code: thread-local storage. In blocking code, frameworks stash request information — a user identity, a tracing identifier, a transaction — in thread-locals, assuming the same thread runs the whole request. Coroutines break that assumption by resuming on different threads. Context elements solve it properly, because they belong to the coroutine rather than the thread and move with it wherever it resumes. Libraries for tracing and logging build on this: a trace identifier placed in the context is available after every suspension point, on every thread, without manual passing through every function signature.
+
+Understanding context also clarifies how `withContext` works: it is not a thread command but a context change. It runs its block with a modified context and restores the original afterward, which is why nested `withContext` calls compose cleanly and why cancellation and other context elements remain intact across the switch.
+
+## Cancellation is cooperative
+
+Cancelling a job does not forcibly stop a coroutine mid-instruction. Kotlin cancellation is **cooperative**: cancelling marks the job as cancelled, and the coroutine notices at its next suspension point, where the suspending function throws a `CancellationException`. That exception unwinds the coroutine like any other, running `finally` blocks on the way out, so resources can be released. Child coroutines are cancelled along with their parent, which is how closing a scope stops an entire tree of work.
+
+Cooperation has sharp edges that every coroutine programmer must internalize. A coroutine that never suspends — a tight computational loop, for example — will never notice cancellation and will run to completion no matter how many times its job is cancelled. The fix is to check for cancellation explicitly in long loops, using `ensureActive()` or `yield()`, the latter also giving other coroutines a chance to run. Similarly, a coroutine blocked in a non-cancellable blocking call cannot respond until the call returns; this is another reason blocking work belongs on the IO dispatcher, where at least it does not stall the interface while ignoring cancellation.
+
+The most dangerous cancellation bug is swallowing `CancellationException`. Because it is an exception, a broad `catch (e: Exception)` block will catch it, and if the code then continues as if nothing happened, cancellation silently fails: the coroutine keeps running after its scope died, updating dead interfaces and holding resources. The rule is absolute — never catch `CancellationException` without rethrowing it, and be suspicious of any catch-all handler in suspending code. Relatedly, cleanup code that itself needs to suspend during cancellation must run inside `withContext(NonCancellable)`, because ordinary suspension points will immediately throw once the job is cancelled. Closing a connection or writing a final state during teardown often needs exactly this treatment, used sparingly and deliberately.
+
+Timeouts build on the same machinery. `withTimeout` runs a block and cancels it if it exceeds a deadline, throwing a `TimeoutCancellationException`; `withTimeoutOrNull` returns null instead. Because timeout is implemented as cancellation, it only works on cooperative code — one more reason loops must check for cancellation and blocking calls must be wrapped properly.
+
+```kotlin
+suspend fun processItems(items: List<Item>) {
+    for (item in items) {
+        ensureActive()          // throws if this coroutine was cancelled
+        process(item)           // heavy, non-suspending work
+    }
+}
+```
+
+## Exception handling and supervision
+
+How failures propagate depends on the builder and the scope, and getting this wrong produces either crashes or silently vanished errors.
+
+In a regular scope, an uncaught exception in a `launch` child propagates to the parent job, cancels all siblings, and is ultimately delivered to the thread's uncaught exception handler — on Android, typically a crash. That sounds harsh, but it is structured concurrency working as intended: if one part of a coordinated operation fails, the whole operation is considered failed, and the error surfaces where the scope was created rather than disappearing. Exceptions in `async` behave differently: they are captured in the `Deferred` and rethrown only when `await` is called, which means an `async` whose result is never awaited can hide a failure entirely. The rule of thumb is to use `async` only when you intend to await the result, and `launch` otherwise, so failures have nowhere to hide.
+
+Sometimes sibling isolation is exactly what you want. A dashboard loading five independent widgets should not lose all five because one request failed. For that, Kotlin provides **supervision**: a `SupervisorJob` or `supervisorScope` prevents a child's failure from cancelling its siblings or the parent. The trade-off is responsibility — under supervision, each child must handle its own errors, typically with a `CoroutineExceptionHandler` or local try-catch, because the parent will no longer do it. Supervision is a deliberate design choice for independent work, not a way to make crashes go away; using it everywhere simply converts loud failures into silent ones.
+
+A useful mental summary: regular scopes fail fast and together; supervisor scopes fail independently and must be supervised by you. Choosing between them is choosing the failure semantics of your feature, and it deserves the same thought as choosing its success semantics.
+
+## Flows and channels: coroutines over time
+
+So far, coroutines have modeled single computations that eventually produce one result. Many real problems are streams: sensor readings, database changes, search-as-you-type queries, progress updates. Kotlin's answer is **Flow**, an asynchronous stream type built on suspension. A flow emits values over time; collecting it is a suspending operation, and the collector processes values as they arrive, with backpressure handled naturally because emission suspends when the collector is busy. Operators such as `map`, `filter`, `debounce`, and `combine` transform flows declaratively, and because flows are cold — they do nothing until collected, and each collector gets its own execution — they fit structured concurrency neatly: cancelling the collecting scope cancels the stream.
+
+State holders such as `StateFlow` and `SharedFlow` cover the hot-stream cases: a current value that observers can always read, or events broadcast to multiple collectors. In modern Android and multiplatform code, exposing state as a `StateFlow` from a view model and collecting it in the interface layer has become the standard architecture, replacing callbacks and observable wrappers with something that respects cancellation and lifecycle by construction.
+
+**Channels** are the lower-level primitive: a queue-like conduit where one coroutine sends values and another receives them, suspending when the buffer is full or empty. Channels underpin some flow implementations and remain useful for actor-style designs, where a single coroutine owns mutable state and processes messages from a channel sequentially — an elegant way to avoid locks entirely. For most application code, however, flows are the higher-level, safer tool, and channels are reserved for when their specific semantics are needed.
+
+## Testing coroutines
+
+Asynchronous code that is hard to test tends to become code that is not tested, so the coroutines library ships with a dedicated test module. The centerpiece is `runTest`, which runs a coroutine in a test scope where delays are skipped virtually: a `delay(10_000)` inside the code under test does not make the test wait ten seconds, because the test scheduler advances virtual time automatically. Test dispatchers — `StandardTestDispatcher`, which queues coroutines for manual control, and `UnconfinedTestDispatcher`, which runs them eagerly — let tests decide exactly when scheduled work executes, making race conditions reproducible instead of flaky.
+
+Good coroutine tests also verify the structural properties: that cancelling a scope stops the work, that a failure in one child behaves as designed, that no coroutines leak past the end of the test. The test framework helps by failing tests that leave child coroutines running, which catches precisely the unstructured-concurrency mistakes that cause production bugs. Injecting dispatchers as parameters rather than hard-coding `Dispatchers.IO` inside classes is the design habit that makes all of this possible, because tests can substitute a test dispatcher and control time and execution completely.
+
+## Common pitfalls
+
+A short catalog of mistakes that recur in real codebases is worth more than another API tour.
+
+**Blocking the main thread.** Calling `runBlocking`, sleeping, or performing blocking IO on `Dispatchers.Main` freezes the interface. The fix is always the same: move the work to IO or Default with `withContext`, or use a genuinely suspending API.
+
+**Launching in the wrong scope.** Work launched in `GlobalScope` or in a scope that outlives its purpose leaks: it keeps running, holds references, and delivers results to dead screens. Match the scope to the lifetime of the feature, every time.
+
+**Serializing parallel work.** Awaiting each `async` immediately after starting it turns parallel code back into sequential code with extra steps. Start all the deferreds first, then await them.
+
+**Swallowing cancellation.** Catching `Exception` broadly and continuing breaks cancellation silently. Rethrow `CancellationException` always.
+
+**Ignoring dispatcher discipline.** Heavy computation on the IO pool starves IO; blocking calls on the Default pool starve computation; anything slow on Main freezes the interface. Dispatchers are resource budgets, and spending them wrongly shows up as mysterious slowness under load.
+
+**Assuming thread identity.** Code that relies on thread-locals, or holds a lock across a suspension point, breaks when the coroutine resumes elsewhere. Use context elements for per-coroutine data and mutexes designed for coroutines when mutual exclusion must span suspension.
+
+**Fire-and-forget async.** An `async` whose deferred is never awaited hides its exceptions. If there is no result to collect, use `launch` and let failures propagate.
+
+## How coroutines compare with the alternatives
+
+Coroutines are not the only model of lightweight concurrency, and a brief comparison sharpens what is distinctive about them. Go's goroutines are similar in spirit — cheap, multiplexed onto threads — but Go made concurrency a language runtime feature with channels as the primary communication tool, and it has no equivalent of structured concurrency built in; goroutine lifetimes are managed by convention. Java's virtual threads, now part of the platform, make blocking code cheap again by parking virtual threads instead of operating system threads, which lets existing blocking libraries scale — but they keep the blocking style and its lack of structure, rather than the suspending style. Reactive streams libraries such as RxJava offer powerful stream operators but require thinking in pipelines rather than sequential statements. Kotlin coroutines occupy a deliberate middle: library-based rather than runtime-based, sequential in style, structured in lifetime, and interoperable with callbacks, futures, and blocking code through adapters, so adoption can be incremental rather than all-or-nothing.
+
+That interoperability deserves emphasis. A callback-based API can be wrapped with `suspendCancellableCoroutine`, turning it into a suspending function whose cancellation propagates back to the underlying operation. A future can be awaited. Blocking code can be confined to the IO dispatcher. Coroutines do not demand that the whole codebase change at once, which is a large part of why they spread through Android and server-side Kotlin so thoroughly.
+
+## A worked example: putting it together
+
+Consider a feature that loads a user profile screen: fetch the profile and the recent activity in parallel, show a loading state, handle failure of either request gracefully, cancel everything if the user navigates away, and never block the interface. In coroutine style, the whole feature is a short function whose structure mirrors its requirements.
+
+```kotlin
+class ProfileViewModel(
+    private val repository: ProfileRepository,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) : ViewModel() {
+
+    private val _state = MutableStateFlow<ProfileState>(ProfileState.Loading)
+    val state: StateFlow<ProfileState> = _state.asStateFlow()
+
+    fun load(userId: String) {
+        viewModelScope.launch {
+            _state.value = ProfileState.Loading
+            try {
+                val profile = async(ioDispatcher) { repository.fetchProfile(userId) }
+                val activity = async(ioDispatcher) { repository.fetchActivity(userId) }
+                _state.value = ProfileState.Ready(profile.await(), activity.await())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.value = ProfileState.Error(e.message ?: "Unknown error")
+            }
+        }
+    }
+}
+```
+
+Every requirement is visible in the code. The view model scope ties the work to the screen's lifetime, so navigating away cancels both requests. The two `async` calls run in parallel on the IO dispatcher, keeping blocking network work off the main thread. State is exposed as a `StateFlow` the interface collects. Cancellation is rethrown rather than mistaken for an error, while genuine failures become an error state. There are no callbacks, no manual thread management, and no orphaned tasks — the structure of the code is the structure of the problem.
+
+## Frequently asked questions
+
+### Are coroutines just lightweight threads?
+
+The phrase is a useful metaphor but not a definition. Like threads, coroutines represent concurrent execution, and many coroutines can run in parallel across a thread pool. Unlike threads, a coroutine has no dedicated stack, cannot be preempted at arbitrary points, and pauses only at suspension points, cooperatively. A single thread can host thousands of suspended coroutines, and one coroutine can migrate between threads across its lifetime. Thinking of coroutines as threads leads to errors such as assuming thread-local storage survives suspension; thinking of them as suspendable computations that run on threads leads to correct code.
+
+### When should I use launch and when async?
+
+Use `async` when the coroutine produces a value you will collect with `await`, especially when several independent computations should run in parallel and their results combined. Use `launch` for work whose completion matters but whose value does not, such as updating state, writing logs, or triggering a refresh. The distinction also affects error handling: exceptions in `launch` propagate to the parent scope immediately, while exceptions in `async` are stored in the deferred and surface at `await`. Choosing `async` and then never awaiting it is a reliable way to lose errors silently.
+
+### Why is GlobalScope discouraged?
+
+Because it breaks structured concurrency. Coroutines launched in `GlobalScope` have no parent job, so nothing cancels them when the feature that started them goes away, and their exceptions have no scope to propagate to. The result is leaked work, memory held by forgotten references, and failures that vanish. Almost every use of `GlobalScope` indicates a missing scope in the design — a view model scope, a request scope, an application scope with a defined lifetime. Deliberate, truly application-lifetime work can justify a custom scope; it still should not be the global one.
+
+### Does suspend make a function run on a background thread?
+
+No. `suspend` means the function may pause without blocking; it says nothing about which thread executes it. A suspending function runs on whatever dispatcher its coroutine carries, which might be the main thread. If the function performs blocking or heavy work, it must switch dispatchers itself with `withContext` to be safe to call from anywhere. Confusing suspension with background execution is the root cause of many frozen interfaces: the code suspended politely, on the main thread, while blocking it.
+
+### How do I stop a coroutine that is doing heavy computation?
+
+Cancellation is cooperative, so the computation must participate. Insert `ensureActive()` checks or `yield()` calls at reasonable intervals in long loops, and the coroutine will throw `CancellationException` promptly when its job is cancelled. If the heavy work is inside a library you cannot modify, run it on a dispatcher and accept that cancellation takes effect only when the call returns; the interface stays responsive in the meantime, even if the background work finishes pointlessly. There is no safe way to forcibly kill a running computation, in coroutines or in threads.
+
+## Conclusion
+
+Kotlin coroutines work by compiling suspending functions into state machines that can pause at suspension points, freeing their thread, and resume later with local state intact. Builders such as `launch` and `async` start these computations inside scopes; structured concurrency ties their lifetimes together so that completion, cancellation, and failure propagate predictably through a tree of jobs. Dispatchers decide which threads execute the work, separating interface updates, computation, and blocking input-output into pools sized for each. Cancellation is cooperative, exceptions follow the scope structure, and flows extend the same ideas from single results to streams over time.
+
+The deeper lesson is that coroutines are less a threading trick than a discipline. They make concurrent code read sequentially, but their real gift is making its lifetime explicit: every piece of work belongs to a scope, every scope has an owner, and nothing runs forever by accident. Programs built on that discipline are easier to reason about, easier to test, and far less likely to leak, hang, or swallow the error that mattered. That is why coroutines have become the default way to write asynchronous Kotlin, from Android interfaces to high-throughput servers.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with the programming work in this guide:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy code into a clean, readable layout before sharing or reviewing it.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model classes for your API layer.
+- [Regex Generator](https://meridianparagon.com/regex-generator) — build and test regular expressions for parsing and validation tasks.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — shrink JavaScript files for faster loading on the web.
+- [JSON Diff](https://meridianparagon.com/json-diff) — compare two JSON documents and spot exactly what changed.
