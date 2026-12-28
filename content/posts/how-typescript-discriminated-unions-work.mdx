@@ -1,0 +1,332 @@
+import { Callout } from '@/components/Callout';
+
+## The problem discriminated unions solve
+
+Every TypeScript codebase eventually meets a value that can be one of several different shapes. A network request is loading, or it succeeded with data, or it failed with an error. A shape on a canvas is a circle with a radius, a rectangle with a width and height, or a triangle with three points. A payment is a card payment with a last-four-digits field, a bank transfer with a routing number, or a wallet payment with a provider name. In each case the value is exactly one of a fixed set of alternatives, and each alternative carries different data. Modeling that idea well is one of the most consequential type-design decisions in an application, because the model determines whether whole categories of bugs are even expressible.
+
+The naive model is a single interface with every field optional. A request state becomes an object where data might exist, error might exist, and a boolean flag might say whether loading is still in progress. That model permits states that should never happen: loading and error at the same time, data present alongside an error, or neither data nor error nor loading. The compiler cannot help you, because as far as the type system is concerned those impossible combinations are perfectly legal. Every consumer of the value must then defensively check combinations, remember unwritten conventions, and hope that producers never create a contradictory object. Bugs in such code are not exotic; they are the ordinary result of a type that says less than the programmer knows.
+
+A discriminated union fixes this by modeling each alternative as its own object type and joining them with a union. The word "discriminated" refers to a shared property, usually called the discriminant or tag, whose type is a different literal value in each alternative. When you check the tag, TypeScript narrows the union to the one member that could have that tag, and suddenly the fields belonging to that member become available with their precise types, while fields from other members correctly become inaccessible. The result is code that reads like a decision table, a compiler that verifies you handled every case, and data that cannot represent contradictory states. This article explains how the mechanism works under the hood, how to design good discriminants, how narrowing and exhaustiveness checking operate, where discriminated unions shine in real applications such as reducers, API responses, and parsers, and where their limits lie.
+
+![Illustration of a central tagged node branching into three distinct colorful variant cards connected by glowing lines](/images/how-typescript-discriminated-unions-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A discriminated union is a union of object types that share a literal-typed tag property; checking the tag narrows the value to one member, so the compiler knows exactly which fields exist in each branch and can prove you handled every case.
+</Callout>
+
+## Anatomy of a discriminated union
+
+Three ingredients are required. First, each variant is a distinct object type, usually an interface or a type alias. Second, every variant declares a common property, the discriminant, with a unique literal type such as the string literal "circle" or the number literal 1. Third, the variants are combined with the union operator into a single alias. Here is the canonical example:
+
+```typescript
+interface Circle {
+  kind: "circle";
+  radius: number;
+}
+
+interface Square {
+  kind: "square";
+  sideLength: number;
+}
+
+interface Rectangle {
+  kind: "rectangle";
+  width: number;
+  height: number;
+}
+
+type Shape = Circle | Square | Rectangle;
+```
+
+The property `kind` is the discriminant. Its type is not `string`; it is the specific literal `"circle"` in one member, `"square"` in another, and `"rectangle"` in the third. That precision is the entire trick. Because the literal types do not overlap, a runtime check on `kind` carries type-level information: if `shape.kind` equals `"circle"`, the value cannot be a Square or a Rectangle, so the only remaining possibility is Circle. TypeScript's control-flow analysis performs exactly this reasoning automatically, a process called narrowing.
+
+Consuming the union then looks like this:
+
+```typescript
+function area(shape: Shape): number {
+  switch (shape.kind) {
+    case "circle":
+      return Math.PI * shape.radius ** 2;
+    case "square":
+      return shape.sideLength ** 2;
+    case "rectangle":
+      return shape.width * shape.height;
+  }
+}
+```
+
+Inside the `"circle"` branch, `shape` has type Circle, so `shape.radius` is known to be a number. Inside the `"square"` branch, accessing `shape.radius` would be a compile error, which is exactly what you want: a square has no radius, and any code that asks for one is confused. Notice also that the function needs no default branch and no fallback return. Because the switch covers every member, TypeScript knows the end of the function is unreachable, so the declared return type of number is satisfied. If a fourth variant is added to the union later, this function immediately stops compiling until the new case is handled. That is the famous exhaustiveness guarantee, and it turns refactoring from a search-and-pray exercise into a compiler-guided checklist.
+
+## Why literal types are the key ingredient
+
+It is worth pausing on why the discriminant must be a literal type rather than a general string. Suppose each interface declared `kind: string`. Then all three members would have identical types for that property, and checking its value would tell the compiler nothing, because any member could hold any string. Narrowing works only when the discriminant types are disjoint singleton types: string literals, number literals, boolean literals, enum members, or even unique symbols and `null` or `undefined` in some designs. String literals are by far the most common choice because they are self-describing in logs, JSON payloads, and debugger output, and because they survive serialization across network boundaries without a translation table.
+
+There is a subtlety with inference. When you write an object literal directly in a position expecting a Shape, TypeScript checks it against the union and understands that `kind: "circle"` is the literal. But when you create an object in a variable first without a type annotation, the property widens to `string`, and the object no longer matches any union member:
+
+```typescript
+const loose = { kind: "circle", radius: 10 };
+// loose.kind has type string, not "circle"
+
+const precise: Shape = { kind: "circle", radius: 10 };
+// precise is a Circle; the annotation keeps the literal narrow
+
+const frozen = { kind: "circle", radius: 10 } as const;
+// frozen.kind has type "circle", and the object is readonly
+```
+
+This widening behavior surprises many newcomers, who see an error saying that string is not assignable to the union of literals. The fixes are the ones shown above: annotate the variable with the union type, use `as const`, or write a small factory function whose return type is the union. Factory functions are especially pleasant because they centralize construction and make illegal objects impossible to build:
+
+```typescript
+function circle(radius: number): Shape {
+  return { kind: "circle", radius };
+}
+```
+
+Once construction goes through factories or annotated positions, the rest of the program can trust the tag completely.
+
+## Narrowing in depth: switch, if, and beyond
+
+The switch statement is the most readable narrowing tool for discriminated unions, but it is not the only one. Equality checks in `if` statements narrow just as well, and they compose with early returns, logical operators, and ternary expressions:
+
+```typescript
+function describe(shape: Shape): string {
+  if (shape.kind === "circle") {
+    return `Circle with radius ${shape.radius}`;
+  }
+  if (shape.kind === "square") {
+    return `Square with side ${shape.sideLength}`;
+  }
+  // Here shape must be Rectangle; no check needed
+  return `Rectangle ${shape.width} by ${shape.height}`;
+}
+```
+
+Notice the last branch: after two variants are excluded, only Rectangle remains, and TypeScript knows it. This negative narrowing, learning from what a value is not, is a general feature of control-flow analysis and it works with `!==` checks, `else` branches, and even `default` cases in switches.
+
+Narrowing also interacts with destructuring in a way that changed across TypeScript versions. Historically, destructuring the discriminant into a separate variable broke the connection between the tag and the object, so narrowing was lost. Modern TypeScript preserves narrowing when you destructure a discriminated union in the same scope, provided the discriminant is destructured alongside the value or the check uses the destructured variable consistently. Even so, many teams keep the `shape.kind` style because it makes the narrowing obvious to human readers, not just to the compiler.
+
+One more narrowing path deserves mention: the `in` operator. If variants have distinct property names, checking `"radius" in shape` also narrows. It works, but it is fragile, because adding a same-named property to another variant silently changes the meaning of the check. An explicit tag is a deliberate design decision; presence checks are an accident of naming. Prefer the tag.
+
+## Exhaustiveness checking and the never trick
+
+The guarantee that every case is handled can be made explicit and bulletproof with a helper that accepts only the `never` type:
+
+```typescript
+function assertNever(value: never): never {
+  throw new Error(`Unexpected value: ${JSON.stringify(value)}`);
+}
+
+function area(shape: Shape): number {
+  switch (shape.kind) {
+    case "circle":
+      return Math.PI * shape.radius ** 2;
+    case "square":
+      return shape.sideLength ** 2;
+    case "rectangle":
+      return shape.width * shape.height;
+    default:
+      return assertNever(shape);
+  }
+}
+```
+
+In the default branch, if every variant has been handled, `shape` has been narrowed to `never`, the empty type, and the call type-checks. If a new Triangle variant is added to the union and this function is not updated, `shape` in the default branch has type Triangle, which is not assignable to `never`, and compilation fails with a clear pointer to the exact spot that needs attention. The runtime throw is a safety net for values that bypass the type system, such as malformed JSON from a server, while the compile-time check does the real work during development.
+
+This pattern scales beautifully. In a large codebase with dozens of switches over the same union, adding a variant produces a precise list of compile errors, one per unhandled site, and fixing them is mechanical. Compare that with a stringly-typed design where a new status value flows silently through default branches and produces wrong behavior in production weeks later. Exhaustiveness is arguably the single biggest practical benefit of discriminated unions, because it converts a whole class of "forgot to update that place" bugs into red squiggles.
+
+## Designing good discriminants
+
+The discriminant property name is a design choice with conventions. Common names include `type`, `kind`, `status`, `tag`, and `_tag`. Redux-style actions famously use `type`. Domain models often use `kind`. State machines use `status` or `state`. Whatever you choose, consistency within a codebase matters more than the specific word, because readers learn to scan for the tag instantly. Some libraries, notably those in the functional programming ecosystem, use `_tag` to reduce collisions with domain fields.
+
+The literal values should be stable, descriptive, and namespaced when collisions are plausible. A union of UI events might use values like `"button/clicked"` and `"input/changed"` so that logs are unambiguous and two unions can be merged without their tags clashing. Avoid values that encode data, such as embedding an ID in the tag; the tag identifies the variant, and data belongs in sibling fields.
+
+A few further design guidelines pay off repeatedly:
+
+- **Make illegal states unrepresentable.** If a field only makes sense for one variant, put it only on that variant, never as an optional field on all of them. Optionality is where contradictory states sneak back in.
+- **Keep variants flat.** A variant that itself contains a nested discriminated union is fine and often necessary, but deeply nested unions make narrowing verbose. Flatten when the nesting carries no meaning.
+- **Prefer readonly tags.** Declaring the discriminant as `readonly kind: "circle"` prevents code from mutating the tag and invalidating the narrowing logic, a subtle source of bugs in long-lived objects.
+- **Name variants after what they are, not how they are used.** `LoadingState`, `SuccessState`, and `ErrorState` age better than `SpinnerProps` or `ToastData`, because the same union often ends up serving several consumers.
+
+## Discriminated unions versus the alternatives
+
+It helps to see discriminated unions against the designs they replace. The table below compares the common approaches to modeling "one of several shapes" in TypeScript.
+
+| Approach | Illegal states possible | Narrowing help | Exhaustiveness | Serialization |
+| --- | --- | --- | --- | --- |
+| Single interface, optional fields | Yes, many | None | None | Easy but ambiguous |
+| Class hierarchy with instanceof | Few | Via instanceof | Manual | Awkward; methods lost in JSON |
+| Enum plus separate data maps | Some | Weak; data not tied to enum | Partial | Easy |
+| Discriminated union | No | Automatic via tag | Automatic with never | Easy; tag is plain data |
+| Branded types and intersections | Depends | Manual type guards | Manual | Easy |
+
+Class hierarchies deserve a fair hearing. In object-oriented designs, an abstract Shape class with Circle and Square subclasses gives polymorphism through method overriding, which can be elegant when behavior lives with the data. But classes carry runtime weight, complicate serialization, and make structural equality and immutable updates more cumbersome. Discriminated unions are pure data: they serialize to JSON losslessly, work naturally with immutable state management, and separate data from behavior so the same value can be interpreted by many functions. For application state, API payloads, and event modeling, the union approach has largely won in the TypeScript ecosystem. For rich domain objects with identity and encapsulated behavior, classes still have their place, and the two styles can coexist.
+
+Enums occupy a middle ground. A string enum can serve as the discriminant type, and some teams prefer enum members for discoverability. The trade-off is that enums are a runtime construct with their own quirks, while literal unions are erased completely and match JSON payloads directly. Modern TypeScript style guides increasingly favor literal unions, sometimes deriving the union from a const object when a runtime list of values is also needed:
+
+```typescript
+const ShapeKind = {
+  Circle: "circle",
+  Square: "square",
+  Rectangle: "rectangle",
+} as const;
+
+type ShapeKind = (typeof ShapeKind)[keyof typeof ShapeKind];
+// "circle" | "square" | "rectangle"
+```
+
+This pattern gives you both a runtime object to iterate over and a precise union type, without enum semantics.
+
+## Real-world pattern: request and async state
+
+The async request state is the example that converts skeptics, because everyone has shipped the boolean-flag version and debugged its contradictions. Here is the discriminated union version:
+
+```typescript
+type RequestState<T> =
+  | { status: "idle" }
+  | { status: "loading"; startedAt: number }
+  | { status: "success"; data: T; fetchedAt: number }
+  | { status: "error"; error: Error; retryCount: number };
+```
+
+Each variant carries exactly the data that makes sense for it. There is no way to ask for `data` while loading, because the loading variant has no data field and the compiler will reject the access. Rendering code becomes a switch that the compiler verifies is complete, and the UI can never show a spinner and an error banner simultaneously unless a designer explicitly creates a variant for that combination, which is precisely the point: combinations become deliberate decisions rather than accidents. Generic parameters work naturally, as shown with `T`, so one well-designed union serves every resource in the application.
+
+The same shape appears in form validation states, file upload progress, WebSocket connection states, and media player states. Anywhere a process moves through distinct phases, each with its own data, a discriminated union is the natural model, and it doubles as documentation of the lifecycle.
+
+## Real-world pattern: reducers and actions
+
+State management libraries made discriminated unions famous through actions. In Redux Toolkit and in React's `useReducer`, every action is a variant distinguished by its `type` field, and the reducer is a switch over that field:
+
+```typescript
+type CounterAction =
+  | { type: "increment"; amount: number }
+  | { type: "decrement"; amount: number }
+  | { type: "reset" }
+  | { type: "set"; value: number };
+
+function counter(state: number, action: CounterAction): number {
+  switch (action.type) {
+    case "increment":
+      return state + action.amount;
+    case "decrement":
+      return state - action.amount;
+    case "reset":
+      return 0;
+    case "set":
+      return action.value;
+  }
+}
+```
+
+Payloads are typed per action, so dispatching an increment without an amount, or a reset with a stray value, fails at compile time. Event sourcing, undo systems, and command patterns all benefit from the same structure: a closed set of things that can happen, each carrying exactly its own data, processed by exhaustive handlers. When the set of events grows, the compiler enumerates every handler that must learn about the new event.
+
+## Real-world pattern: API responses and parsing
+
+Server responses are another natural fit. An API might return a success envelope or an error envelope, and modeling that as a union forces callers to handle failure before touching data:
+
+```typescript
+type ApiResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: string; statusCode: number };
+```
+
+Here the discriminant is a boolean literal, `true` versus `false`, which narrows just as well as a string. This is the same idea behind Rust's Result type and the success-or-error returns popularized by libraries such as neverthrow. The crucial benefit over exceptions is visibility: the type signature advertises that failure is possible, and the compiler refuses to let callers use the value until they have checked which variant they received.
+
+A warning belongs here, however. A type assertion does not validate runtime data. If the server sends malformed JSON and you assert it into your union type, the tag might say `"success"` while the payload is missing, and narrowing will confidently lead you into a crash. Discriminated unions describe the shape you expect; validation libraries such as Zod, io-ts, or hand-written type guards verify that untrusted data actually has that shape. The strongest designs pair the two: a schema that parses unknown input into a discriminated union, after which the rest of the program enjoys full type safety. Zod even provides a dedicated discriminated union schema that uses the tag to parse efficiently and produce precise error messages.
+
+## Working with unions generically
+
+Once a union exists, TypeScript's utility types let you derive new types from it. The `Extract` and `Exclude` utilities filter union members by a pattern, which is handy when a function accepts only some variants:
+
+```typescript
+type RoundShape = Extract<Shape, { kind: "circle" }>;
+type Polygon = Exclude<Shape, { kind: "circle" }>;
+```
+
+Mapped types can build lookup tables keyed by the discriminant, giving you handler registries that the compiler checks for completeness:
+
+```typescript
+type ShapeHandlers<R> = {
+  [K in Shape["kind"]]: (shape: Extract<Shape, { kind: K }>) => R;
+};
+
+const areaHandlers: ShapeHandlers<number> = {
+  circle: (shape) => Math.PI * shape.radius ** 2,
+  square: (shape) => shape.sideLength ** 2,
+  rectangle: (shape) => shape.width * shape.height,
+};
+
+function areaViaHandlers(shape: Shape): number {
+  return areaHandlers[shape.kind](shape as never);
+}
+```
+
+The handler-object style is an alternative to switch statements that some teams prefer for large unions, because each handler is an independent function that can live in its own module. The mapped type guarantees that forgetting a variant is a compile error, preserving the exhaustiveness benefit. The small cast at the call site is a known friction point: TypeScript cannot always prove that the handler selected by the tag matches the shape being passed, even though the design guarantees it. Encapsulating that single cast inside one well-tested helper, as above, keeps the rest of the codebase cast-free.
+
+Distributive conditional types are the other generic tool worth knowing. When a conditional type is applied to a naked type parameter that is a union, TypeScript evaluates it once per member and unions the results. This is how utilities like `Extract` work internally, and it enables transformations such as adding a common field to every variant or converting each variant into a corresponding event type. These are advanced techniques, but they all rest on the same foundation: the union members are distinct, identifiable types that the compiler can manipulate individually.
+
+## Common pitfalls
+
+Several recurring mistakes undermine discriminated unions, and recognizing them saves debugging time.
+
+**Widened tags.** As discussed, object literals created without context widen the tag to string. Annotate, use `as const`, or use factories.
+
+**Optional discriminant.** Declaring the tag as optional, or allowing it to be undefined, breaks narrowing because the compiler can no longer be sure which variant it has. Every variant must require its tag.
+
+**Overlapping tags.** If two variants share the same literal, checking the tag cannot distinguish them. Each variant needs a unique value, or a second discriminant level to separate the pair.
+
+**Mutating the tag.** Reassigning `kind` on an existing object creates a value whose fields no longer match its tag. Readonly tags and immutable update patterns prevent this.
+
+**Trusting untrusted data.** Assertions are not validation. Parse external input before treating it as a union.
+
+**God unions.** A union with forty variants, each used in one place, may signal that several smaller unions would model the domain better. Split by lifecycle or by subsystem when the variants stop sharing consumers.
+
+**Losing narrowing across function calls.** Narrowing applies to a variable in a scope; passing the whole union to a helper loses the narrowed knowledge unless the helper accepts the specific variant. Design helper signatures to accept the variant they need, which also documents their requirements.
+
+## Performance and runtime cost
+
+Discriminated unions are a compile-time construct with almost no runtime footprint. The tag is an ordinary property, switches over it compile to ordinary JavaScript, and all type information is erased. There is no wrapper object, no class instantiation, and no library dependency. Compared with class hierarchies, unions are typically lighter; compared with optional-field objects, the cost is identical, since both are plain objects. The one runtime consideration is that the tag occupies a field in serialized payloads, which is usually a feature rather than a cost, because it makes logs and stored data self-describing and enables versioning strategies where old payloads are recognized by their tags and migrated.
+
+## Discriminated unions in other languages
+
+TypeScript did not invent this idea. Algebraic data types, of which discriminated unions are the sum-type half, come from functional programming languages such as ML, Haskell, and OCaml, and they are central to Rust enums, Swift enums with associated values, Kotlin sealed classes, and Scala sealed traits. The pattern-matching syntax in those languages corresponds to TypeScript's switch-plus-narrowing, and their compilers enforce exhaustiveness the same way. Recognizing the family resemblance helps when reading cross-language design discussions: when a Rust developer models errors as an enum or a Swift developer models view states as an enum with associated values, they are using the same tool. TypeScript's version is structural rather than nominal, meaning variants are distinguished by their shape and tag rather than by declaration identity, which fits JavaScript's object model and JSON-centric ecosystem.
+
+## A practical checklist
+
+When introducing a discriminated union into a codebase, the following sequence works well. Identify the set of alternatives and confirm it is genuinely closed, meaning new variants are added by editing code rather than arriving as arbitrary strings. Choose a discriminant name and literal values, keeping them stable if they will be persisted or sent over the wire. Define each variant with exactly its own fields, marking the tag readonly. Provide factory functions or a parser at the boundaries where values enter the system. Consume the union with switches or handler maps, adding the never-based exhaustiveness check in default branches. Finally, when the union grows, let the compiler guide you to every site that needs updating, and resist the temptation to silence those errors with a permissive default, because those errors are the system working as designed.
+
+
+## Frequently asked questions
+
+### What makes a union "discriminated" rather than just a union?
+
+A plain union such as `string | number` has no shared property to check, so narrowing relies on `typeof` or other guards. A discriminated union is a union of object types that all declare the same property with different literal types. That shared tag is the discriminator: checking it identifies exactly one member, which is why narrowing is automatic and exhaustive.
+
+### Can the discriminant be a number or boolean instead of a string?
+
+Yes. Any literal type works, including number literals, boolean literals, enum members, and even `null`. Boolean discriminants are common for result types with an `ok: true` and `ok: false` pair. String literals remain the most popular choice because they are readable in logs and JSON, and they make switch statements self-documenting.
+
+### Why does TypeScript say my object is not assignable to the union?
+
+The usual cause is widening: an object literal created without a type annotation gets `kind: string` instead of the literal type, and string matches no variant. Annotate the variable with the union type, add `as const`, or construct the value through a factory function whose return type is the union. The error message mentions the literal types it expected, which is the clue.
+
+### How do I add a new variant safely?
+
+Add the new interface to the union and compile. Every exhaustive switch or handler map that lacks the new case will report an error, typically at the `never` check in the default branch. Work through those errors one by one; each marks a place that genuinely needs a decision about the new variant. That guided tour is one of the main reasons to use discriminated unions in the first place.
+
+### Do discriminated unions work with data from an API?
+
+They describe the expected shape, but they do not validate it. Untrusted JSON should be parsed with a validation library or a hand-written type guard before being treated as a union member. Once validated, narrowing and exhaustiveness work exactly as they do for locally created values, and the tag field in the payload makes stored or logged data easy to interpret later.
+
+## Conclusion
+
+Discriminated unions are how TypeScript lets you say, precisely and enforceably, that a value is one of a fixed set of alternatives, each with its own data. A shared literal-typed tag turns runtime checks into compile-time knowledge through narrowing, exhaustive switches and the `never` trick guarantee that every case is handled, and the absence of optional fields makes contradictory states unrepresentable rather than merely discouraged. The pattern costs nothing at runtime, serializes cleanly, and scales from a three-variant shape type to the action system of a large application. Whether you are modeling request states, reducer actions, API results, or domain events, reaching for a discriminated union instead of a bag of optional fields is one of the highest-leverage habits in TypeScript, because it moves bugs from production debugging sessions into the editor, where they are cheapest to fix. Design the variants carefully, guard the boundaries where untrusted data enters, and let the compiler enumerate the consequences whenever the model evolves.
+
+## Free tools to try
+
+These free tools from MeridianParagon are handy companions when you are writing and refactoring TypeScript:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format union definitions and switch statements so the variant structure is easy to scan.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn example API payloads into typed interfaces that you can refine into discriminated union variants.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test patterns when validating tag values or parsing tagged data from external sources.
+- [JavaScript Minifier](https://meridianparagon.com/javascript-minifier) — see how your compiled output shrinks once type information is erased at runtime.
+- [Code Diff Checker](https://meridianparagon.com/code-diff-checker) — compare two versions of a union definition side by side when adding a new variant.

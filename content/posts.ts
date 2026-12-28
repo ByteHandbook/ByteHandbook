@@ -1,3 +1,13 @@
+import HowPhotonicComputingWorks from './posts/how-photonic-computing-works.mdx';
+import HowOsmoticPowerPlantsWork from './posts/how-osmotic-power-plants-work.mdx';
+import HowSelfMoaEnsemblePromptingWorks from './posts/how-self-moa-ensemble-prompting-works.mdx';
+import HowGaussianSplattingWorks from './posts/how-gaussian-splatting-works.mdx';
+import HowCssFieldSizingWorks from './posts/how-css-field-sizing-works.mdx';
+import HowPrototypePollutionWorks from './posts/how-prototype-pollution-works.mdx';
+import HowSuccinctRankSelectStructuresWork from './posts/how-succinct-rank-select-structures-work.mdx';
+import HowAutomatedTrucksWork from './posts/how-automated-trucks-work.mdx';
+import HowTypescriptDiscriminatedUnionsWork from './posts/how-typescript-discriminated-unions-work.mdx';
+import HowPlanAndSolvePromptingWorks from './posts/how-plan-and-solve-prompting-works.mdx';
 import HowHeterogeneousComputingWorks from './posts/how-heterogeneous-computing-works.mdx';
 import HowWaveEnergyConvertersWork from './posts/how-wave-energy-converters-work.mdx';
 import HowMajorityVotingAndEnsemblesWork from './posts/how-majority-voting-and-ensembles-work.mdx';
@@ -349,6 +359,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-photonic-computing-works',
+    tags: ['photonic computing', 'silicon photonics', 'optical computing', 'ai accelerators'],
+    title: 'How Photonic Computing Works: Computing With Light Instead of Electrons',
+    description: 'Photonic computing encodes data in light itself, using waveguides, phase shifters, and interferometers to perform matrix math at the speed of light with a fraction of the energy of electronics.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-photonic-computing-works.jpg', popular: 90, Content: HowPhotonicComputingWorks,
+  },
+  {
+    slug: 'how-osmotic-power-plants-work',
+    tags: ['osmotic power', 'blue energy', 'renewable energy', 'membranes'],
+    title: 'How Osmotic Power Plants Work: Electricity From the Meeting of River and Sea',
+    description: 'Osmotic power plants harvest the energy released when fresh river water mixes with salty seawater, using pressure-retarded osmosis and reverse electrodialysis membranes at estuaries.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-osmotic-power-plants-work.jpg', popular: 90, Content: HowOsmoticPowerPlantsWork,
+  },
+  {
+    slug: 'how-self-moa-ensemble-prompting-works',
+    tags: ['mixture of agents', 'ensemble prompting', 'large language models', 'self-moa'],
+    title: 'How Self-MoA and Ensemble Prompting Work: One Model, Many Drafts, One Better Answer',
+    description: 'Self-MoA samples one strong model many times and aggregates its own drafts, often beating multi-model ensembles by avoiding the weakest-link problem in mixture-of-agents systems.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-moa-ensemble-prompting-works.jpg', popular: 90, Content: HowSelfMoaEnsemblePromptingWorks,
+  },
+  {
+    slug: 'how-gaussian-splatting-works',
+    tags: ['gaussian splatting', '3d reconstruction', 'computer graphics', 'nerf'],
+    title: 'How Gaussian Splatting Works: Scenes Made of Millions of Soft Blobs',
+    description: '3D Gaussian splatting represents a scene as millions of translucent 3D ellipsoids and rasterizes them in real time, delivering photorealistic novel views far faster than NeRF ray marching.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-gaussian-splatting-works.jpg', popular: 90, Content: HowGaussianSplattingWorks,
+  },
+  {
+    slug: 'how-css-field-sizing-works',
+    tags: ['css', 'field-sizing', 'forms', 'web development'],
+    title: 'How CSS Field Sizing Works: Form Controls That Fit Their Content',
+    description: 'CSS field-sizing: content finally lets inputs, textareas, and selects grow and shrink to fit what users type, replacing fragile JavaScript auto-resize hacks with one declaration.',
+    category: 'Web Development', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-field-sizing-works.jpg', popular: 90, Content: HowCssFieldSizingWorks,
+  },
+  {
+    slug: 'how-prototype-pollution-works',
+    tags: ['prototype pollution', 'javascript security', 'web security', 'node.js'],
+    title: 'How Prototype Pollution Works: The Bug That Rewrites Every Object',
+    description: 'Prototype pollution lets attackers inject __proto__ keys through unsafe merges and pollute Object.prototype for the whole JavaScript process, escalating into XSS, auth bypass, and RCE.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-prototype-pollution-works.jpg', popular: 90, Content: HowPrototypePollutionWorks,
+  },
+  {
+    slug: 'how-succinct-rank-select-structures-work',
+    tags: ['succinct data structures', 'rank and select', 'bitvectors', 'algorithms'],
+    title: 'How Succinct Rank-Select Structures Work: Counting Ones Without Scanning',
+    description: 'Succinct rank and select structures answer order-statistics queries on bitvectors in constant time using barely more space than the bits themselves, powering wavelet trees and FM-indexes.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-succinct-rank-select-structures-work.jpg', popular: 90, Content: HowSuccinctRankSelectStructuresWork,
+  },
+  {
+    slug: 'how-automated-trucks-work',
+    tags: ['automated trucks', 'self-driving', 'logistics', 'lidar'],
+    title: 'How Automated Trucks Work: The Highway as a Machine-Readable Road',
+    description: 'Automated trucks combine lidar, radar, cameras, and highway-focused autonomy to haul freight hub-to-hub, with remote assistance, redundant braking and steering, and transfer hubs at the edges.',
+    category: 'Technology', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-trucks-work.jpg', popular: 90, Content: HowAutomatedTrucksWork,
+  },
+  {
+    slug: 'how-typescript-discriminated-unions-work',
+    tags: ['typescript', 'discriminated unions', 'type safety', 'programming'],
+    title: 'How TypeScript Discriminated Unions Work: Modeling States That Cannot Lie',
+    description: 'Discriminated unions give every variant a literal tag so TypeScript narrows types in switch statements, enforces exhaustiveness with never, and makes illegal states unrepresentable.',
+    category: 'Programming', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-typescript-discriminated-unions-work.jpg', popular: 90, Content: HowTypescriptDiscriminatedUnionsWork,
+  },
+  {
+    slug: 'how-plan-and-solve-prompting-works',
+    tags: ['plan-and-solve', 'prompt engineering', 'chain of thought', 'large language models'],
+    title: 'How Plan-and-Solve Prompting Works: Plan First, Then Compute',
+    description: 'Plan-and-solve prompting asks a language model to devise a plan, list subproblems, and only then execute step by step, fixing the missing-step and calculation errors of zero-shot chain-of-thought.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-plan-and-solve-prompting-works.jpg', popular: 90, Content: HowPlanAndSolvePromptingWorks,
+  },
   {
     slug: 'how-heterogeneous-computing-works',
     tags: ['heterogeneous computing', 'gpu and npu', 'unified memory', 'sycl and cuda'],

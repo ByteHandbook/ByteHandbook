@@ -1,0 +1,217 @@
+import { Callout } from '@/components/Callout';
+
+## The bug that rewrites every object in your program
+
+Imagine a vulnerability where an attacker does not break into your database, does not steal a password, and does not execute code directly — yet ends up changing the behavior of your entire application. They send one carefully crafted JSON payload, and from that moment on, every object your program creates quietly carries properties the attacker chose. A flag that should be false becomes true for everyone. A configuration value that should be read from a trusted file is suddenly supplied by the attacker. In the worst cases, that foothold escalates into remote code execution, authentication bypass, or a denial of service that takes the process down.
+
+That vulnerability is prototype pollution, one of the most distinctive flaws in the JavaScript ecosystem. It arises from the collision of two features that are each reasonable in isolation: JavaScript's prototype-based inheritance, where objects share behavior through a chain of prototype objects, and the common practice of recursively merging user-supplied data into existing objects. When a merge function blindly copies keys from attacker-controlled input, a key named `__proto__` does not create an ordinary property — it walks up the chain and modifies `Object.prototype` itself, the ancestor of nearly every object in the program. Pollute that ancestor, and you have polluted everything.
+
+This article explains how prototype pollution works from first principles: how prototypes and property lookup actually behave, what the dangerous keys are, how vulnerable merge, clone, and path-setting functions let attackers reach them, and how a seemingly harmless polluted property turns into real impact such as privilege escalation and code execution. We will walk through concrete payloads, examine why JSON parsing alone is not the bug, survey the defenses that actually work — and the ones that only look like they do — and finish with a practical checklist for auditing your own code and dependencies. Whether you write Node.js services, front-end applications, or libraries other people merge data with, understanding this flaw is essential, because the vulnerable pattern hides in utility functions that look completely innocent.
+
+![A poisoned node in a JavaScript prototype chain infecting every object that inherits from it](/images/how-prototype-pollution-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Prototype pollution happens when attacker-controlled keys like `__proto__` are merged into an object without sanitization, letting the attacker modify `Object.prototype` so that every object in the application inherits attacker-chosen properties.
+</Callout>
+
+## A refresher: how prototypes actually work
+
+JavaScript objects do not copy methods from a class blueprint the way objects in classical languages do. Instead, almost every object has an internal link — its prototype — to another object, and property lookup walks that chain. When you access `user.name`, the engine first checks whether `user` has its own property called `name`. If not, it checks the prototype of `user`, then the prototype's prototype, and so on until it finds the property or reaches `null` at the end of the chain.
+
+For an ordinary object literal, the chain is short: the object itself, then `Object.prototype`, then `null`. `Object.prototype` is where familiar methods like `toString`, `hasOwnProperty`, and `valueOf` live. Every plain object in the program shares this single ancestor, which is efficient and elegant — and also means that modifying `Object.prototype` modifies the inherited view of every object that does not shadow the changed property with one of its own.
+
+```js
+const user = { name: "Ayman" };
+
+console.log(user.name);        // own property: "Ayman"
+console.log(user.toString);    // inherited from Object.prototype
+console.log(user.isAdmin);     // undefined — nowhere in the chain
+
+Object.prototype.isAdmin = true;
+
+const another = {};
+console.log(another.isAdmin);  // true — inherited, never set on `another`
+console.log({}.isAdmin);       // true — even a brand-new object
+```
+
+That last block is the entire vulnerability in miniature. Nobody set `isAdmin` on `another`, yet reading it returns `true`, because lookup fell through to the polluted ancestor. Note also what pollution does not do: it does not overwrite own properties. If an object explicitly sets `isAdmin: false`, that own property shadows the polluted one and the object behaves normally. This is why prototype pollution is so insidious — it affects exactly the code paths that rely on a property being absent, defaulted, or undefined, which turns out to be a great deal of real code: option merging, feature flags, permission checks written as `if (user.isAdmin)`, configuration fallbacks, and template rendering contexts.
+
+Three property names are the usual vehicles. `__proto__` is an accessor property on `Object.prototype` that exposes the prototype link itself: assigning `obj.__proto__ = something` changes `obj`'s prototype, and — crucially — merging into `obj.__proto__` means merging into its prototype object. `constructor` is inherited by most objects and points back to the function that created them, so `obj.constructor.prototype` is another path to the same shared ancestor. And `prototype` on a function is the object that will become the prototype of instances created with `new`. Attackers chain these — `__proto__` alone, or `constructor` then `prototype` — to reach the shared object they want to modify. Any defense that blocks only one spelling while leaving the others open is a defense that will be bypassed.
+
+## Where the vulnerability comes from: recursive merging
+
+Prototype pollution is rarely caused by a single assignment in application code. It is caused by generic utility functions that recursively copy properties from one object into another: deep merge, deep clone with merging, defaults assignment, configuration overlays, query-string parsers that build nested objects from bracket notation, and path setters that write a value at a dotted path like `a.b.c`. These functions are everywhere — in lodash historically, in countless smaller packages, and in hand-rolled helpers inside applications — because merging user input into defaults is something almost every program needs to do.
+
+Consider a textbook vulnerable merge:
+
+```js
+function merge(target, source) {
+  for (const key in source) {
+    if (typeof source[key] === "object" && source[key] !== null) {
+      if (!target[key]) target[key] = {};
+      merge(target[key], source[key]);
+    } else {
+      target[key] = source[key];
+    }
+  }
+  return target;
+}
+
+const config = {};
+const payload = JSON.parse('{"__proto__": {"isAdmin": true}}');
+merge(config, payload);
+
+console.log({}.isAdmin); // true — Object.prototype is polluted
+```
+
+Walk through what happens. The merge iterates the payload's keys and finds `__proto__`, whose value is an object, so it recurses. But `target["__proto__"]` is not an ordinary empty slot — reading it returns the target's prototype, which is `Object.prototype`. The recursive call therefore merges `{ isAdmin: true }` directly into `Object.prototype`. The assignment `target[key] = source[key]` at the leaf writes `isAdmin` onto the shared ancestor. The merge function did exactly what it was written to do; the flaw is that it treated a magic key as an ordinary one.
+
+Two details in this example deserve emphasis. First, `JSON.parse` is not the vulnerability. Parsing `'{"__proto__": {...}}'` produces an object with an own property named `__proto__` — data, not magic — because the parser defines properties rather than assigning them. The danger begins only when that data is merged, assigned key by key, or otherwise copied into another object through ordinary property assignment, which is when the `__proto__` setter fires. This distinction matters for defense: you do not need to fear receiving JSON; you need to fear what your code does with its keys.
+
+Second, the pollution persists for the life of the process. In a browser tab, that means until reload, affecting the victim's own session — which is why client-side prototype pollution is usually chained into cross-site scripting or DOM clobbering-style impacts rather than standing alone. In a Node.js server, it means every subsequent request handled by that process inherits the poisoned defaults, affecting users who never sent the payload. A single request can thus become a persistent, cross-user compromise, and restarting the process is the only way to clear it. That persistence is what elevates prototype pollution from a curiosity to a serious server-side vulnerability class.
+
+## The main attack surfaces
+
+### Deep merge and defaults utilities
+
+The classic surface is any function resembling `merge`, `extend`, `defaultsDeep`, or `assign` with recursion, applied to user-controlled input: request bodies, configuration uploads, theme settings, profile updates, feature-flag payloads. Historical vulnerabilities in widely used libraries — lodash's `merge` and `defaultsDeep` among the most famous — turned this pattern into a supply-chain problem: applications were vulnerable through a dependency they had never audited, in code paths they considered safe. Modern versions of major libraries block the dangerous keys, but the long tail of smaller packages and copy-pasted helpers remains, and version pinning means patched libraries do not automatically reach every deployment.
+
+### Query-string and form parsers
+
+Parsers that turn bracket notation into nested objects — `?user[name]=x&user[role]=y` becoming `{ user: { name: "x", role: "y" } }` — are a natural pollution vector, because the attacker controls the key path directly in the URL. A request like `?__proto__[isAdmin]=true` asks the parser to build an object whose `__proto__` key holds the payload, and if the parser assigns rather than defines properties, or if the resulting object is later merged, pollution follows. The `qs` library and similar parsers have had exactly these issues and now defend against them, but custom parsers and older versions persist in the wild.
+
+### Path-based setters
+
+Functions that set a value at a path — `set(obj, "a.b.c", value)` — are vulnerable when the path is attacker-controlled, because `set(obj, "__proto__.isAdmin", true)` or `set(obj, "constructor.prototype.isAdmin", true)` walks straight to the shared ancestor and writes there. Path setters appear in form-state libraries, configuration systems, and admin tools. The defense is the same as for merge: every segment of the path must be checked, not just the first, because the dangerous segment can appear anywhere in the chain.
+
+### Object cloning and unflattening
+
+Deep-clone implementations that assign keys one by one, and "unflatten" utilities that rebuild nested objects from dotted keys, share the same flaw. So do some deserializers and template engines that merge a rendering context with user data. The general rule is simple to state and worth memorizing: any code that copies attacker-controlled keys into an object by assignment, recursively or by path, is a candidate sink, and it must explicitly refuse the dangerous keys.
+
+| Attack surface | Example input | Dangerous key path |
+| --- | --- | --- |
+| Deep merge of JSON body | `{"__proto__": {"x": 1}}` | `__proto__` |
+| Query-string parser | `?__proto__[x]=1` | `__proto__` → `x` |
+| Path setter | `set(obj, "a.__proto__.x", 1)` | `__proto__` mid-path |
+| Constructor chain | `{"constructor": {"prototype": {"x": 1}}}` | `constructor` → `prototype` |
+| Unflatten utility | `{"__proto__.x": 1}` | dotted key expansion |
+| Defaults merging | user options merged over defaults | any of the above |
+
+## From polluted property to real impact
+
+Polluting a property is not automatically a compromise; impact depends on what the application later reads from objects that lack that property. Skilled attackers therefore research the target's code and dependencies for "gadgets" — places where an inherited property influences security-relevant behavior. The history of prototype pollution research is largely a history of finding such gadgets, and the categories are instructive.
+
+The most direct impact is logic bypass. If authorization checks read properties that are only set for privileged users — `if (session.isAdmin)` where ordinary sessions never define `isAdmin` — polluting `isAdmin` to `true` grants everyone the privileged path. The same shape applies to feature flags, plan tiers, verification states, and rate-limit exemptions. Code that explicitly defaults every security property on every object is immune; code that treats absence as false is not, and absence-as-false is the idiomatic way most JavaScript is written.
+
+A second category is configuration and option injection. Many libraries read options from a plain object and fall back to defaults when a key is absent. If an attacker can pollute the option name, they control the library's behavior for subsequent operations. Research has shown this pattern leading to template-engine settings being overridden, HTTP client options being redirected, and sanitizers being weakened — each time because an options object inherited a value nobody set. The attacker does not need to touch the application's own code; polluting a property that a dependency trusts is enough.
+
+The third and most severe category is remote code execution, typically in Node.js. The pattern involves a gadget that eventually passes an inherited property into a dangerous sink: a child-process spawn that reads `env` or `shell` options from a polluted object, a template compiler that reads a `compileDebug` or output-function setting, or a file-write path assembled from polluted properties. Well-known research chains have turned prototype pollution in popular packages into code execution by polluting properties that Node's own internals or common libraries consult. These chains are target-specific, but their existence means a pollution primitive on a server should be treated as potentially critical until proven otherwise.
+
+Finally, there is denial of service. Polluting properties that code assumes are absent — or overwriting inherited methods like `toString` with non-function values via merge — can crash request handlers or the whole process. Even a "harmless" pollution that merely breaks rendering for every user until restart is a real availability incident, and because it persists across requests, it is worse than a crash caused by a single malformed request.
+
+It is equally important to understand the limits. Pollution cannot overwrite own properties, so well-constructed objects with explicit fields resist it. It does not directly read data, so confidentiality impact comes through gadgets, not the primitive itself. And in a browser, the polluted realm is the victim's own page, so the attacker needs a delivery mechanism and a client-side gadget — frequently a script-injection sink that reads a polluted property such as a URL or HTML string. Honest severity assessment means naming the gadget, not just the primitive.
+
+## Defenses that actually work
+
+### Block the dangerous keys at every sink
+
+The foundational defense is to refuse `__proto__`, `constructor`, and `prototype` as keys wherever untrusted data is merged, cloned, unflattened, or set by path — at every depth, not just the top level. A merge that checks only the first level falls to `{"a": {"__proto__": {...}}}`. Implement the check inside the recursive function so it applies uniformly:
+
+```js
+const BLOCKED = new Set(["__proto__", "constructor", "prototype"]);
+
+function safeMerge(target, source) {
+  for (const key of Object.keys(source)) {
+    if (BLOCKED.has(key)) continue;
+    const value = source[key];
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      if (!target[key] || typeof target[key] !== "object") target[key] = {};
+      safeMerge(target[key], value);
+    } else {
+      target[key] = value;
+    }
+  }
+  return target;
+}
+```
+
+Blocking `constructor` entirely is slightly aggressive — some legitimate data has a field by that name — but for merge sinks it is the safe default, because the `constructor.prototype` chain is the standard bypass for `__proto__`-only filters. If your data model genuinely needs a `constructor` field, validate it against a schema and handle it as data, never as a merge path.
+
+### Use null-prototype objects and Maps for untrusted data
+
+Objects created with `Object.create(null)` have no prototype, so there is no shared ancestor to pollute and no `__proto__` setter to trigger; assigning `__proto__` on them creates an ordinary own property. Using null-prototype objects as dictionaries for user-controlled keys — parsed query data, header maps, lookup tables keyed by user input — removes the sink entirely. Similarly, a `Map` stores entries outside the property system altogether, making it the right structure whenever keys are untrusted strings. Neither technique fixes a vulnerable merge elsewhere, but both shrink the attack surface where they are applied.
+
+### Validate against a schema and copy allowlisted fields
+
+The strongest application-level defense is to stop merging raw input at all. Define the shape you accept — with a schema validator or explicit field-by-field copying — and construct a fresh object containing only known fields with checked types. If the code never copies a key it did not expect, there is no key left to weaponize. This allowlist approach also defends against mass-assignment bugs, where attackers set fields like `role` or `balance` that the form never offered. Schema validation libraries can be configured to strip unknown keys; make sure stripping is actually enabled, because merely validating known fields while passing the original object along leaves the sink open.
+
+### Freeze the prototype as a backstop
+
+Calling `Object.freeze(Object.prototype)` early in program startup prevents further modification of the shared ancestor, turning pollution attempts into silent failures or thrown errors in strict mode. As a defense-in-depth measure it is genuinely useful, especially in applications that cannot audit every dependency. It is not a complete solution: it can break libraries that legitimately extend `Object.prototype` (rare, and arguably a bad practice anyway), it does not protect other prototypes such as `Array.prototype` unless you freeze those too, and it does nothing about pollution of a specific object's prototype rather than the global one. Treat freezing as a seatbelt, not as a substitute for fixing sinks.
+
+### Keep dependencies patched and audit the merge paths
+
+Because so many historical incidents arrived through libraries, dependency hygiene is a primary defense: update merge, clone, query-parsing, and path-setting packages; watch security advisories for the utility layer, not just the framework; and search your codebase and lockfile for the sink patterns — recursive assignment loops, `Object.assign` with nested user data (shallow, so safer, but still worth reviewing), bracket-notation parsers, and dotted-path setters. Automated scanners and CodeQL-style queries for prototype pollution exist and are worth running in CI, but they complement rather than replace reading the few functions where untrusted keys meet assignment.
+
+A note on defenses that do not work: filtering the string `__proto__` from the raw request body fails against alternate encodings, the `constructor.prototype` chain, and keys assembled at runtime. Checking `if (key === "__proto__")` only at the top level fails against nesting. Relying on `JSON.parse` being safe while merging its output misses the point entirely, as shown earlier. And switching to a different merge library without checking whether it blocks dangerous keys merely trades one unknown for another. Every effective defense operates at the sink, on the decoded keys, at every depth.
+
+## Detecting pollution and testing your defenses
+
+Testing for prototype pollution is refreshingly concrete: send the payload, then check whether a fresh object inherited the property. In a test suite, that looks like merging a crafted object and asserting `({}).polluted` is still `undefined`, with cleanup in a `finally` block so a failing test does not poison the rest of the suite. Cover the variants: direct `__proto__`, nested `__proto__`, the `constructor.prototype` chain, array-wrapped payloads, and path-setter forms if you expose one.
+
+```js
+test("merge does not pollute Object.prototype", () => {
+  const payload = JSON.parse('{"__proto__": {"polluted": "yes"}}');
+  safeMerge({}, payload);
+  expect({}.polluted).toBeUndefined();
+  const payload2 = JSON.parse('{"constructor": {"prototype": {"polluted": "yes"}}}');
+  safeMerge({}, payload2);
+  expect({}.polluted).toBeUndefined();
+});
+```
+
+In production, detection is harder because pollution leaves no obvious log line; the merge succeeded and the application kept running with altered defaults. Some teams add a startup canary — asserting that a fresh object has no unexpected inherited properties — and periodic integrity checks in long-lived servers, alerting if `Object.prototype` gains keys. That is a reasonable monitoring backstop, but the real fix remains preventing the write. If you discover pollution in a running process, restart it to clear the poisoned prototype, then find and fix the sink before redeploying; merely restarting without fixing the sink invites the same payload again.
+
+For security researchers and auditors, the workflow mirrors the defense: find sinks where untrusted keys are assigned recursively or by path, confirm the primitive with a harmless marker property, then hunt for gadgets that convert the marker into impact — authorization checks, option reads, template settings, spawn options. Reporting the gadget alongside the primitive is what separates a critical finding from an informational one, and it is also what helps maintainers prioritize the fix.
+
+## Prototype pollution in the broader landscape
+
+Prototype pollution belongs to a family of JavaScript-specific flaws that arise when the language's dynamism meets untrusted data: mass assignment, type confusion through objects where strings were expected, and template injection through merged contexts are close relatives. The common thread is that JavaScript objects are open, mutable, and inherited from shared ancestors, so code that treats them as inert data containers must add its own boundaries. Modern practice is moving in the right direction — major utility libraries block dangerous keys, parsers defend their bracket notation, schema validation is standard at API boundaries, and `Map` plus null-prototype objects give developers safer dictionary primitives than plain objects ever were.
+
+Language evolution helps at the margins. Class fields and private fields reduce reliance on inherited property checks for security state. Structured cloning and well-defined serialization reduce hand-rolled copy loops. But the fundamental shape of the bug — recursive assignment of untrusted keys — will remain possible as long as merging is a thing programs do, which is to say forever. The durable skill is recognizing the sink pattern on sight and reaching for the allowlist, the blocked-key check, or the null-prototype object before the payload arrives, not after.
+
+It is also worth remembering the human side: prototype pollution payloads look like ordinary JSON, pass through most input filters, and exploit functions with names like `merge` and `defaults` that reviewers skim past. Code review checklists for JavaScript services should name this flaw explicitly, the same way they name SQL injection and cross-site scripting, because a reviewer who knows to ask "where do these keys come from, and what happens if one of them is `__proto__`?" will catch in seconds what a scanner might miss entirely.
+
+## Frequently asked questions
+
+### Is JSON.parse itself vulnerable to prototype pollution?
+
+No. `JSON.parse` defines properties on the resulting object rather than assigning them, so a parsed `{"__proto__": {...}}` simply has an own data property with that name and does not modify any prototype. The vulnerability appears later, when code merges, clones, or assigns those keys into another object through ordinary property assignment, which triggers the `__proto__` setter. Defend the merge sink, not the parser — though you should still validate the parsed shape before use.
+
+### Does blocking `__proto__` alone fix the problem?
+
+No, because attackers can reach the same shared ancestor through the `constructor.prototype` chain: merging `{"constructor": {"prototype": {...}}}` walks from an ordinary object to its constructor function and then to that function's prototype object. Effective filters block `__proto__`, `constructor`, and `prototype` at every depth of the merge, or avoid the sink entirely through allowlisted field copying, null-prototype objects, or Maps. A single-key, top-level-only check is a bypass waiting to be demonstrated.
+
+### Can prototype pollution affect other users, or only the attacker?
+
+On a server, it affects everyone. Pollution modifies `Object.prototype` in the running process, so every later request handled by that process inherits the attacker's properties until the process restarts. That cross-user persistence is what makes server-side pollution severe. In a browser, the polluted realm is the victim's own page, so impact usually requires chaining into a client-side gadget such as a script-injection sink that reads a polluted property.
+
+### Does freezing Object.prototype completely prevent pollution?
+
+It is a useful backstop but not a complete fix. `Object.freeze(Object.prototype)` blocks writes to the global ancestor, yet it does not protect other prototypes unless you freeze them too, does not stop pollution of an individual object's prototype, and can break rare libraries that extend `Object.prototype`. Use it as defense in depth alongside sink-level fixes — blocked keys, schema allowlists, and safe data structures — rather than as your only line of defense.
+
+### How do I check whether my application is vulnerable?
+
+Search for sinks: recursive merge or clone functions, query-string parsers that build nested objects, dotted-path setters, and unflatten utilities, especially where input comes from requests. Then test each sink with marker payloads — direct and nested `__proto__`, plus the `constructor.prototype` chain — and verify that a fresh object does not inherit the marker. Audit dependencies in the same categories and update them, and add regression tests so a future refactor cannot quietly reopen the sink.
+
+## Conclusion
+
+Prototype pollution is what happens when JavaScript's elegant prototype inheritance meets the mundane, necessary act of merging untrusted data. A single unsanitized `__proto__` or `constructor.prototype` key, copied by an innocent-looking recursive merge, rewrites the shared ancestor of nearly every object in the process — and from there, authorization checks, library options, template settings, and even code-execution paths can be bent by properties nobody explicitly set. The defenses are equally concrete: block the dangerous keys at every depth of every sink, prefer allowlisted schema copying over raw merges, use null-prototype objects and Maps for untrusted keys, freeze the prototype as a backstop, and keep the utility-layer dependencies patched. Learn to recognize the sink pattern on sight, test it with marker payloads, and this entire class of bug closes. For more hands-on security and developer tools from MeridianParagon, explore the free utilities below.
+
+## Free tools to try
+
+- [Password Generator](https://meridianparagon.com/password-generator) — create strong, random passwords instantly.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate unique identifiers for your projects.
+- [URL Parser](https://meridianparagon.com/url-parser) — break any URL into its components.
+- [Base64 Encoder](https://meridianparagon.com/base64-encoder) — encode and decode Base64 text in your browser.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text live.
