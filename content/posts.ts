@@ -1,3 +1,13 @@
+import HowInMemoryComputingWorks from './posts/how-in-memory-computing-works.mdx';
+import HowAirSourceHeatPumpsWork from './posts/how-air-source-heat-pumps-work.mdx';
+import HowSelfDebateAndSocraticPromptingWork from './posts/how-self-debate-and-socratic-prompting-work.mdx';
+import HowHolographicDisplaysWork from './posts/how-holographic-displays-work.mdx';
+import HowCssColorMixFunctionWorks from './posts/how-css-color-mix-function-works.mdx';
+import HowTyposquattingPackageAttacksWork from './posts/how-typosquatting-package-attacks-work.mdx';
+import HowWaveletMatricesWork from './posts/how-wavelet-matrices-work.mdx';
+import HowAutomatedCranesInWarehousesWork from './posts/how-automated-cranes-in-warehouses-work.mdx';
+import HowSwiftResultBuildersWork from './posts/how-swift-result-builders-work.mdx';
+import HowStepBackPromptingWorks from './posts/how-step-back-prompting-works.mdx';
 import HowNeuromorphicChipsWork from './posts/how-neuromorphic-chips-work.mdx';
 import HowGeothermalHeatPumpsWork from './posts/how-geothermal-heat-pumps-work.mdx';
 import HowDebateBasedMultiAgentReasoningWorks from './posts/how-debate-based-multi-agent-reasoning-works.mdx';
@@ -369,6 +379,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-in-memory-computing-works',
+    tags: ['in-memory computing', 'processing in memory', 'memory wall', 'computer architecture'],
+    title: 'How In-Memory Computing Works: Processing Where the Data Lives',
+    description: 'In-memory computing processes data inside or beside memory itself, attacking the memory wall that leaves modern processors waiting on data movement instead of computing.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 33, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-in-memory-computing-works.jpg', popular: 90, Content: HowInMemoryComputingWorks,
+  },
+  {
+    slug: 'how-air-source-heat-pumps-work',
+    tags: ['heat pumps', 'home heating', 'energy efficiency', 'hvac'],
+    title: 'How Air-Source Heat Pumps Work: Heating Homes With Outdoor Air',
+    description: 'Air-source heat pumps extract heat from outdoor air even in freezing weather, using a refrigerant cycle and inverter compressor to deliver several units of warmth per unit of electricity.',
+    category: 'Technology', date: '2026-12-28', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-air-source-heat-pumps-work.jpg', popular: 90, Content: HowAirSourceHeatPumpsWork,
+  },
+  {
+    slug: 'how-self-debate-and-socratic-prompting-work',
+    tags: ['prompting', 'llm reasoning', 'self-debate', 'socratic prompting'],
+    title: 'How Self-Debate and Socratic Prompting Work: Models Questioning Themselves',
+    description: 'Self-debate and Socratic prompting make language models argue with and question their own answers, using structured disagreement to catch errors before committing to a final response.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-debate-and-socratic-prompting-work.jpg', popular: 90, Content: HowSelfDebateAndSocraticPromptingWork,
+  },
+  {
+    slug: 'how-holographic-displays-work',
+    tags: ['holographic displays', '3d displays', 'spatial light modulators', 'display technology'],
+    title: 'How Holographic Displays Work: Images That Float in Space',
+    description: 'Holographic displays reconstruct the wavefront of light itself, using spatial light modulators and computation to create images with genuine depth, parallax, and focus cues.',
+    category: 'Technology', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-holographic-displays-work.jpg', popular: 90, Content: HowHolographicDisplaysWork,
+  },
+  {
+    slug: 'how-css-color-mix-function-works',
+    tags: ['css', 'color-mix', 'color spaces', 'design tokens'],
+    title: 'How the CSS color-mix() Function Works: Blending Colors in the Browser',
+    description: 'The CSS color-mix() function blends two colors in a chosen color space directly in the browser, making design tokens, state colors, and dark mode palettes computable in pure CSS.',
+    category: 'Web Development', date: '2026-12-28', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-color-mix-function-works.jpg', popular: 90, Content: HowCssColorMixFunctionWorks,
+  },
+  {
+    slug: 'how-typosquatting-package-attacks-work',
+    tags: ['supply chain attacks', 'typosquatting', 'package security', 'npm'],
+    title: 'How Typosquatting Package Attacks Work: One Wrong Letter, Full Compromise',
+    description: 'Typosquatting package attacks publish malicious lookalike packages with names one keystroke from popular libraries, turning a small typo during install into full code execution.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-typosquatting-package-attacks-work.jpg', popular: 90, Content: HowTyposquattingPackageAttacksWork,
+  },
+  {
+    slug: 'how-wavelet-matrices-work',
+    tags: ['data structures', 'wavelet matrix', 'compressed indexes', 'algorithms'],
+    title: 'How Wavelet Matrices Work: Compressed Indexes for Fast Queries',
+    description: 'Wavelet matrices index sequences in compressed space, answering rank, quantile, and range-count queries in logarithmic time without decompressing the underlying data.',
+    category: 'Computer Science', date: '2026-12-28', readTime: 42, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-wavelet-matrices-work.jpg', popular: 90, Content: HowWaveletMatricesWork,
+  },
+  {
+    slug: 'how-automated-cranes-in-warehouses-work',
+    tags: ['warehouse automation', 'as/rs', 'stacker cranes', 'logistics'],
+    title: 'How Automated Cranes in Warehouses Work: Stacker Cranes and AS/RS',
+    description: 'Automated stacker cranes race through narrow warehouse aisles storing and retrieving pallets, forming the mechanical heart of automated storage and retrieval systems.',
+    category: 'Technology', date: '2026-12-28', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-cranes-in-warehouses-work.jpg', popular: 90, Content: HowAutomatedCranesInWarehousesWork,
+  },
+  {
+    slug: 'how-swift-result-builders-work',
+    tags: ['swift', 'result builders', 'swiftui', 'dsl'],
+    title: 'How Swift Result Builders Work: The DSL Engine Behind SwiftUI',
+    description: 'Swift result builders transform ordinary-looking blocks of code into nested builder calls, powering SwiftUI views and other declarative domain-specific languages.',
+    category: 'Programming', date: '2026-12-28', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-swift-result-builders-work.jpg', popular: 90, Content: HowSwiftResultBuildersWork,
+  },
+  {
+    slug: 'how-step-back-prompting-works',
+    tags: ['prompting', 'llm reasoning', 'step-back prompting', 'abstraction'],
+    title: 'How Step-Back Prompting Works: Zoom Out Before Answering',
+    description: 'Step-back prompting asks a language model to derive the general principle behind a specific question first, then answer using that principle as a scaffold.',
+    category: 'Artificial Intelligence', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-step-back-prompting-works.jpg', popular: 90, Content: HowStepBackPromptingWorks,
+  },
   {
     slug: 'how-neuromorphic-chips-work',
     tags: ['neuromorphic computing', 'spiking neural networks', 'ai chips', 'brain-inspired computing'],

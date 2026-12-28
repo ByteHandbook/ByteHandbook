@@ -1,0 +1,331 @@
+import { Callout } from '@/components/Callout';
+
+## How the CSS color-mix() Function Works: Blending Colors in the Browser
+
+For most of the history of CSS, a color was a fixed value. You picked a hex code, pasted it into a stylesheet, and if you needed a slightly darker version for a hover state, a lighter version for a background tint, or a muted version for a disabled button, you went back to a design tool, or to a preprocessor function, and computed a second fixed value by hand. The stylesheet ended up full of magic numbers: a primary blue, then five near-identical blues whose relationship to the original existed only in the designer's head. Change the brand color and you had to regenerate the whole family, hoping you found every derived shade scattered across the codebase.
+
+The `color-mix()` function, defined in CSS Color Module Level 5 and now supported in every major browser engine, changes that model completely. It lets you describe a color as a blend of two other colors, computed by the browser at style time: mix 70 percent of this blue with 30 percent of white, in a named color space, and use the result anywhere a color is allowed. Because the inputs can be custom properties, the derived shades update automatically when the base color changes. A single brand token can generate its own hover states, tints, borders, shadows, and dark-mode counterparts, all declared as relationships rather than frozen values.
+
+That sounds simple, and the basic syntax is indeed one line. But underneath that line sits a surprising amount of color science. Mixing colors is not one operation; the result depends heavily on the color space in which you interpolate, on how percentages that do not add up to 100 are normalized, on how transparency is handled, and on how hue angles wrap around a color wheel. Mix red and green in the wrong space and you get a muddy brown-gray; mix them in a perceptual space and you get a vivid yellow. This article explains how `color-mix()` actually works: the syntax and its normalization rules, the alpha multiplier that catches people off guard, the interpolation color spaces and when to choose each one, practical patterns for design tokens, state colors, and dark mode, fallbacks for older browsers, and the accessibility traps that appear when derived colors drift away from the contrast ratios you tested.
+
+![Illustration of coral red and teal liquid streams pouring into a glass vessel and blending into a purple gradient, surrounded by floating color swatch cards](/images/how-css-color-mix-function-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+  The CSS `color-mix()` function blends two colors in a chosen interpolation color space according to percentage weights, letting one base color generate its own tints, shades, and state variants at runtime instead of hard-coding every derived value.
+</Callout>
+
+## The problem color-mix() solves
+
+To appreciate why this function matters, consider how derived colors were produced before it. In the Sass and Less era, functions like `lighten()`, `darken()`, and `mix()` ran at build time. They were genuinely useful, but they had two structural weaknesses. First, they operated on values known at compile time, so a color that arrived at runtime — from a user preference, a theme switcher, a tenant's branding configuration, or a `prefers-color-scheme` media query — could not spawn derived shades. The compiled CSS contained only the final hex codes. Second, those preprocessor functions mixed in the sRGB space with simple channel averaging, which produces perceptually uneven results: mixing a saturated blue with white in sRGB does not lighten it the way human vision expects, and mixing complementary colors collapses toward gray.
+
+The other pre-`color-mix()` approach was opacity. To get a soft tint of a brand color for a badge background, developers would apply the brand color at 10 percent opacity over whatever happened to be behind it. That is fragile: the result depends on the background, it breaks when elements overlap, text contrast becomes unpredictable, and stacking contexts turn a simple tint into a compositing puzzle. Opacity is a compositing tool, not a color derivation tool, and using it as one caused a generation of subtle bugs.
+
+`color-mix()` addresses both weaknesses at once. It runs in the browser, so it works with runtime values, custom properties, and media queries. And it lets you choose the interpolation space, so the blend can follow human perception instead of raw channel arithmetic. The result is a real, opaque color (unless you deliberately mix in transparency) that behaves predictably wherever it is used.
+
+## Anatomy of the syntax
+
+The function takes an interpolation method, then two colors, each optionally followed by a percentage:
+
+```css
+.badge {
+  background: color-mix(in oklch, royalblue 20%, white);
+  color: color-mix(in oklch, royalblue 80%, black);
+}
+```
+
+Reading the first declaration aloud: mix in the OKLCH color space, 20 percent royal blue and the remainder white. Several details of this syntax deserve attention because they differ from what many developers expect.
+
+First, the interpolation method is mandatory. You must write `in` followed by a color space name. There is no default, and that is a deliberate design decision by the CSS Working Group: because the choice of space changes the result so dramatically, the specification forces authors to make the choice consciously rather than silently inheriting sRGB behavior.
+
+Second, the two colors can be any CSS color values at all: named colors, hex, `rgb()`, `hsl()`, `oklch()`, `lab()`, wide-gamut colors from the `color()` function, `transparent`, `currentColor`, and — most importantly for design systems — `var()` references to custom properties. The two inputs do not need to be expressed in the same space as each other or as the interpolation space; the browser converts both into the interpolation space, blends them there, and the result is a color that can be used anywhere.
+
+Third, `color-mix()` is a color value, not a property. It can appear anywhere a color can: `background`, `border-color`, `box-shadow`, `fill`, gradient color stops, `outline`, text decoration colors, and inside other functions. You can even nest one `color-mix()` inside another to blend three or more colors in stages, though readability usually argues for naming intermediate steps as custom properties.
+
+Fourth, the percentages come after each color, not before, and they are optional. That optionality leads directly to the normalization rules, which are the single most misunderstood part of the function.
+
+## Percentages: normalization and the missing percentage
+
+The two percentages are weights, and the browser normalizes them. The rules are worth stating precisely:
+
+- If neither color has a percentage, each counts as 50 percent — an even blend.
+- If only one color has a percentage, the other is assigned the remainder to reach 100. Writing `royalblue 20%, white` means 20 percent blue and 80 percent white.
+- If both percentages are given and they sum to 100, they are used as written.
+- If both are given and they sum to more or less than 100, they are scaled proportionally so the ratio between them is preserved. For example, `red 30%, blue 30%` is a 50/50 blend in terms of hue and lightness — but with a twist involving alpha, described in the next section.
+- Percentages must be between 0 and 100 percent each; negative values and values above 100 make the declaration invalid. You cannot extrapolate beyond the two endpoint colors with `color-mix()`; it only interpolates between them.
+
+This normalization is elegant, but it hides a trap. Because a single percentage implies the remainder, `color-mix(in srgb, red 25%, blue)` and `color-mix(in srgb, red 25%, blue 75%)` are identical. But `color-mix(in srgb, red 25%, blue 25%)` is not a darker version of the same blend in the way many people assume. The ratio is 50/50, and the missing 50 percent of the total weight is converted into transparency. That is the alpha multiplier.
+
+## The alpha multiplier: where the missing weight goes
+
+When the two percentages sum to less than 100 percent, the resulting color's alpha channel is multiplied by the sum divided by 100. So `color-mix(in srgb, red 30%, blue 30%)` produces the 50/50 purple, but at 60 percent opacity. When the percentages sum to more than 100, they are normalized down and no alpha penalty applies; the result is fully opaque (assuming opaque inputs).
+
+Why would the specification do this? The logic is that the percentages represent how much of each color is present, and if only 60 percent of the total mixture is accounted for, the remaining 40 percent is effectively transparent — as if you mixed 30 parts red paint, 30 parts blue paint, and 40 parts clear medium. It is a physically consistent model, and it also makes `color-mix()` compose sensibly with translucent inputs.
+
+The practical consequence is that you should almost always let the percentages sum to 100, either by writing one percentage and letting the other be implied, or by writing both so they add up. The common beginner bug is writing something like `color-mix(in oklch, var(--brand) 80%, white 10%)` expecting a slightly lightened brand color, and instead getting a semi-transparent color that washes out over light backgrounds and darkens over dark ones. If a derived color looks unexpectedly pale or behaves differently on different backgrounds, check the percentage sum first.
+
+There is one more alpha subtlety: mixing is done with premultiplied alpha. When one input is translucent, its color channels are weighted by its alpha during interpolation, which prevents a fully transparent color's hidden RGB values from contaminating the blend. This is why `color-mix(in srgb, red, transparent)` produces a half-transparent red rather than a muddy dark red — the transparent endpoint contributes no color, only the absence of it. That behavior is exactly what you want, and it makes mixing with `transparent` the clean, modern replacement for the old opacity hack when you genuinely want a translucent version of a color.
+
+## Choosing an interpolation color space
+
+The mandatory `in <space>` clause is where the color science lives. A color space is a coordinate system for describing colors, and interpolation means drawing a straight line between two points in that coordinate system and picking a point along it. Different coordinate systems bend that line through different intermediate colors. The specification allows rectangular spaces, where coordinates are independent axes, and polar spaces, where one coordinate is a hue angle.
+
+| Color space | Type | Character of the blend | Good for |
+| --- | --- | --- | --- |
+| `srgb` | Rectangular | Channel-by-channel averaging; midpoints often look gray or muddy | Matching legacy preprocessor output, predictable fades to black or white |
+| `srgb-linear` | Rectangular | Physically linear light mixing; brighter midpoints | Simulating light, glows, and additive effects |
+| `hsl` | Polar | Rotates through hues at fixed saturation and lightness; can pass through garish intermediates | Rainbow-style hue rotation effects |
+| `hwb` | Polar | Hue rotation with whiteness and blackness axes | Similar to HSL, rarely the best choice |
+| `lab` | Rectangular | Perceptually uniform; even lightness steps | Smooth tints and shades with even perceived steps |
+| `lch` | Polar | Perceptual lightness and chroma with a hue angle; vivid midpoints | Saturated blends that stay colorful |
+| `oklab` | Rectangular | Improved perceptual uniformity, especially for blues | General-purpose mixing, gradients |
+| `oklch` | Polar | Perceptual lightness, chroma, hue; the modern default recommendation | Design tokens, tints, shades, state colors |
+| `xyz`, `xyz-d50`, `xyz-d65` | Rectangular | Device-independent reference spaces | Colorimetric work, rarely needed in UI code |
+
+The practical guidance that has emerged from the design-systems community is simple: default to `oklch` for UI color derivation. OKLCH separates perceived lightness from chroma (colorfulness) and hue, and its lightness axis matches human perception far better than HSL's. When you mix a brand color toward white in OKLCH, each step looks evenly lighter; when you mix toward black, it darkens evenly without the hue shifting the way sRGB mixing notoriously shifts blues toward purple and yellows toward olive. For mixing two saturated colors of different hues, OKLCH (or its rectangular sibling OKLab) keeps the midpoint vivid instead of collapsing to gray, because the path through the space stays at a reasonable chroma.
+
+That said, `srgb` is not wrong in every case. If you are migrating a Sass codebase and need pixel-identical output, mixing in `srgb` reproduces the old `mix()` function. If you are fading a color to black for a photographic overlay, sRGB's behavior may match what your design tool showed. The point is to choose deliberately. A useful rule of thumb: use `oklch` when the result will be seen as a designed color in an interface, and `srgb` when you are matching an existing artifact or a design tool's legacy blend.
+
+One more consideration is gamut. OKLCH can describe colors outside the sRGB gamut that most screens display. Mixing two in-gamut colors in OKLCH can produce a midpoint that is out of gamut for an sRGB display, in which case the browser gamut-maps it to the closest displayable color. On wide-gamut (Display P3) screens, the same declaration can show a more saturated result. This is generally a feature — your design gets richer on better hardware — but it means a color pair should be checked on both kinds of display if exact brand fidelity matters.
+
+## Hue interpolation methods
+
+Polar spaces add one more knob. Because hue is an angle on a wheel, there are two arcs between any two hues: the short way and the long way around. The interpolation method clause lets you specify which path to take by adding a hue interpolation keyword after the space name:
+
+```css
+.rainbow-short {
+  background: color-mix(in oklch shorter hue, red, blue);
+}
+.rainbow-long {
+  background: color-mix(in oklch longer hue, red, blue);
+}
+.rainbow-cw {
+  background: color-mix(in oklch increasing hue, red, blue);
+}
+.rainbow-ccw {
+  background: color-mix(in oklch decreasing hue, red, blue);
+}
+```
+
+The default is `shorter hue`, which is what you want almost all of the time: red to blue passes through purple, not through green and yellow. `longer hue` takes the scenic route around the wheel, which is occasionally useful for deliberate rainbow effects. `increasing hue` and `decreasing hue` force a direction of travel around the wheel regardless of distance, which matters when you are generating a sequence of colors and need consistent rotation. For everyday tint and shade work — mixing toward white, black, or gray — hue interpolation rarely matters because the achromatic endpoint has no meaningful hue, and the specification handles that gracefully by carrying the chromatic color's hue through the blend.
+
+## Design tokens: one base color, a whole family
+
+The highest-value use of `color-mix()` is in design token architecture. Instead of defining a palette of frozen values, you define a small set of base colors and derive everything else:
+
+```css
+:root {
+  --brand: oklch(55% 0.18 255);
+  --brand-hover: color-mix(in oklch, var(--brand) 85%, black);
+  --brand-active: color-mix(in oklch, var(--brand) 72%, black);
+  --brand-soft: color-mix(in oklch, var(--brand) 14%, white);
+  --brand-soft-strong: color-mix(in oklch, var(--brand) 26%, white);
+  --brand-border: color-mix(in oklch, var(--brand) 38%, white);
+  --brand-text-on-soft: color-mix(in oklch, var(--brand) 78%, black);
+}
+```
+
+Now rebranding is a one-line change. A tenant-specific theme, a user-selected accent color, or a seasonal campaign palette automatically regenerates every state and tint, because the relationships are encoded in the stylesheet rather than baked into values. This is the same idea that made preprocessor functions popular, except it now works at runtime and with perceptual color spaces.
+
+Generating a full tonal scale works the same way. A ten-step scale can be declared as a ladder of mixes toward white on the light end and toward black on the dark end, with the base color in the middle. Because OKLCH lightness is perceptually uniform, evenly spaced percentages produce steps that look evenly spaced, which was never true of sRGB mixing. Many teams find that a scale generated this way is good enough to replace a hand-tuned palette for secondary and supporting colors, reserving hand-tuning for the primary brand steps where exact values matter for identity.
+
+## State colors: hover, active, disabled, and focus
+
+Interactive states are the classic derived-color problem, and `color-mix()` handles each one with a clear recipe. Hover typically moves a filled button slightly toward black on light themes (or toward white on dark themes) by 8 to 15 percent. Active moves further in the same direction. A disabled state mixes the base color heavily toward the background gray, reducing both contrast and chroma to signal inactivity — though disabled controls still need to be perceivable, so mixing 60 percent toward gray is usually safer than going further. Focus rings are often the brand color mixed toward white for softness, or the raw brand color at reduced alpha via mixing with `transparent`, which keeps the ring visible over varied backgrounds.
+
+```css
+.button {
+  background: var(--brand);
+  color: white;
+}
+.button:hover {
+  background: color-mix(in oklch, var(--brand) 88%, black);
+}
+.button:active {
+  background: color-mix(in oklch, var(--brand) 76%, black);
+}
+.button:disabled {
+  background: color-mix(in oklch, var(--brand) 35%, oklch(85% 0 0));
+}
+.button:focus-visible {
+  outline: 3px solid color-mix(in oklch, var(--brand) 55%, transparent);
+  outline-offset: 2px;
+}
+```
+
+Notice that the disabled recipe mixes toward a neutral gray rather than toward white. Mixing toward white alone keeps too much chroma and reads as a pastel version of an enabled button; mixing toward gray desaturates, which is the visual language users associate with disabled controls. Small choices like this are where a token system earns its keep: the recipe is written once, and every component inherits consistent state behavior.
+
+## Dark mode without a second palette
+
+Dark mode is where runtime derivation really pays off. The naive approach maintains two complete palettes, light and dark, and every new component doubles the color decisions. With `color-mix()`, a common pattern is to define semantic surface and ink tokens that flip with the color scheme, then derive component colors by mixing the brand color toward the current surface:
+
+```css
+:root {
+  color-scheme: light;
+  --surface: white;
+  --ink: oklch(22% 0.02 255);
+  --brand: oklch(55% 0.18 255);
+  --brand-soft: color-mix(in oklch, var(--brand) 14%, var(--surface));
+  --border: color-mix(in oklch, var(--ink) 16%, var(--surface));
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface: oklch(20% 0.02 255);
+    --ink: oklch(92% 0.01 255);
+    --brand: oklch(72% 0.15 255);
+  }
+}
+```
+
+Because `--brand-soft` and `--border` are defined as mixes toward `--surface`, they adapt automatically when the surface flips from white to near-black. The soft brand background becomes a deep tinted panel instead of a pale wash, and the border becomes a subtle light line instead of a subtle dark one, with no duplicated declarations. Two adjustments are still worth making by hand: saturated colors often need slightly higher lightness and slightly lower chroma on dark backgrounds to avoid vibrating against the surface, which is why the example lightens `--brand` itself in dark mode, and shadows usually need to become darker and more opaque rather than derived from the light-theme recipe.
+
+The same technique powers user-chosen accent colors. If a settings page lets someone pick an accent from a color input, storing that single value in a custom property is enough for the entire interface — buttons, links, highlights, charts, focus rings — to re-theme itself through the mix recipes. Before `color-mix()`, that feature required JavaScript color libraries computing derived values and writing them into the DOM; now the browser does it declaratively.
+
+## Gradients, shadows, and other places mixes shine
+
+Because `color-mix()` returns a color, it slots into compound values. Gradient stops can be derived from a single base so a hero gradient always harmonizes with the brand:
+
+```css
+.hero {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklch, var(--brand) 85%, white),
+    var(--brand) 55%,
+    color-mix(in oklch, var(--brand) 70%, black)
+  );
+}
+```
+
+Shadows benefit too. A pure black shadow at low opacity often looks dirty over colored surfaces; a shadow tinted with the surface's own hue looks like real ambient occlusion. Mixing the brand or ink color with `transparent` gives a tinted, translucent shadow color in one expression. Similarly, text selection highlights, scrollbar thumbs, chart series derived from one hue, and skeleton-loading shimmer colors are all natural fits: anywhere you currently have a hard-coded value whose only job is to be a relative of another color, a mix expresses the intent better.
+
+It is worth knowing the neighboring feature, relative color syntax, which extracts channels from a color and modifies them — for example, taking a base color and reducing only its lightness. Relative color syntax gives finer control when you want to change exactly one attribute, such as lightness, while holding hue and chroma perfectly constant. `color-mix()` is simpler and more intuitive when the mental model is genuinely blending toward another color. Mature design systems use both: mixes for tints, shades, and state recipes; relative colors for precise scale generation where channel-level control matters.
+
+## Browser support and fallbacks
+
+`color-mix()` reached baseline availability in 2023, shipping in Chrome and Edge 111, Safari 16.2, and Firefox 113. For the overwhelming majority of current traffic, it simply works. The remaining question is what to do for older browsers, and the answer is the standard CSS progressive-enhancement pattern: declare a static fallback first, then the `color-mix()` version, so older engines use the fallback and newer ones override it.
+
+```css
+.badge {
+  background: #dbe4ff; /* fallback for older browsers */
+  background: color-mix(in oklch, var(--brand) 16%, white);
+}
+```
+
+For token definitions, the `@supports` rule is cleaner, because a custom property happily stores an unsupported function as a token stream and only fails when substituted into a real property, which makes debugging confusing:
+
+```css
+:root {
+  --brand-soft: #dbe4ff;
+}
+@supports (background: color-mix(in oklch, red, blue)) {
+  :root {
+    --brand-soft: color-mix(in oklch, var(--brand) 16%, white);
+  }
+}
+```
+
+That custom-property gotcha deserves emphasis. Custom properties accept almost any token sequence, so an unsupported `color-mix()` inside a custom property does not invalidate the declaration at parse time; it invalidates the property that eventually consumes it, at computed-value time, causing that property to fall back to its inherited or initial value rather than to your earlier fallback declaration. This is the classic invalid-at-computed-value-time trap, and it is why `@supports` gating is the safe pattern for token-level mixes. For direct property declarations, the simple double-declaration fallback works fine.
+
+Build tools can also help. PostCSS plugins and Lightning CSS can evaluate `color-mix()` at build time when both inputs are static, emitting a plain color for older browsers while keeping the modern declaration. That only works for static inputs, of course; the moment a `var()` is involved, the value is runtime-dependent and the browser must do the work, which is precisely the scenario where the feature is most valuable.
+
+## Performance and computed values
+
+A reasonable worry is whether scattering color computations across a stylesheet costs performance. In practice, `color-mix()` is resolved during style calculation, alongside every other value resolution the browser already performs, and the arithmetic is trivial compared with layout and painting. Browsers also resolve the mix once per element per property, not per frame, unless the inputs themselves are animating. Animating a custom property that feeds a mix — for a theme transition, say — does cause style recalculation on affected elements, but that is true of any animated inherited value and is normally fine for the scale of a theme switch.
+
+One subtlety: the computed value of a `color-mix()` is serialized in the interpolation space, which can surprise people inspecting elements in developer tools or reading computed styles from JavaScript. A mix declared in OKLCH reports back as an `oklch()` value, not as the hex code you might expect. If JavaScript needs the final sRGB value — for a canvas drawing, for example — converting through a temporary element's computed style and parsing the result requires handling modern color formats, or using a small color library. This is a minor integration cost, but worth knowing before it bites in a charting component.
+
+## Accessibility: derived colors still need contrast checks
+
+The convenience of derivation creates a specific accessibility risk: colors that were never explicitly chosen never get explicitly tested. A brand color that passes contrast requirements against white at full strength may fail when mixed 80 percent toward black for text on a soft background, or the soft background itself may drift close enough to the text color to erode the ratio. The mix percentages that look right are not automatically the percentages that pass.
+
+The discipline that works is to treat each recipe as a tested pair. When you define a soft background token and its companion text token, verify the contrast ratio of the resolved pair, in both light and dark schemes, and record the percentages that pass. Because the derivation is deterministic, testing once per recipe covers every component that uses it — which is actually an accessibility advantage over hand-picked values scattered per component, where each new combination is a new chance to fail. Automated checks help too: design-token pipelines can resolve mixes in a script and assert contrast ratios in continuous integration, catching a brand-color change that silently breaks text legibility before it ships.
+
+Also remember that mixing toward gray for disabled states intentionally reduces contrast, which is acceptable for disabled controls under WCAG because they are exempt from contrast minimums — but the control should still be perceivable as present, and its label should ideally remain readable enough to understand what is unavailable. Derivation makes it easy to go too far; a quick visual check at the chosen percentage prevents ghost buttons that users cannot find at all.
+
+## Common mistakes and how to avoid them
+
+A short field guide to the errors that show up most often in real codebases:
+
+- **Percentages that do not sum to 100.** As covered earlier, a sum below 100 introduces transparency through the alpha multiplier. Unless translucency is the goal, write one percentage or make both sum to 100.
+- **Mixing in `srgb` by habit.** Porting Sass `mix()` calls mechanically preserves muddy midpoints. Re-evaluate each recipe in `oklch`; the percentages may need adjusting because perceptual steps differ, but the result is almost always better.
+- **Expecting extrapolation.** Percentages are capped at 100, so you cannot mix 120 percent of a color with negative 20 percent of another to oversaturate. Use relative color syntax when you need to push a channel beyond its starting value.
+- **Forgetting the fallback for token-level mixes.** The invalid-at-computed-value-time behavior means a missing `@supports` gate can turn backgrounds transparent in older browsers instead of falling back gracefully.
+- **Deriving text colors without checking contrast.** Every derived foreground/background pair needs verification, in every color scheme.
+- **Nesting mixes until nobody can read them.** Three levels of nested `color-mix()` is a sign that intermediate tokens should be named. Named tokens document intent and give other components something stable to reuse.
+- **Mixing toward white in dark mode.** Recipes that lighten toward white for soft backgrounds produce glaring panels on dark surfaces. Mix toward the surface token instead, so the recipe adapts.
+
+## A worked example: a complete button system from one token
+
+Putting the pieces together, here is a compact but complete button system driven by a single brand token, with variants, states, dark-mode adaptation, and a fallback. It demonstrates how much interface a single color can generate once relationships replace values.
+
+```css
+:root {
+  --brand: oklch(55% 0.18 255);
+  --surface: white;
+  --btn-bg: var(--brand);
+  --btn-bg-hover: color-mix(in oklch, var(--brand) 88%, black);
+  --btn-bg-active: color-mix(in oklch, var(--brand) 76%, black);
+  --btn-soft-bg: color-mix(in oklch, var(--brand) 14%, var(--surface));
+  --btn-soft-bg-hover: color-mix(in oklch, var(--brand) 22%, var(--surface));
+  --btn-soft-text: color-mix(in oklch, var(--brand) 78%, black);
+  --btn-border: color-mix(in oklch, var(--brand) 42%, var(--surface));
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --brand: oklch(72% 0.15 255);
+    --surface: oklch(20% 0.02 255);
+    --btn-soft-text: color-mix(in oklch, var(--brand) 82%, white);
+  }
+}
+.btn {
+  background: var(--btn-bg);
+  border: 1px solid transparent;
+  color: white;
+}
+.btn:hover { background: var(--btn-bg-hover); }
+.btn:active { background: var(--btn-bg-active); }
+.btn--soft {
+  background: var(--btn-soft-bg);
+  border-color: var(--btn-border);
+  color: var(--btn-soft-text);
+}
+.btn--soft:hover { background: var(--btn-soft-bg-hover); }
+```
+
+Change `--brand` to a green, a coral, or a customer's corporate color, and the entire system — solid and soft variants, hover and active states, borders, and both color schemes — follows. That is the essential shift `color-mix()` brings to front-end development: color stops being a list of constants and becomes a small program that the browser runs, expressing design intent directly in the stylesheet.
+
+## Frequently asked questions
+
+### What is the difference between color-mix() and the Sass mix() function?
+
+Sass `mix()` runs at build time, only works with values known during compilation, and blends in the sRGB space with simple channel averaging. CSS `color-mix()` runs in the browser at style time, works with runtime values such as custom properties and user-chosen colors, and lets you choose a perceptual interpolation space like OKLCH for more even, vivid results. Migrating Sass recipes to `color-mix()` usually means switching the space to `oklch` and re-tuning the percentages.
+
+### Which color space should I use for mixing?
+
+For interface design tokens — tints, shades, hover states, soft backgrounds — `oklch` is the best default because its lightness axis matches human perception and midpoints stay vivid. Use `srgb` when you must match legacy preprocessor output or a design tool's older blending behavior, and `srgb-linear` when simulating physical light. Avoid `hsl` for general derivation; its lightness is not perceptual, so equal steps look uneven.
+
+### Why did my mixed color come out semi-transparent?
+
+Almost certainly because your two percentages sum to less than 100. The missing weight becomes transparency through the alpha multiplier: mixing 30 percent of one color with 30 percent of another yields a 50/50 blend at 60 percent opacity. Fix it by specifying only one percentage, letting the other be implied, or by making the two percentages add up to exactly 100.
+
+### Can color-mix() blend more than two colors?
+
+Not directly; each call takes exactly two colors. You can nest calls to blend three or more colors in stages, but named intermediate custom properties are more readable and reusable. For generating multi-step scales, a ladder of separate mixes from one base color is the usual pattern.
+
+### Does color-mix() work with CSS variables and dark mode?
+
+Yes, and that is its most powerful use. Because the browser evaluates the mix at runtime, inputs can be custom properties that change with a theme class, a `prefers-color-scheme` media query, or a user-selected accent color. Defining derived tokens as mixes toward a surface token lets soft backgrounds, borders, and state colors adapt between light and dark schemes without duplicating the palette.
+
+## Conclusion
+
+`color-mix()` looks like a small utility, but it represents a genuine change in how stylesheets express color. Instead of enumerating every shade a design needs, you declare a few base colors and the relationships between them, and the browser derives the rest — perceptually, at runtime, in response to themes and user choices. The details reward attention: percentages normalize and any shortfall becomes transparency, the interpolation space determines whether midpoints glow or turn to mud, hue can travel either way around the wheel, and token-level mixes need `@supports` gating to fail gracefully in old browsers. Master those rules, default to OKLCH, verify contrast for every derived pair, and a single brand token can carry an entire interface. That is a better model of design intent than a folder full of hex codes, and it is available in every modern browser today.
+
+## Free tools to try
+
+These free tools from MeridianParagon pair well with color work in CSS:
+
+- [Color Converter](https://meridianparagon.com/color-converter) — convert colors between hex, RGB, HSL, and other formats.
+- [Palette Generator](https://meridianparagon.com/palette-generator) — generate harmonious color palettes for your next design.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — build CSS gradients visually and copy the code.
+- [Tailwind Color Shades](https://meridianparagon.com/tailwind-color-shades) — explore full shade scales for Tailwind-style palettes.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — shrink your stylesheet before shipping it to production.

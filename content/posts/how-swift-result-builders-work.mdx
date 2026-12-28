@@ -1,0 +1,216 @@
+import { Callout } from '@/components/Callout';
+
+## How Swift Result Builders Work: The DSL Engine Behind SwiftUI
+
+Open almost any SwiftUI file and you will see something that does not look like ordinary Swift. Inside a vertical stack, views are listed one after another with no commas, no array brackets, and no explicit return statement. An `if` statement can appear in the middle of the list, as if control flow were just another view. A `for` loop can generate rows. The whole block reads less like a function body and more like a description of an interface, written in a small declarative language that happens to live inside Swift. That small language is not magic, and it is not a separate preprocessor. It is powered by a Swift language feature called result builders, and understanding it changes how you read, debug, and design SwiftUI code.
+
+Result builders are a general mechanism for turning a closure full of statements into a single value, using rules that you define in ordinary Swift types. SwiftUI uses them through a builder named ViewBuilder, but the same mechanism also powers the Swift Regex DSL, parts of Swift Charts, map content builders, and countless library APIs that want a clean, declarative syntax. Once you see the pattern, you start noticing it everywhere in the Apple ecosystem, because it solves a recurring problem: how do you let people describe a nested, conditional, list-like structure without drowning them in punctuation and boilerplate?
+
+This article explains how Swift result builders actually work. It covers the problem they were invented to solve, the history from SwiftUI's original function builders to the formal language feature, the exact transformation the compiler performs on a builder closure, and the family of build methods that control sequencing, conditionals, loops, and final conversion. It then walks through building your own result builder from scratch, examines how ViewBuilder uses the mechanism to preserve view identity and type information, and discusses the trade-offs: type-checker cost, error message quality, and the limits of what builder closures allow. By the end, the declarative syntax of SwiftUI should feel less like a special dialect and more like a transparent, reusable tool you can apply in your own code.
+
+![A glowing orange bird of light flying beside stacked translucent interface cards and a smartphone, framed by two luminous curly braces on a dark navy background](/images/how-swift-result-builders-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A result builder is a type whose static build methods tell the Swift compiler how to transform each statement in a closure, and how to combine the results, so a list of expressions, conditionals, and loops can be written declaratively and still compile into ordinary, strongly typed Swift values.
+</Callout>
+
+## The problem: describing trees in a statement language
+
+User interfaces are trees. A screen contains a stack, the stack contains rows, each row contains an image and some text, and some rows appear only when a condition holds. Describing a tree in a general-purpose programming language is awkward in predictable ways. The classic imperative approach creates objects, configures them, and adds them to parents one by one, which spreads the structure of the interface across many statements and makes the final shape hard to see. The classic functional approach nests constructor calls inside constructor calls, which preserves the tree shape but buries it under commas, parentheses, and array literals, especially once conditionals and loops enter the picture.
+
+SwiftUI's designers wanted a third option: code whose visual layout mirrors the interface layout. Children listed vertically inside a parent's braces. Conditionals written where the conditional content sits. Loops written where the repeated content sits. That desire runs into a language problem, because a Swift closure body is normally a sequence of statements that either do something or return one value. Listing five views in a row, separated only by newlines, is not valid ordinary Swift, and an `if` statement does not produce a view you can hand to a stack.
+
+Result builders are the bridge. They let a library define what a sequence of statements means. The compiler takes the closure, breaks it into pieces, and rewrites those pieces into nested calls to the builder's methods. The library author decides how pieces combine: into a tuple of views, into an array of strings, into a regular expression, into a chart. The person writing the closure just lists things. Crucially, this is a compile-time transformation with full type checking, not a runtime interpreter and not string parsing. The declarative surface compiles down to the same kind of typed values you could have constructed by hand, which is why SwiftUI can diff view trees efficiently and why the compiler can catch type errors inside a builder closure at all.
+
+## A short history: from function builders to a language feature
+
+When SwiftUI was announced in 2019, the mechanism behind its syntax was called function builders. It shipped as an underscored, officially unsupported feature that SwiftUI itself relied on, which put the community in the odd position of depending on a language capability that was not yet a stable part of the language. Developers quickly discovered it, used it in their own libraries, and filed feedback about its rough edges, especially around conditionals, loops, and error messages.
+
+The feature was then designed properly through the Swift Evolution process as proposal SE-0289, which renamed function builders to result builders and generalized the design. Result builders became an official part of Swift 5.4 in 2021, along with the `@resultBuilder` attribute that marks a type as a builder. Later refinements added capabilities such as partial block building in Swift 5.7, which relaxed the old limit on how many children a builder block could contain by allowing the compiler to combine pieces incrementally instead of requiring one giant variadic call. That history matters for a practical reason: when you read older code or older articles, you may see the `@_functionBuilder` spelling, and when you hit a strange limitation, it often traces back to this evolution from a SwiftUI-specific hack into a general language feature.
+
+The generalization was the important step. A mechanism invented for view hierarchies turned out to be a clean way to build any domain-specific language, or DSL, that is fundamentally about assembling a value from a sequence of parts. Regular expressions, HTML documents, test assertions, routing tables, and configuration formats all have that shape. Apple itself reused the idea for the Regex DSL introduced in Swift 5.7, where patterns are assembled from pieces like character classes and captures listed in a closure, and for Swift Charts, where marks are listed declaratively. Result builders are now best understood not as a SwiftUI trick but as Swift's standard answer to embedded declarative DSLs.
+
+## The core transformation, step by step
+
+The easiest way to understand result builders is to watch what the compiler does to a small example. Consider a SwiftUI stack with a title, a conditional subtitle, and a caption:
+
+```swift
+VStack {
+    Text("Welcome")
+    if isSignedIn {
+        Text("You are signed in")
+    }
+    Text("Version 2.0")
+}
+```
+
+The closure passed to the stack is annotated with ViewBuilder, so the compiler rewrites it roughly as follows. Each expression becomes a component, the conditional becomes an optional component, and the whole sequence is combined by a block-building method:
+
+```swift
+VStack(content: {
+    ViewBuilder.buildBlock(
+        Text("Welcome"),
+        ViewBuilder.buildOptional(
+            isSignedIn ? Text("You are signed in") : nil
+        ),
+        Text("Version 2.0")
+    )
+})
+```
+
+That sketch is simplified, but it captures the essential move. Statements stop being statements and become arguments. Control flow stops being control flow in the usual sense and becomes data: an optional value when a branch may be absent, an either-or value when two branches are possible, an array when a loop produces a variable number of pieces. The builder type supplies the methods that perform each of these conversions, and the compiler supplies the rewriting. Neither half works alone. Without the compiler, you would have to write the nested calls yourself. Without the builder methods, the compiler would not know what a sequence of pieces should mean.
+
+Two consequences follow immediately. First, everything in a builder closure must ultimately be a value the builder knows how to accept, which is why dropping a random side-effecting function call into a SwiftUI body produces a confusing error: the call returns nothing the builder can use, unless the builder defines a conversion for that case. Second, the type of the whole closure is computed from the types of its pieces, which is why SwiftUI view bodies have such elaborate inferred types hiding behind the opaque `some View` return type. The declarative syntax is a surface; underneath, it is generics all the way down.
+
+## The build methods: a small vocabulary with precise jobs
+
+A result builder type is usually a struct or enum with no instances, marked with the `@resultBuilder` attribute, containing static methods whose names the compiler recognizes. You do not implement a protocol; the compiler looks for methods with specific names and shapes, and the set you provide determines what syntax your DSL supports. If your builder has no method for handling loops, then a `for` loop inside its closure is a compile error. The vocabulary is small, and each word has a precise job.
+
+| Build method | Syntax it enables | What it receives |
+| --- | --- | --- |
+| buildExpression | A single listed item | One expression, converted to a component |
+| buildBlock | A sequence of items | All components in the block, combined into one |
+| buildOptional | An if statement with no else | An optional component, present or absent |
+| buildEither | An if-else statement or a switch | A component from the first branch or a later branch |
+| buildArray | A for loop | An array of components, one per iteration |
+| buildLimitedAvailability | An availability check | A component that may require a newer OS |
+| buildFinalResult | The whole closure | The combined value, converted to the final type |
+| buildPartialBlock | Long sequences, incrementally | An accumulated value plus the next component |
+
+The most fundamental pair is buildExpression and buildBlock. buildExpression converts each individual expression in the closure into the builder's component type. In ViewBuilder, expressions are already views, so the conversion is mostly the identity, but in other builders it does real work: a string builder might convert numbers and substrings into strings, and an HTML builder might convert plain text into an escaped text node. Because buildExpression can be overloaded, a DSL can accept a heterogeneous mix of input types and normalize them into one component type, which is a large part of what makes builder syntax feel forgiving.
+
+buildBlock then combines a sequence of components into a single value. The classic implementation is variadic, taking any number of components and returning them bundled together. ViewBuilder returns a tuple-like view type that remembers each child's exact type, which is what allows SwiftUI to track identity and update only what changed. A simpler builder might join strings, concatenate arrays, or collect nodes into a list. The choice made here shapes the whole DSL: preserving individual types gives the compiler and the runtime more information, at the cost of more complex generic types, while erasing everything into an array is simpler and more flexible but throws information away.
+
+## Conditionals and loops become data
+
+The methods for control flow are where result builders earn their keep, because they solve the hardest part of declarative syntax: content that may or may not exist, and content whose count is not known until runtime. An `if` statement without an `else` is rewritten using buildOptional, which receives an optional component. An `if` with an `else`, and likewise a `switch`, is rewritten using buildEither, which has two forms: one for the first branch and one for subsequent branches. A `for` loop is rewritten using buildArray, which receives an array with one component per iteration.
+
+Notice what this design preserves. In SwiftUI, when a condition flips, the framework needs to know whether it is looking at the same view with new data or a different view entirely, because that decision drives animation and state preservation. If conditionals were flattened into arrays of erased views, that information would be lost. Instead, the conditional becomes a distinct type that remembers which branch it came from, so SwiftUI can treat a branch change as a structural change and animate it correctly. The same principle applies to loops: buildArray receives the loop's output as a collection, and SwiftUI's ForEach layers identity on top of it. The builder mechanism is deliberately type-preserving so that frameworks can reason about structure, not just about final rendered output.
+
+There are limits, and they follow from the transformation. A builder closure is not a general function body. You can declare local constants and use them, which is handy for computing a value before listing content, but you cannot use `while` loops, you cannot return early, and you cannot treat the closure as a place for arbitrary imperative logic. The supported control flow is exactly the control flow that maps onto build methods: if, if-else, switch, and for-in. When developers feel friction with SwiftUI's syntax, it is usually because they are trying to write imperative code inside a declarative block, and the fix is almost always to move the logic out into computed properties or helper functions and let the builder closure go back to listing things.
+
+## Building your own result builder
+
+The best way to internalize the mechanism is to write a small builder yourself. Suppose you want a tiny HTML DSL where elements and text are listed inside a closure and combined into a string. Start with the builder type, marked with the attribute, and give it the core methods:
+
+```swift
+@resultBuilder
+struct HTMLBuilder {
+    static func buildExpression(_ expression: String) -> String {
+        expression
+    }
+
+    static func buildBlock(_ components: String...) -> String {
+        components.joined()
+    }
+
+    static func buildOptional(_ component: String?) -> String {
+        component ?? ""
+    }
+
+    static func buildEither(first component: String) -> String {
+        component
+    }
+
+    static func buildEither(second component: String) -> String {
+        component
+    }
+
+    static func buildArray(_ components: [String]) -> String {
+        components.joined()
+    }
+}
+```
+
+With that in place, a function can accept a closure annotated with the builder, and callers can write declarative content, including conditionals and loops, without any commas or concatenation operators:
+
+```swift
+func page(@HTMLBuilder content: () -> String) -> String {
+    "<html><body>" + content() + "</body></html>"
+}
+
+let showBanner = true
+let items = ["Alpha", "Beta", "Gamma"]
+
+let document = page {
+    "<h1>Release notes</h1>"
+    if showBanner {
+        "<p>New version available</p>"
+    }
+    for item in items {
+        "<li>" + item + "</li>"
+    }
+}
+```
+
+Every line in that closure is being rewritten by the compiler into calls on HTMLBuilder, exactly as ViewBuilder rewrites a SwiftUI body. The example is deliberately simple, and a production HTML builder would use a node type instead of raw strings so that text is escaped and structure is validated, but the skeleton is the real thing. Adding an overloaded buildExpression that accepts integers would let callers list numbers directly. Adding buildFinalResult would let the internal component type differ from the public result type, so the builder could accumulate an array of nodes internally and hand back a finished document. Each addition is a small, typed, testable function, which is a pleasant property: the semantics of your DSL live in ordinary Swift code that you can unit test without invoking the compiler's rewriting at all, simply by calling the build methods directly.
+
+One design decision deserves emphasis because beginners often get it backwards. The component type, the thing buildExpression produces and buildBlock consumes, does not have to be the final type, and often should not be. Keeping an internal representation lets you validate, transform, or optimize before producing the result. ViewBuilder is the extreme example: its components are views, its blocks are tuple views, its conditionals are conditional content types, and the final result is whatever opaque view type the enclosing function declares. Your own builders can borrow the same layering at whatever scale suits the problem.
+
+## How ViewBuilder uses the mechanism
+
+ViewBuilder is a result builder whose component type is any view, and whose build methods return specialized view types that encode structure. A block of two views becomes a tuple view holding both children with their exact types. A conditional becomes a conditional content type that knows which branch is active. A loop's output becomes an array-backed view. When SwiftUI evaluates your body, it walks this typed structure, compares it with the previous evaluation, and works out the minimal set of changes to apply to the rendered interface. The builder syntax is therefore not just cosmetic. The types it produces are the data structure the framework diffs, which is why SwiftUI performance advice so often comes down to keeping view bodies small, stable, and structurally predictable.
+
+This also explains two familiar SwiftUI behaviors. The first is the historical limit of ten children in a stack, which came from ViewBuilder providing buildBlock overloads for up to ten arguments, because Swift's variadic generics could not express a tuple of arbitrary length. Developers worked around it by grouping views, and the limit later faded as partial block building allowed the compiler to combine children incrementally, two at a time, without a fixed ceiling. The second behavior is the opaque return type in every view body. Because the exact type of a builder block depends on every child and every branch, naming it would be absurd, so Swift lets you promise only that the result is some view and keeps the concrete type hidden. Result builders and opaque types were designed in the same era for good reason: each makes the other usable.
+
+Type erasure is the escape hatch, and it has a price. Wrapping content in AnyView collapses the structural type information into a single erased type, which is sometimes necessary for heterogeneous collections, but it also tells SwiftUI less about identity, so updates can become coarser and animations less precise. The same trade-off appears in any builder you design. Preserving types costs compile time and type complexity; erasing them costs runtime information. Good DSL design is largely the art of choosing where on that spectrum each part of the API should sit, and result builders give you the vocabulary to make that choice deliberately rather than by accident.
+
+## The costs: type checking, errors, and debugging
+
+Result builders are not free, and their costs concentrate in the compiler. A builder closure becomes a nest of generic function calls whose types must be inferred together, so a large view body with many children, modifiers, and conditionals presents the type checker with a genuinely hard constraint problem. The symptoms are familiar to every SwiftUI developer: a body that takes seconds to type-check, a mysterious timeout error in a file that looks innocent, or an error message pointing at the wrong line with a complaint about a type that appears nowhere in the source. These are not signs that the feature is broken; they are the predictable consequence of asking a type inference engine to solve a large, interconnected puzzle every time you press build.
+
+The practical mitigations follow from the mechanism. Splitting a large body into smaller subviews and computed properties gives the type checker smaller puzzles with explicit boundaries, which is the single most effective fix. Adding explicit type annotations where inference is struggling can prune the search space. Avoiding deeply nested conditionals inside a single block reduces the branching the checker must explore. And when an error message makes no sense, temporarily replacing pieces of the block with simple placeholders can isolate which child is confusing the compiler, because the rewritten form means one bad component can poison the inference for the whole block.
+
+Debugging has its own quirks. Because the closure is rewritten, breakpoints and print statements inside a builder block behave differently from ordinary code, and side effects in a view body are discouraged for the deeper reason that bodies are evaluated whenever SwiftUI decides, not when you decide. The mental model that keeps you out of trouble is to treat a builder closure as a description that may be evaluated many times, cheaply and without side effects, rather than as a procedure that runs once. That model is correct for ViewBuilder, and it is a good default for builders in general: the closure describes a value, and the build methods decide what the description means.
+
+## Result builders among other DSL techniques
+
+Swift is not the first language to want declarative syntax inside a general-purpose language, and comparing approaches clarifies what result builders are and are not. Kotlin achieves similar-looking DSLs with lambdas that have a receiver, where calls inside the block implicitly target a builder object and mutate it; the style is imperative under the hood, assembling a structure through side effects. F Sharp has computation expressions, which rewrite a block into calls on a builder object and are a close intellectual cousin, including support for custom operations. Lisp macros go further still, rewriting code at compile time with essentially unlimited power, at the cost of a separate macro language and weaker integration with the type system. C Sharp collection initializers and query syntax cover narrower slices of the same territory.
+
+Result builders occupy a deliberate middle position. They are more structured than receiver lambdas because the transformation is defined by typed methods rather than mutation, and the result is a value rather than a side effect. They are less powerful than macros because the rewriting is fixed: statements become components, control flow becomes data, and nothing else is possible. That limitation is a feature. A reader who knows the build method vocabulary can predict what any builder closure means, tooling can format and complete it, and the type checker remains fully involved. When a DSL needs arbitrary syntax, a macro or a parser is the right tool. When a DSL needs to list, conditionally include, and repeat typed components, result builders are almost always the cleanest answer Swift offers.
+
+The pattern also composes. A builder closure can contain calls whose own arguments are builder closures, which is how a stack contains a list contains rows, each level declarative. Library authors can offer builder-based APIs alongside ordinary programmatic ones, sharing the same underlying types, so users can drop down to explicit construction when the declarative form is not expressive enough. That composability is why the feature spread so quickly beyond SwiftUI: it asks little of adopters, it degrades gracefully, and it makes the common case read like the thing it describes.
+
+## Designing a builder API that people enjoy
+
+If you build a DSL with result builders, a few design principles separate pleasant APIs from frustrating ones. First, make buildExpression generous. Accept the obvious input types, convert them sensibly, and remember that every conversion you provide is syntax your users do not have to write. Second, support the full control-flow vocabulary unless you have a reason not to; users will reach for a conditional or a loop within minutes, and a builder that rejects them feels broken even if the limitation was intentional. Third, keep component types meaningful in error messages, because users will see those types when something goes wrong, and a well-named component type turns a cryptic compiler complaint into a readable hint.
+
+Fourth, decide early how identity and ordering work. If your DSL produces a collection, document whether order is preserved, whether duplicates are allowed, and what happens with an empty block, which requires a buildBlock overload taking no arguments if you want to support it. Fifth, provide an escape hatch: a way to insert a programmatically built value into the declarative form, so users are never trapped by the DSL. Finally, test the build methods directly as ordinary functions, and also compile a few representative closures in tests, because the rewriting has edge cases, especially around switch statements and nested conditionals, that direct method calls will not catch.
+
+It is also worth knowing when not to use a result builder. If the structure being described is mostly data that already exists in arrays and dictionaries, a plain initializer taking a collection is simpler and more flexible. If the logic is heavily imperative, with early exits and complex state, forcing it into builder form will fight the language. Result builders shine when a human is authoring a structure by hand and the visual layout of the code should mirror the layout of the result. That is a common situation in interface code, document generation, test specification, and configuration, and a rare one in data-processing pipelines. Choosing the tool for the situations it fits is what keeps a codebase readable.
+
+## Frequently asked questions
+
+### Are result builders only for SwiftUI?
+
+No. SwiftUI was the original motivation, and ViewBuilder is the most famous example, but result builders are a general Swift language feature available to any code. Apple uses them in the Regex DSL and Swift Charts, and third-party libraries use them for HTML generation, test assertions, routing, and configuration. Any API that assembles a value from a list of parts, with conditionals and loops, is a candidate.
+
+### What is the difference between function builders and result builders?
+
+Function builders were the original, unofficial version that shipped with SwiftUI in 2019 under an underscored attribute. Result builders are the finalized, supported design that arrived in Swift 5.4 through proposal SE-0289, with the `@resultBuilder` attribute and a more general set of build methods. Modern code should always use result builders; the old spelling survives only in legacy code and old articles.
+
+### Why can I not use a while loop or an early return inside a SwiftUI body?
+
+Because a builder closure is rewritten into build method calls, and only the control flow that maps onto those methods is supported: if, if-else, switch, and for-in. A while loop and an early return have no corresponding build method, so the compiler rejects them. The fix is to move imperative logic into a computed property or helper function and let the builder closure list the resulting content.
+
+### Why do SwiftUI bodies sometimes produce huge, unreadable type errors?
+
+A builder block's type is computed from the types of all its children and branches, so the type checker must solve them together. When one component is wrong or ambiguous, the failure can surface as a complaint about the whole block rather than the offending line. Splitting the body into smaller subviews with explicit boundaries is the most reliable way to get clearer errors and faster type checking.
+
+### Should my builder preserve types or erase them into an array?
+
+Preserve types when the consumer needs structural information, as SwiftUI does for identity, diffing, and animation, and accept the extra generic complexity. Erase into an array or a single node type when simplicity and flexibility matter more, as in many document and configuration DSLs. Many good builders do both: typed components internally, converted to a clean final type by buildFinalResult.
+
+## Conclusion
+
+Result builders are the quiet engine under SwiftUI's declarative syntax, and they repay the time it takes to understand them. The compiler rewrites a closure's statements into components, its conditionals into optional and either-or values, and its loops into arrays, then hands everything to build methods that you or a library author defined. That single mechanism explains the missing commas in a stack, the conditional views in a body, the elaborate hidden types behind an opaque return, the old ten-child limit, and the type-checker struggles of an oversized view. Nothing about it is magic once the transformation is visible; it is ordinary typed Swift wearing a well-designed syntactic costume.
+
+The broader lesson is that declarative DSLs do not require a separate language, a parser, or macros. With a small vocabulary of build methods, Swift lets any library offer syntax that reads like the structure it describes, while keeping full type checking and composability. Whether you are debugging a SwiftUI body, reading the Regex DSL, or designing an API of your own, recognizing the builder pattern turns unfamiliar syntax into a familiar set of questions: what is the component type, how do blocks combine, and how are conditionals and loops represented? Answer those, and the DSL is yours.
+
+## Free tools to try
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier)
+- [JSON to Code](https://meridianparagon.com/json-to-code)
+- [Regex Tester](https://meridianparagon.com/regex-tester)
+- [SQL Formatter](https://meridianparagon.com/sql-formatter)
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator)
