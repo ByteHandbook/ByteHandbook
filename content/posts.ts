@@ -1,3 +1,13 @@
+import WhatIsMeridianparagonFreeOnlineToolsGuide from './posts/what-is-meridianparagon-free-online-tools-guide.mdx';
+import MeridianparagonCalculatorsGuide from './posts/meridianparagon-calculators-guide.mdx';
+import MeridianparagonPdfToolsGuide from './posts/meridianparagon-pdf-tools-guide.mdx';
+import MeridianparagonImageToolsGuide from './posts/meridianparagon-image-tools-guide.mdx';
+import MeridianparagonVideoToolsGuide from './posts/meridianparagon-video-tools-guide.mdx';
+import MeridianparagonDeveloperToolsGuide from './posts/meridianparagon-developer-tools-guide.mdx';
+import MeridianparagonNoSignUpFreeTools from './posts/meridianparagon-no-sign-up-free-tools.mdx';
+import MeridianparagonToolsForStudentsAndProfessionals from './posts/meridianparagon-tools-for-students-and-professionals.mdx';
+import MeridianparagonPrivacyBrowserBasedTools from './posts/meridianparagon-privacy-browser-based-tools.mdx';
+import MeridianparagonToolDirectoryGuide from './posts/meridianparagon-tool-directory-guide.mdx';
 import HowEccMemoryAndMemoryControllersWork from './posts/how-ecc-memory-and-memory-controllers-work.mdx';
 import HowWifi8ResearchWorks from './posts/how-wifi-8-research-works.mdx';
 import HowKvCacheCompressionWorks from './posts/how-kv-cache-compression-works.mdx';
@@ -289,6 +299,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'what-is-meridianparagon-free-online-tools-guide',
+    tags: ['meridianparagon', 'free online tools', 'browser tools', 'productivity'],
+    title: 'What Is MeridianParagon? A Complete Guide to 400 Free Online Tools',
+    description: 'MeridianParagon is a free collection of around 400 browser-based online tools with no sign-up. This guide explains what MeridianParagon is, its tool categories, and how to use it.',
+    category: 'Technology', date: '2026-12-28', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/what-is-meridianparagon-free-online-tools-guide.jpg', popular: 98, Content: WhatIsMeridianparagonFreeOnlineToolsGuide,
+  },
+  {
+    slug: 'meridianparagon-calculators-guide',
+    tags: ['meridianparagon', 'calculators', 'free calculator', 'online tools'],
+    title: 'MeridianParagon Calculators: Free Online Calculators for Everyday Math, Health, and Study',
+    description: 'Explore MeridianParagon calculators for percentage, BMI, age, GPA, dates, fractions, and more, with practical examples for everyday math, health, and study.',
+    category: 'Technology', date: '2026-12-28', readTime: 16, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-calculators-guide.jpg', popular: 97, Content: MeridianparagonCalculatorsGuide,
+  },
+  {
+    slug: 'meridianparagon-pdf-tools-guide',
+    tags: ['meridianparagon', 'pdf tools', 'merge pdf', 'compress pdf'],
+    title: 'MeridianParagon PDF Tools: Merge, Split, Compress, and Convert PDFs Free Online',
+    description: 'A complete guide to MeridianParagon PDF tools: merge, split, compress, convert, sign, protect, and OCR PDF files free in your browser with no sign-up.',
+    category: 'Technology', date: '2026-12-28', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-pdf-tools-guide.jpg', popular: 97, Content: MeridianparagonPdfToolsGuide,
+  },
+  {
+    slug: 'meridianparagon-image-tools-guide',
+    tags: ['meridianparagon', 'image tools', 'image compressor', 'photo editor'],
+    title: 'MeridianParagon Image Tools: Compress, Resize, Convert, and Edit Images Free Online',
+    description: 'Discover MeridianParagon image tools to compress, resize, convert, crop, and edit images free online, including background removal and HEIC to JPG conversion.',
+    category: 'Technology', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-image-tools-guide.jpg', popular: 96, Content: MeridianparagonImageToolsGuide,
+  },
+  {
+    slug: 'meridianparagon-video-tools-guide',
+    tags: ['meridianparagon', 'video tools', 'video compressor', 'video converter'],
+    title: 'MeridianParagon Video Tools: Compress, Convert, Trim, and Edit Videos Free Online',
+    description: 'A deep guide to MeridianParagon video tools for compressing, converting, trimming, merging, resizing, and subtitling videos free in the browser.',
+    category: 'Technology', date: '2026-12-28', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-video-tools-guide.jpg', popular: 96, Content: MeridianparagonVideoToolsGuide,
+  },
+  {
+    slug: 'meridianparagon-developer-tools-guide',
+    tags: ['meridianparagon', 'developer tools', 'json formatter', 'programming tools'],
+    title: 'MeridianParagon Developer Tools: Free Formatters, Generators, and Testers for Programmers',
+    description: 'MeridianParagon developer tools explained: JSON formatter, regex tester, Base64, UUID and password generators, JWT decoder, and more free tools for programmers.',
+    category: 'Web Development', date: '2026-12-28', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-developer-tools-guide.jpg', popular: 97, Content: MeridianparagonDeveloperToolsGuide,
+  },
+  {
+    slug: 'meridianparagon-no-sign-up-free-tools',
+    tags: ['meridianparagon', 'no sign up', 'free tools', 'browser tools'],
+    title: 'Why MeridianParagon Needs No Sign-Up: Free Browser Tools Without Accounts or Installs',
+    description: 'Why MeridianParagon works with no sign-up and no installs: the speed, simplicity, and practical advantages of free browser-based online tools.',
+    category: 'Technology', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-no-sign-up-free-tools.jpg', popular: 95, Content: MeridianparagonNoSignUpFreeTools,
+  },
+  {
+    slug: 'meridianparagon-tools-for-students-and-professionals',
+    tags: ['meridianparagon', 'students', 'professionals', 'productivity tools'],
+    title: 'MeridianParagon for Students and Professionals: A Practical Free Toolkit for Study and Work',
+    description: 'How students and professionals use MeridianParagon free tools for GPA, writing, PDFs, invoices, focus timers, and everyday study and work tasks.',
+    category: 'Technology', date: '2026-12-28', readTime: 15, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-tools-for-students-and-professionals.jpg', popular: 95, Content: MeridianparagonToolsForStudentsAndProfessionals,
+  },
+  {
+    slug: 'meridianparagon-privacy-browser-based-tools',
+    tags: ['meridianparagon', 'privacy', 'browser tools', 'online safety'],
+    title: 'MeridianParagon and Privacy: The Case for Browser-Based Free Online Tools',
+    description: 'MeridianParagon and privacy: why browser-based free online tools can reduce accounts, installs, and data exposure, and where their limits are.',
+    category: 'Cybersecurity', date: '2026-12-28', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-privacy-browser-based-tools.jpg', popular: 94, Content: MeridianparagonPrivacyBrowserBasedTools,
+  },
+  {
+    slug: 'meridianparagon-tool-directory-guide',
+    tags: ['meridianparagon', 'tool directory', 'free online tools', 'guide'],
+    title: 'The MeridianParagon Tool Directory: How to Find the Right Free Tool in Seconds',
+    description: 'Navigate the MeridianParagon tool directory by category, from converters and audio to SEO, text, generators, and design, with practical workflow examples.',
+    category: 'Technology', date: '2026-12-28', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/meridianparagon-tool-directory-guide.jpg', popular: 96, Content: MeridianparagonToolDirectoryGuide,
+  },
   {
     slug: 'how-ecc-memory-and-memory-controllers-work',
     tags: ['ecc memory', 'memory controllers', 'dram', 'reliability'],
