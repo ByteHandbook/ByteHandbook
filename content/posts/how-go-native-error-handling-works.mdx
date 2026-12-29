@@ -1,0 +1,205 @@
+import { Callout } from '@/components/Callout';
+
+## Errors are values, not exceptions
+
+Most mainstream languages treat failure as an interruption. A function either returns normally or throws, and the throw unwinds the stack until some handler, possibly many frames away, catches it. Go made a deliberately different choice, and it remains the single most debated design decision in the language. In Go, a function that can fail says so in its signature by returning an extra value of the built-in `error` type, and the caller checks that value immediately, usually with the now-famous `if err != nil` pattern, before deciding what to do. There is no hidden control flow, no invisible jump, and no way to call a fallible function without the possibility of failure appearing right there in the source code at the call site. Failure is part of the ordinary data flow of the program, handled with the same tools, variables, conditionals, and returns, that handle every other value.
+
+This article explains how Go's native error handling actually works end to end: the tiny `error` interface at its center, creating errors with `errors.New` and `fmt.Errorf`, wrapping errors with the `%w` verb so context accumulates as a failure travels up the call stack, inspecting wrapped chains with `errors.Is` and `errors.As`, sentinel errors and custom error types, combining failures with `errors.Join`, the separate and much narrower role of `panic` and `recover`, cleanup with `defer`, error handling across goroutines and HTTP boundaries, testing error paths, and the performance and style considerations that separate idiomatic Go from code that merely compiles. The goal is not to relitigate exceptions versus values in the abstract, but to show how the pieces compose into a system that, used well, makes failure paths as readable and reviewable as success paths.
+
+![Illustration of a software engineer reviewing code beside a branching flowchart of explicit error return paths, with wrapped error chains shown as linked glowing nodes and warning flags along a pipeline](/images/how-go-native-error-handling-works.jpg)
+
+<Callout title='The one-sentence version' tone="green">
+Go treats errors as ordinary return values checked explicitly at every call site, with wrapping, `errors.Is`, and `errors.As` providing context and inspection, while `panic` is reserved for truly unrecoverable programmer mistakes rather than expected failure.
+</Callout>
+
+## The error interface: one method, endless implementations
+
+Everything rests on a definition so small it fits on one line. The built-in `error` type is an interface with a single method, `Error() string`. Any type that implements that method is an error. There is no error class hierarchy, no checked-versus-unchecked distinction, and no requirement to embed a base type. A string-based type can be an error, a struct carrying a status code, a field name, and a retry hint can be an error, and a type that wraps another error can be an error. The standard library exploits this minimalism everywhere: `os.PathError` carries the operation, path, and underlying error; `net.Error` adds timeout and temporary classifications; `strconv.NumError` records the function, input, and reason. Each is just a type with an `Error` method, and each can travel through the same `error` return slot.
+
+The convention that makes the system work is that a nil error means success. Functions return a result plus an error, and callers check the error before trusting the result. This convention has one famous sharp edge: returning a typed nil pointer wrapped in an `error` interface produces a non-nil interface value, because an interface is nil only when both its type and value are nil. A function that declares a `*MyError`, leaves it nil on the success path, and returns it as an `error` will hand callers a non-nil error whose `Error` method may even panic when called. The rule that prevents this entire class of bug is simple: return the literal `nil` for success, or declare the return type as `error` from the start and never route a concrete typed nil through it. Linters such as `nilerr` and careful review catch most occurrences, but understanding the interface representation, a type word plus a value word, is what makes the rule obvious rather than superstitious.
+
+Because `error` is an interface, errors are also comparable only with care. Two errors created by separate calls to `errors.New` with the same message are different values, and equality checks against a specific error only make sense for sentinel values, package-level variables that callers compare against with `errors.Is`. Comparing error message strings is fragile and discouraged; messages are for humans reading logs, while identity and type are for programs making decisions. Keeping that separation, human text versus machine-checkable identity, is a recurring theme in idiomatic Go error design, and nearly every guideline in this article reduces to honoring it.
+
+## The if err != nil pattern and why Go embraces verbosity
+
+The pattern everyone recognizes, and newcomers often mock, is the explicit check after nearly every fallible call. A function opens a file, checks the error, reads, checks again, parses, checks again. Critics call it repetitive. Defenders, including Go's designers, call it honest: every place a program can fail is visible, every decision about what failure means is made by the programmer who has the context, and there is no possibility of an exception from three libraries deep silently bypassing cleanup code that the author forgot to protect. In exception-based languages, the error path is often the least-read code in the system precisely because it is syntactically invisible; in Go it is interleaved with the happy path and gets reviewed with it.
+
+Idiomatic style reduces the noise without hiding the checks. The happy path is kept at the left margin, error cases return early, and `else` blocks after an error return are avoided because the early return already separated the paths. Short variable declarations scope the result and error to the check where that helps, as in `if err := doThing(); err != nil`. Helper functions absorb repeated handling where a whole subsystem shares one policy, for example a handler wrapper that maps errors to HTTP responses in one place. What idiomatic Go does not do is ignore errors with the blank identifier except in the rare cases where failure is genuinely impossible or irrelevant, and even then a comment usually explains why. The compiler cannot force a caller to check an error, but `errcheck` and similar linters can, and most serious Go codebases enable them in continuous integration.
+
+There is a deeper reason the pattern suits Go's other features. Go programs are concurrent, and exceptions do not cross goroutine boundaries; a panic in a goroutine cannot be caught by its spawner. Explicit error values, by contrast, travel naturally through channels, result structs, and `errgroup` coordination. A language built around goroutines and channels needed an error mechanism that behaves like data, because data is what goroutines exchange. Seen that way, `if err != nil` is not an aesthetic quirk but a consequence of the concurrency model, and the verbosity is the visible price of making failure a first-class, transmissible value.
+
+## Creating errors: errors.New, fmt.Errorf, and message craft
+
+The two standard constructors cover most needs. `errors.New` creates a simple error from a fixed string and is the right tool for sentinel values and simple failures with no dynamic detail. `fmt.Errorf` formats a message with arguments, so a failure can carry the offending input, the identifier that was not found, or the limit that was exceeded. Both return values whose concrete types are unexported; callers should treat them as opaque unless they are sentinels designed for comparison. Creating an error with `fmt.Errorf` and no formatting arguments is a smell that `errors.New` was intended, and creating the same error repeatedly inside a hot loop instead of hoisting a sentinel is a small performance and identity mistake.
+
+Error message style in Go follows strong conventions, enforced socially and by linters such as `revive` and `staticcheck`. Messages are lowercase, carry no trailing punctuation, and do not begin with phrases like "failed to" stacked at every layer, because wrapping already adds context at each level and stacked prefixes produce unreadable chains. A message should describe what went wrong in terms the immediate caller understands, include the key values needed to diagnose the problem, and avoid leaking secrets, credentials, or personally identifying information into logs. The standard library models this well: its messages are terse fragments designed to compose, so that when three layers each add a short prefix, the final string reads as a coherent path from the outermost operation down to the root cause.
+
+Deciding what detail belongs in the message versus in structured fields is a design choice with operational consequences. Messages are what humans grep in logs at 3 a.m.; structured fields are what programs branch on and what observability systems aggregate. If callers need to distinguish "not found" from "permission denied" programmatically, that distinction must exist as a sentinel, a typed error, or a code, not as a substring of a message. If operators need to know which tenant or request failed, that belongs in log fields attached at the boundary where the error is finally handled, not baked into every wrapped message. Good Go error design keeps messages human and composable, identity machine-checkable, and operational context attached once, at the edge.
+
+## Wrapping with %w and the error chain
+
+Real failures travel. A database driver fails to connect; the repository layer adds that it was loading a user; the service layer adds that it was handling a checkout; the HTTP handler logs the whole story. Go 1.13 standardized the mechanism for preserving this journey: `fmt.Errorf` with the `%w` verb wraps an underlying error, producing a new error whose message includes the wrapped message and which exposes the wrapped error through an `Unwrap() error` method. The result is a chain, sometimes loosely called a tree once multi-error wrapping is involved, from the outermost context down to the root cause. Wrapping is how Go gets the diagnostic richness of exception stack traces without stack traces: the context is added deliberately, in words, by each layer that knows something the layer below did not.
+
+The choice between `%w` and `%v` in a format string is a real API decision. `%w` preserves the chain, so callers can inspect the cause with `errors.Is` and `errors.As`; `%v` flattens the cause into text and breaks the chain. Wrapping exposes implementation detail: if a package wraps a database driver's error with `%w`, callers can detect that driver error type, and changing drivers later becomes a breaking change for anyone who did. Packages therefore wrap when the underlying error is part of their documented contract, and flatten or translate when it is an internal detail that must stay free to change. This is the same encapsulation judgment as exporting a type, made one format verb at a time, and mature libraries document which errors their functions may wrap.
+
+Custom error types participate in chains by implementing `Unwrap() error` themselves, returning the underlying cause. That is how `os.PathError`, `url.Error`, and application-level error types preserve causes while carrying their own fields. Since Go 1.20, an error can also wrap multiple causes through `Unwrap() []error`, which is what `errors.Join` produces and what `fmt.Errorf` does when given more than one `%w` verb. The inspection functions understand both shapes, walking the chain or tree depth-first. The practical guidance is unchanged: wrap at each layer with a short, specific prefix, wrap only what callers may legitimately inspect, and never wrap the same error twice at the same layer, which produces stuttering messages that signal a missing decision about who owns the context.
+
+## Inspecting errors: errors.Is and errors.As
+
+Wrapping would be useless if callers could only read the final message. `errors.Is` answers whether an error chain contains a particular sentinel value, walking through every wrapped layer and comparing each one, and also honoring any `Is(target) bool` method an error type defines for custom matching. `errors.As` answers whether the chain contains an error of a particular concrete type, and if so, assigns it to a target variable so the caller can read its fields. Together they replace the two fragile techniques that preceded them: direct equality comparison, which breaks the moment anyone wraps, and type assertion on the outermost error, which breaks for the same reason. Modern Go code should almost never compare errors with `==` or assert their types directly, outside the narrow case of errors documented as never wrapped.
+
+```go
+data, err := os.ReadFile(path)
+if errors.Is(err, fs.ErrNotExist) {
+    // create a default configuration instead
+}
+var pathErr *fs.PathError
+if errors.As(err, &pathErr) {
+    log.Printf("operation %s failed on %s", pathErr.Op, pathErr.Path)
+}
+```
+
+Sentinel errors are the package-level variables designed for `errors.Is`: `io.EOF`, `fs.ErrNotExist`, `sql.ErrNoRows`, `context.Canceled`, `context.DeadlineExceeded`. A well-designed package exports a small set of sentinels for the conditions callers genuinely need to branch on, documents them on the functions that return them, and resists exporting a sentinel for every internal failure, because each exported sentinel is API surface that must be maintained forever. The naming convention, `Err` followed by a description, and the placement near the top of the package make the contract discoverable. Callers, for their part, should check sentinels as close as possible to the call that produced them, while the context for deciding what the condition means is still at hand, rather than letting a bare sentinel bubble to a distant layer that no longer knows which operation it described.
+
+Typed errors serve the cases where a condition carries data. A validation error might carry the field name and the rejected value's constraint; a rate-limit error might carry how long to wait before retrying; an HTTP client error might carry the status code and response body excerpt. Defining such a type means choosing its fields as carefully as any exported struct, because `errors.As` makes those fields part of the package's contract. The `Error()` method should render a complete human message from the fields, so logging the error alone is informative even when nobody inspects the type. And a typed error that wraps a cause should implement `Unwrap`, so both inspection styles keep working through it.
+
+## errors.Join and handling several failures at once
+
+Some operations fail in several ways at once. Validating a form can find five problems; shutting down a server can fail to close three listeners; running a batch of independent tasks can collect a failure from each. Before Go 1.20, programmers reached for third-party multi-error libraries or ad hoc slices. `errors.Join` standardized the pattern: it takes any number of errors, discards the nil ones, and returns a single error whose message is the joined messages separated by newlines and whose `Unwrap() []error` exposes every cause, so `errors.Is` and `errors.As` search the whole set. If every argument is nil, `Join` returns nil, which makes the accumulate-and-join pattern clean: collect errors into a slice as work proceeds, then return `errors.Join(errs...)` and let the nil case take care of itself.
+
+```go
+var errs []error
+for _, item := range items {
+    if err := process(item); err != nil {
+        errs = append(errs, fmt.Errorf("item %s: %w", item.ID, err))
+    }
+}
+return errors.Join(errs...)
+```
+
+Joining changes how callers should think about inspection. With a tree of errors, `errors.Is` still answers membership questions correctly, but `errors.As` returns the first matching type it finds in traversal order, which may not be the one the caller cares about if several are present. Code that needs every failure of a type must walk the tree itself, using the `Unwrap() []error` shape. Message formatting also needs thought: a joined error's message is multi-line, which is excellent in logs and awkward embedded inside another wrapped message, so joined errors are usually returned to a boundary that logs them rather than wrapped further. Used for validation reports, cleanup sequences, and fan-out task batches, `Join` removes a whole category of hand-rolled error aggregation and makes partial failure a normal, inspectable outcome instead of a lost detail.
+
+## Panic and recover: the narrow emergency channel
+
+Go does have a mechanism that resembles exceptions, and understanding its intended narrowness is essential. `panic` begins unwinding the goroutine's stack, running deferred functions as it goes; `recover`, called inside a deferred function, stops the unwinding and returns the panic value. The standard library panics on programmer errors that indicate a bug rather than a runtime condition: indexing out of range, dereferencing nil, writing to a nil map, calling a method on a value that violates its contract, such as `regexp.MustCompile` with an invalid pattern at initialization time. The rule of thumb from the Go proverbs and effective Go is that panics are for the impossible and the unrecoverable, while errors are for everything a caller might reasonably handle. A file that does not exist is an error; a slice index computed from a length the same function just checked, being out of range anyway, is a bug.
+
+Recover exists mainly at boundaries. A server framework recovers panics in request handlers so one buggy handler cannot crash the process serving everyone else, converting the panic into a 500 response and a loud log with a stack trace. A worker pool recovers panics in jobs so the pool survives. Libraries that call user-supplied callbacks sometimes recover to honor a contract that they never crash the host. What recover is not for is ordinary control flow: using panic and recover to simulate exceptions for expected failures hides control flow, defeats linters and reviewers, interacts badly with named return values, and still cannot cross goroutine boundaries. Code review in healthy Go projects treats a new `panic` call as a claim that the situation is a bug, and asks for that claim to be justified in a comment.
+
+Two details matter in practice. First, a panic that is never recovered crashes the whole program, not just the goroutine, which is a deliberate fail-fast stance: a corrupted invariant should stop the process rather than let it continue producing wrong answers, and supervisors restart it clean. Second, deferred functions run during panicking, so cleanup registered with `defer` still happens, but code that must distinguish normal return from panic unwinding should not try to be clever; it should clean up identically in both cases and let the panic continue unless it is the designated boundary. Runtime panics also carry values implementing `runtime.Error`, and `debug.Stack` captures the trace for logging at the recovery point, which is where the diagnostic value of a recovered panic is actually realized.
+
+## Defer, cleanup, and errors during cleanup
+
+`defer` is Go's answer to `finally`, and its interaction with errors is a core idiom. Resources are released immediately after acquisition by deferring the close, so every return path, including error returns added later during maintenance, cleans up correctly. The subtlety is that closing can itself fail: flushing a buffered writer, committing a transaction, or closing a file after writing can surface errors that matter, and a bare `defer f.Close()` silently discards them. The idiomatic solution for write paths is a named return value and a deferred closure that assigns the close error if the function has not already failed. For read paths, where close errors are almost never actionable, discarding is conventional and often annotated. The distinction, writes must check close, reads usually need not, is exactly the kind of judgment explicit errors force into the open.
+
+```go
+func writeReport(path string, data []byte) (err error) {
+    f, err := os.Create(path)
+    if err != nil {
+        return err
+    }
+    defer func() {
+        if cerr := f.Close(); cerr != nil && err == nil {
+            err = cerr
+        }
+    }()
+    _, err = f.Write(data)
+    return err
+}
+```
+
+Deferred cleanup also composes with `errors.Join` when several resources close in sequence: collect each close error and join them with the primary error, preserving all causes instead of letting the last one win. Transaction handling follows the same shape, with a deferred rollback that is a no-op after a successful commit. The broader principle is that cleanup is part of the error contract, not an afterthought. A function that acquires resources and can fail owes its caller a truthful account of both the operation and the cleanup, and Go's combination of `defer`, named returns, and joining makes that account expressible in a few lines that reviewers can verify at a glance.
+
+## Context, cancellation, and timeout errors
+
+Modern Go services pass `context.Context` through call chains, and its errors are part of native error handling. When a context is canceled or its deadline passes, operations respecting it return `ctx.Err()`, which is either `context.Canceled` or `context.DeadlineExceeded`, usually wrapped with the operation's context. Callers distinguish these with `errors.Is` to decide, for example, whether a failure deserves a retry, an alert, or silent acceptance because the client already went away. Treating a client disconnect as a server error pollutes metrics and pages people for non-problems; treating a genuine deadline as benign hides capacity issues. The sentinel check at the boundary is what separates the two, and it only works if every layer wraps with `%w` rather than flattening, preserving the sentinel through the chain.
+
+Since Go 1.20, `context.WithCancelCause` lets the canceling code attach a cause, retrievable with `context.Cause`, so a shutdown triggered by a specific failure can explain itself instead of reporting a bare cancellation. This closes a long-standing diagnostic gap in which everything downstream reported "context canceled" and nobody could tell why. The discipline required is to check `ctx.Err()` at appropriate points in loops and before expensive work, to pass contexts rather than storing them in structs, and to return the context's error promptly instead of continuing work nobody wants. Cancellation is cooperative, and error handling is how cooperation is communicated; a function that ignores its context and eventually returns success after the caller gave up has wasted resources and possibly committed side effects nobody will observe.
+
+## Errors across goroutines and errgroup
+
+Because errors are values, concurrency patterns treat them as data to be collected. The simplest fan-out sends results, each carrying its own error, over a channel, and the collector decides policy: fail fast on the first error, gather all errors with `errors.Join`, or tolerate partial success. The `errgroup` package from `golang.org/x/sync` packages the common case: launch goroutines with `Go`, wait with `Wait`, and receive the first non-nil error, with an optional derived context that cancels siblings when one fails. That cancellation is the crucial detail; without it, a failed batch leaves sibling goroutines running to completion, wasting work and sometimes writing results that will be discarded. With it, the first failure promptly stops the rest, and their resulting `context.Canceled` errors are correctly understood as consequences, not independent failures.
+
+Designing concurrent error policy means answering questions that single-threaded code never asks. Should one failure cancel everything, or is partial success valuable? Are errors from canceled siblings reported, suppressed, or joined? Is there a limit on concurrency, and does hitting it produce an error or backpressure? `errgroup` with `SetLimit` answers the last of these by blocking launches, which interacts with cancellation in ways that must be thought through to avoid deadlock when the launching goroutine is also needed to drain results. The explicitness of Go errors makes these policies visible in code rather than emergent from exception timing, which is a genuine advantage, but it does not make the decisions for you. The pattern to copy is: one clear owner collects errors, cancellation propagates through context, and the final returned error, single or joined, tells the whole story of the batch.
+
+## Mapping errors at boundaries: HTTP, CLI, and logs
+
+Inside a program, errors carry rich identity; at the boundary, they must become something else: an HTTP status and a safe response body, a CLI exit code and a message on stderr, a log line with structured fields. The mapping should happen once, in one place, driven by `errors.Is` and `errors.As` checks against the domain's sentinels and typed errors. A not-found sentinel becomes 404, a validation type becomes 400 with field details, a conflict becomes 409, and anything unrecognized becomes 500 with a generic body, while the full wrapped chain goes to the log with a correlation identifier the response can quote. Leaking internal error messages to API clients is both a security issue and a coupling issue, because clients start depending on text that was meant for operators.
+
+Logging discipline complements mapping. The rule is to log an error once, at the boundary where it is handled, with its full chain and structured context, and to return errors without logging them at every layer on the way up. Logging at every layer produces the familiar flood of near-duplicate lines for one failure, each missing the context the others had. Structured logging with `log/slog`, standard since Go 1.21, attaches the error as a field alongside request identifiers, tenant, operation, and duration, so aggregation systems can count error classes rather than parsing message text. Classifying errors for metrics, by sentinel or type, gives dashboards that distinguish user mistakes from system failures, which raw error-rate graphs cannot. The boundary is where Go's explicit error values pay their operational dividend: because identity survived the journey up the stack, the boundary can classify, map, and log precisely instead of guessing from strings.
+
+| Mechanism | Purpose | Use when | Avoid when |
+|---|---|---|---|
+| `errors.New` | Simple fixed-message error | Sentinels and plain failures | Dynamic detail is needed |
+| `fmt.Errorf` with `%w` | Wrap with added context | Caller may inspect the cause | Cause is private implementation detail |
+| `fmt.Errorf` with `%v` | Flatten cause into message | Translating internal errors at API edges | Callers need `Is` or `As` to work |
+| Sentinel errors | Branchable conditions | Not found, conflict, canceled | Every internal failure; keep the set small |
+| Typed errors | Conditions carrying data | Validation fields, retry hints, status codes | A sentinel would say enough |
+| `errors.Join` | Several failures at once | Validation, cleanup, batch work | A single primary error tells the story |
+| `panic` and `recover` | Programmer bugs, boundary safety | Impossible states, handler isolation | Expected, handleable failure |
+| `errgroup` | Concurrent failure collection | Fan-out with cancellation | Independent tasks needing all errors joined manually |
+
+## Testing error paths
+
+Explicit errors make failure paths testable in a way exceptions rarely are, because a test can simply assert on the returned value. Table-driven tests list inputs alongside the expected sentinel or typed error, and check with `errors.Is` or `errors.As` rather than comparing message strings, so tests survive message rewording and wrapping changes. Testing only the happy path and one generic failure is the common shortfall; the valuable tests cover each documented sentinel, the wrapping contract that `Is` still finds the cause through the layers a caller will actually traverse, cleanup behavior when a later step fails, and the boundary mapping from domain errors to status codes. Fakes and stub implementations of small interfaces make inducing specific failures easy, which is another return on Go's preference for narrow interfaces at consumption sites.
+
+Error-path tests also protect against the typed-nil trap and its cousins. A test that calls a function on its success path and asserts the returned error is nil catches a typed nil immediately, because the assertion compares against untyped nil exactly as production callers do. Similarly, tests for joined errors should assert membership of each expected cause with `errors.Is`, not equality of the whole joined value. For panic boundaries, tests verify that a panicking handler produces a 500 and a log rather than a crashed process, using the same recovery middleware production uses. The theme is consistent: because errors are values with identity, tests can specify failure behavior as precisely as success behavior, and a package's documented error contract becomes an executable specification instead of prose that drifts.
+
+## Performance considerations
+
+Error handling in Go is cheap on the happy path. Returning a nil interface and comparing it costs almost nothing, and there is no exception-table setup or stack unwinding machinery taxing every call. Costs appear on the failure path and in allocation patterns. `fmt.Errorf` allocates, wrapping allocates, and building a chain of context strings for an error that will be handled and discarded in a hot loop can show up in profiles. Sentinel errors, created once at package level, allocate nothing per use, which is one more reason hot paths return sentinels or typed values from pools rather than formatting fresh messages. The standard library itself is careful here: `io.EOF` is a sentinel precisely because it is returned constantly as a normal signal, not a catastrophe.
+
+The practical guidance is to measure before optimizing error paths, because in most services the failure path is rare and its cost is irrelevant next to the I/O that failed. Where profiling does indict error construction, the fixes are the usual Go ones: hoist sentinels, avoid formatting detail nobody reads, use typed errors with cheap `Error` methods that format lazily only when logged, and keep `Error()` implementations free of expensive work since they may be called by logging on every failure. What not to do is contort an API, returning boolean success flags or out-parameters, to save allocations that do not matter, sacrificing the clarity that made errors values in the first place. Performance work should target measured hot spots, and error design should target correctness and diagnosability, in that order of usual importance.
+
+## Common anti-patterns and how to fix them
+
+A short catalogue of recurring mistakes covers most of what code review catches. Ignoring errors with the blank identifier hides failures until they surface as corrupted state far from the cause; fix by handling, returning, or documenting why the error cannot matter. Checking `err.Error()` substrings to branch couples logic to message text; fix with sentinels or typed errors and `errors.Is` or `errors.As`. Wrapping with `%v` where callers need inspection silently breaks their checks; fix by choosing `%w` deliberately and documenting the contract. Adding context that merely repeats the layer name, producing chains like "service: repository: database: connection refused" with no operation or identifier, wastes the wrapping mechanism; fix by adding the specific operation and key values each layer uniquely knows. Returning both a meaningful result and a non-nil error without documenting that the result is partial invites callers to use data they should discard; fix by returning zero values on failure unless partial results are the documented point, as with some readers.
+
+Two subtler anti-patterns deserve mention. The first is handling an error and also returning it, logging at the layer that detected it and then passing it up to be logged again, which double-counts failures in dashboards and confuses on-call engineers about how many incidents occurred. Decide at each layer: handle it here, or add context and return it, not both. The second is inventing a bespoke error-code system with integer codes and a central registry, recreating in Go what other languages' exception hierarchies do badly, when sentinels and typed errors already provide identity with compiler-checked usage. Codes have their place at protocol boundaries, where they are part of a wire format, but inside a Go program they usually signal that the native mechanisms were not trusted. The native system is small; most anti-patterns are ways of working around it instead of with it.
+
+## Designing a package's error contract
+
+Pulling the threads together, a package's error contract is an API design exercise with a short checklist. Decide which conditions callers must branch on and export exactly those as sentinels or typed errors, documented on each function. Decide which underlying errors are wrapped with `%w` as part of the contract and which are translated or flattened to protect implementation freedom. Write messages as lowercase composable fragments that name the operation and key values without leaking secrets. Return zero values with errors unless partial results are documented. Handle or return, never both, and log only at boundaries. Make cleanup truthful, including close errors on write paths. Respect context cancellation and preserve its sentinels through wrapping. Test every documented condition with `errors.Is` and `errors.As`, including the nil success case. A package that does these things is easy to operate at 3 a.m., which is the real test of error design.
+
+The same checklist scales from a library to a whole service. Domain errors defined in one place, mapped once at each transport boundary, classified for metrics, and logged once with structure give operators a coherent picture across HTTP, gRPC, queues, and CLIs, because every transport maps from the same identities. New failure modes are added as new sentinels or types, and the compiler plus exhaustive mapping tests point at every boundary that must learn about them. This is the mature form of Go error handling: not a scattering of `if err != nil` checks, though those remain the visible mechanism, but a designed vocabulary of failure that the whole system shares.
+
+## Frequently asked questions
+
+### Why does Go not have exceptions?
+
+Go's designers chose explicit error values so failure paths are visible at every call site, control flow never jumps invisibly across functions, and errors behave like ordinary data that can travel through channels between goroutines, which exceptions cannot do. The cost is verbosity, the famous repeated `if err != nil` check. The benefit is that reviewing a function shows every way it can fail and every decision made about those failures, and cleanup with `defer` composes predictably. Panic and recover exist for programmer bugs and boundary isolation, not as a general exception mechanism.
+
+### What is the difference between %w and %v when wrapping errors?
+
+In `fmt.Errorf`, `%w` wraps the underlying error so it remains part of the chain and can be found later with `errors.Is` and `errors.As`, while `%v` only formats the underlying message into the new string and breaks the chain. Use `%w` when the cause is part of your package's documented contract and callers may need to inspect it. Use `%v`, or translate the error entirely, when the cause is an internal implementation detail you need freedom to change without breaking callers who started depending on its type.
+
+### When should I use a sentinel error versus a typed error?
+
+Use a sentinel, a package-level variable checked with `errors.Is`, when callers only need to know that a condition occurred, such as not found, already exists, or context canceled. Use a typed error checked with `errors.As` when the condition carries data callers need, such as which field failed validation, how long to wait before retrying, or what status code a remote service returned. Keep the exported set small either way, because every sentinel and exported type is API surface you must maintain, and document them on the functions that return them.
+
+### How do I handle errors from deferred Close calls?
+
+For read paths, close errors are usually not actionable and are conventionally discarded. For write paths, a close or flush error can mean data was lost, so it must be reported. The idiom is a named error return value plus a deferred closure that assigns the close error when the function has not already failed, or joins it with the primary error using `errors.Join` when both matter. The same pattern applies to transaction commit and rollback and to any cleanup step whose failure changes whether the operation truly succeeded.
+
+### Is it ever acceptable to panic in Go code?
+
+Yes, for programmer errors that indicate a bug and an unrecoverable state: violated invariants, impossible switch cases, invalid constant configuration detected at initialization with helpers like `regexp.MustCompile`, and nil or out-of-range conditions that correct code cannot produce. Panics should not be used for expected runtime failures such as missing files, network errors, or invalid user input; those are errors. Recover belongs at boundaries, such as HTTP handler middleware or worker pools, where it converts a bug into a logged failure instead of a crashed process.
+
+### How should errors be logged without duplication?
+
+Return errors up the stack with wrapped context and log them once, at the boundary where they are finally handled, with the full chain and structured fields such as request identifier, operation, and duration. Logging at every layer creates duplicate lines for one failure and distorts error-rate metrics. Classify errors by sentinel or type for dashboards so user mistakes, cancellations, and genuine system failures are counted separately, and never log secrets or credentials that may have been included in error messages.
+
+## Conclusion
+
+Go's native error handling works because it refuses to hide failure. The `error` interface is one method, success is nil, and every fallible call site shows its check in plain sight. `errors.New` and `fmt.Errorf` create failures with human-readable messages, `%w` wrapping accumulates context as a failure climbs the stack, `errors.Is` and `errors.As` let callers inspect identity and type through any depth of wrapping, sentinels and typed errors form a designed vocabulary of branchable conditions, `errors.Join` makes multiple failures first-class, `defer` makes cleanup reliable and truthful, context sentinels separate cancellation from genuine failure, `errgroup` carries the model across goroutines, and panic with recover stands apart as the narrow channel for bugs and boundary safety. Around those mechanisms sit the disciplines that make them pay off operationally: mapping once at boundaries, logging once with structure, testing every documented condition, and treating a package's error contract as real API design.
+
+The result, in codebases that take it seriously, is that failure behavior is as reviewable, testable, and observable as success behavior, which is exactly what production systems need. That insistence on explicit, inspectable, honestly reported outcomes is good engineering in any language, and it is the same spirit behind the free browser-based utilities that Ayman AL Aziz publishes through MeridianParagon, where each small tool does one job clearly and shows its work.
+
+## Free tools from MeridianParagon
+
+These free tools pair nicely with the everyday coding workflows that surround Go development:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code for reading and review.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON samples into typed code structures.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions interactively.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries into a clean, readable layout.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes for text and data.

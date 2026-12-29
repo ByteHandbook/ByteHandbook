@@ -1,3 +1,23 @@
+import HowMicroringOmegaNetworkSwitchesWork from './posts/how-microring-omega-network-switches-work.mdx';
+import HowRutheniumHydrogenBatteryStorageWorks from './posts/how-ruthenium-hydrogen-battery-storage-works.mdx';
+import HowMultimodalPromptInjectionAttacksWork from './posts/how-multimodal-prompt-injection-attacks-work.mdx';
+import HowNfcEPaperParkingDisplaySystemsWork from './posts/how-nfc-e-paper-parking-display-systems-work.mdx';
+import HowCssViewTimelineRangeClampingWorks from './posts/how-css-view-timeline-range-clamping-works.mdx';
+import HowWitnessThresholdSignaturePoliciesWork from './posts/how-witness-threshold-signature-policies-work.mdx';
+import HowSparseContextTablesInCompressionWork from './posts/how-sparse-context-tables-in-compression-work.mdx';
+import HowUltrasonicHornAmplitudeUniformityTestingWorks from './posts/how-ultrasonic-horn-amplitude-uniformity-testing-works.mdx';
+import HowCsharpNativeErrorHandlingWorks from './posts/how-csharp-native-error-handling-works.mdx';
+import HowOfflineBanditCandidateScreeningWorks from './posts/how-offline-bandit-candidate-screening-works.mdx';
+import HowMicroringButterflyNetworkSwitchesWork from './posts/how-microring-butterfly-network-switches-work.mdx';
+import HowPalladiumHydrogenBatteryStorageWorks from './posts/how-palladium-hydrogen-battery-storage-works.mdx';
+import HowIndirectPromptInjectionAttacksWork from './posts/how-indirect-prompt-injection-attacks-work.mdx';
+import HowNfcEPaperTransitDisplaySystemsWork from './posts/how-nfc-e-paper-transit-display-systems-work.mdx';
+import HowCssViewTimelineRangeInversionWorks from './posts/how-css-view-timeline-range-inversion-works.mdx';
+import HowWitnessQuorumAttestationPoliciesWork from './posts/how-witness-quorum-attestation-policies-work.mdx';
+import HowSparseContextHashingInCompressionWorks from './posts/how-sparse-context-hashing-in-compression-works.mdx';
+import HowUltrasonicHornAmplitudeMappingWorks from './posts/how-ultrasonic-horn-amplitude-mapping-works.mdx';
+import HowJavaNativeErrorHandlingWorks from './posts/how-java-native-error-handling-works.mdx';
+import HowOfflineBanditPolicySelectionWorks from './posts/how-offline-bandit-policy-selection-works.mdx';
 import HowMicroringShuffleNetworkSwitchesWork from './posts/how-microring-shuffle-network-switches-work.mdx';
 import HowPlatinumHydrogenBatteryStorageWorks from './posts/how-platinum-hydrogen-battery-storage-works.mdx';
 import HowPromptInjectionDefenseLayersWork from './posts/how-prompt-injection-defense-layers-work.mdx';
@@ -729,6 +749,166 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-microring-omega-network-switches-work',
+    tags: ['silicon photonics', 'microring resonators', 'omega networks', 'optical switching'],
+    title: 'How Microring Omega Network Switches Work',
+    description: 'How microring omega network switches route light through perfect-shuffle permutation stages, covering resonance tuning, wavelength routing, blocking, loss, and scaling.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-microring-omega-network-switches-work.jpg', popular: 90, Content: HowMicroringOmegaNetworkSwitchesWork,
+  },
+  {
+    slug: 'how-ruthenium-hydrogen-battery-storage-works',
+    tags: ['batteries', 'energy storage', 'hydrogen', 'electrochemistry'],
+    title: 'How Ruthenium-Hydrogen Battery Storage Works',
+    description: 'How ruthenium-hydrogen batteries store energy in a reversible hydrogen reaction with ruthenium catalysis, covering efficiency, scarcity, safety, and degradation.',
+    category: 'Technology', date: '2026-12-29', readTime: 18, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ruthenium-hydrogen-battery-storage-works.jpg', popular: 90, Content: HowRutheniumHydrogenBatteryStorageWorks,
+  },
+  {
+    slug: 'how-multimodal-prompt-injection-attacks-work',
+    tags: ['ai security', 'prompt injection', 'multimodal models', 'llm safety'],
+    title: 'How Multimodal Prompt Injection Attacks Work',
+    description: 'How multimodal prompt injection hides instructions in images, audio, and documents to hijack AI systems, covering attack channels, defenses, and evaluation.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-multimodal-prompt-injection-attacks-work.jpg', popular: 90, Content: HowMultimodalPromptInjectionAttacksWork,
+  },
+  {
+    slug: 'how-nfc-e-paper-parking-display-systems-work',
+    tags: ['nfc', 'e-paper', 'parking systems', 'low power displays'],
+    title: 'How NFC E-Paper Parking Display Systems Work',
+    description: 'How NFC e-paper parking displays update permits and bay status without power-hungry screens, covering energy harvesting, refresh cycles, and deployment.',
+    category: 'Technology', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-nfc-e-paper-parking-display-systems-work.jpg', popular: 90, Content: HowNfcEPaperParkingDisplaySystemsWork,
+  },
+  {
+    slug: 'how-css-view-timeline-range-clamping-works',
+    tags: ['css', 'scroll-driven animations', 'view timelines', 'web platform'],
+    title: 'How CSS View Timeline Range Clamping Works',
+    description: 'How CSS view timeline range clamping limits scroll-driven animation progress, covering named ranges, offsets, containment, and practical patterns.',
+    category: 'Web Development', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-view-timeline-range-clamping-works.jpg', popular: 90, Content: HowCssViewTimelineRangeClampingWorks,
+  },
+  {
+    slug: 'how-witness-threshold-signature-policies-work',
+    tags: ['threshold signatures', 'witnesses', 'key management', 'cryptography'],
+    title: 'How Witness Threshold Signature Policies Work',
+    description: 'How witness threshold signature policies require a quorum of independent signers, covering key shares, attestation, revocation, and audit trails.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-witness-threshold-signature-policies-work.jpg', popular: 90, Content: HowWitnessThresholdSignaturePoliciesWork,
+  },
+  {
+    slug: 'how-sparse-context-tables-in-compression-work',
+    tags: ['compression', 'context modeling', 'data structures', 'algorithms'],
+    title: 'How Sparse Context Tables in Compression Work',
+    description: 'How sparse context tables in compression model only the contexts that matter, covering hashing, memory trade-offs, prediction, and arithmetic coding.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sparse-context-tables-in-compression-work.jpg', popular: 90, Content: HowSparseContextTablesInCompressionWork,
+  },
+  {
+    slug: 'how-ultrasonic-horn-amplitude-uniformity-testing-works',
+    tags: ['ultrasonics', 'sonotrodes', 'vibration testing', 'manufacturing'],
+    title: 'How Ultrasonic Horn Amplitude Uniformity Testing Works',
+    description: 'How ultrasonic horn amplitude uniformity testing maps vibration across a sonotrode face, covering laser vibrometry, nodal patterns, and acceptance criteria.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ultrasonic-horn-amplitude-uniformity-testing-works.jpg', popular: 90, Content: HowUltrasonicHornAmplitudeUniformityTestingWorks,
+  },
+  {
+    slug: 'how-csharp-native-error-handling-works',
+    tags: ['csharp', 'dotnet', 'native interop', 'error handling'],
+    title: 'How C# Native Error Handling Works',
+    description: 'How C# native error handling works across P/Invoke, marshaling, and NativeAOT, covering error codes, exceptions at the boundary, and safe design patterns.',
+    category: 'Programming', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-csharp-native-error-handling-works.jpg', popular: 90, Content: HowCsharpNativeErrorHandlingWorks,
+  },
+  {
+    slug: 'how-offline-bandit-candidate-screening-works',
+    tags: ['offline bandits', 'policy screening', 'off-policy evaluation', 'machine learning'],
+    title: 'How Offline Bandit Candidate Screening Works',
+    description: 'How offline bandit candidate screening filters policies from logged data before evaluation, covering support checks, uncertainty, and deployment gates.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-offline-bandit-candidate-screening-works.jpg', popular: 90, Content: HowOfflineBanditCandidateScreeningWorks,
+  },
+  {
+    slug: 'how-microring-butterfly-network-switches-work',
+    tags: ['silicon photonics', 'microring resonators', 'butterfly networks', 'optical switching'],
+    title: 'How Microring Butterfly Network Switches Work',
+    description: 'How microring butterfly network switches route light through FFT-style permutation stages, covering resonance tuning, wavelength routing, loss, crosstalk, blocking, and scaling.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-microring-butterfly-network-switches-work.jpg', popular: 90, Content: HowMicroringButterflyNetworkSwitchesWork,
+  },
+  {
+    slug: 'how-palladium-hydrogen-battery-storage-works',
+    tags: ['batteries', 'energy storage', 'hydrogen', 'electrochemistry'],
+    title: 'How Palladium-Hydrogen Battery Storage Works',
+    description: 'How palladium-hydrogen batteries store energy in a reversible hydrogen and oxygen reaction with palladium catalysis, covering efficiency, scarcity, safety, and degradation.',
+    category: 'Technology', date: '2026-12-29', readTime: 17, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-palladium-hydrogen-battery-storage-works.jpg', popular: 90, Content: HowPalladiumHydrogenBatteryStorageWorks,
+  },
+  {
+    slug: 'how-indirect-prompt-injection-attacks-work',
+    tags: ['ai security', 'prompt injection', 'llm safety', 'untrusted content'],
+    title: 'How Indirect Prompt Injection Attacks Work',
+    description: 'How indirect prompt injection hides instructions in documents, web pages, and tool outputs that an AI agent reads, covering attack paths, impact, detection, and layered defenses.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-indirect-prompt-injection-attacks-work.jpg', popular: 90, Content: HowIndirectPromptInjectionAttacksWork,
+  },
+  {
+    slug: 'how-nfc-e-paper-transit-display-systems-work',
+    tags: ['e-paper', 'nfc', 'transit displays', 'low power'],
+    title: 'How NFC E-Paper Transit Display Systems Work',
+    description: 'How NFC e-paper transit displays combine bistable panels, contactless updates, and ultra-low-power controllers to show schedules and service alerts without constant power.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-nfc-e-paper-transit-display-systems-work.jpg', popular: 90, Content: HowNfcEPaperTransitDisplaySystemsWork,
+  },
+  {
+    slug: 'how-css-view-timeline-range-inversion-works',
+    tags: ['css', 'scroll-driven animations', 'view timelines', 'animation-range'],
+    title: 'How CSS View Timeline Range Inversion Works',
+    description: 'How CSS view timeline range inversion flips animation progress across entry, contain, and exit ranges, covering range names, percentages, reversed keyframes, and browser support.',
+    category: 'Web Development', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-view-timeline-range-inversion-works.jpg', popular: 90, Content: HowCssViewTimelineRangeInversionWorks,
+  },
+  {
+    slug: 'how-witness-quorum-attestation-policies-work',
+    tags: ['attestation', 'witness quorum', 'transparency logs', 'supply chain security'],
+    title: 'How Witness Quorum Attestation Policies Work',
+    description: 'How witness quorum attestation policies require independent witnesses to cosign checkpoints, covering quorum thresholds, key management, fork detection, and failure modes.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-witness-quorum-attestation-policies-work.jpg', popular: 90, Content: HowWitnessQuorumAttestationPoliciesWork,
+  },
+  {
+    slug: 'how-sparse-context-hashing-in-compression-works',
+    tags: ['compression', 'context modeling', 'hashing', 'data structures'],
+    title: 'How Sparse Context Hashing in Compression Works',
+    description: 'How sparse context hashing in compression picks scattered context bytes, hashes them into prediction tables, and balances memory, collisions, and prediction accuracy.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sparse-context-hashing-in-compression-works.jpg', popular: 90, Content: HowSparseContextHashingInCompressionWorks,
+  },
+  {
+    slug: 'how-ultrasonic-horn-amplitude-mapping-works',
+    tags: ['ultrasonics', 'amplitude mapping', 'welding', 'vibration'],
+    title: 'How Ultrasonic Horn Amplitude Mapping Works',
+    description: 'How ultrasonic horn amplitude mapping measures vibration across a sonotrode face, covering laser vibrometry, nodal patterns, uniformity, and process quality control.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ultrasonic-horn-amplitude-mapping-works.jpg', popular: 90, Content: HowUltrasonicHornAmplitudeMappingWorks,
+  },
+  {
+    slug: 'how-java-native-error-handling-works',
+    tags: ['java', 'jni', 'foreign function memory', 'error handling'],
+    title: 'How Java Native Error Handling Works',
+    description: 'How Java native error handling works across JNI exceptions and the Foreign Function and Memory API, covering pending exceptions, error codes, crashes, and safe design patterns.',
+    category: 'Programming', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-java-native-error-handling-works.jpg', popular: 90, Content: HowJavaNativeErrorHandlingWorks,
+  },
+  {
+    slug: 'how-offline-bandit-policy-selection-works',
+    tags: ['offline bandits', 'policy selection', 'off-policy evaluation', 'machine learning'],
+    title: 'How Offline Bandit Policy Selection Works',
+    description: 'How offline bandit policy selection picks a candidate policy from logged data, covering off-policy estimates, uncertainty, the winner curse, validation, and deployment gates.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-offline-bandit-policy-selection-works.jpg', popular: 90, Content: HowOfflineBanditPolicySelectionWorks,
+  },
   {
     slug: 'how-microring-shuffle-network-switches-work',
     tags: ['silicon photonics', 'microring resonators', 'shuffle networks', 'optical switching'],
