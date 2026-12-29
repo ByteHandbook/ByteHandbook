@@ -1,0 +1,171 @@
+import { Callout } from '@/components/Callout';
+
+## The bucket that was not there, until someone else created it
+
+Cloud object storage has a naming property that surprises people the first time they encounter it. On several major platforms, bucket names live in a single global namespace shared by every customer. When you create a bucket in Amazon S3 or Google Cloud Storage, the name you choose must be unique not just within your account, but across the entire service. The name becomes part of a public URL, something like `https://your-bucket-name.s3.amazonaws.com/` or `https://storage.googleapis.com/your-bucket-name/`, and while you own that bucket, nobody else can create one with the same name. The moment you delete it, however, the name returns to the pool. After deletion, another account, belonging to a complete stranger, can claim the exact same name and start receiving whatever traffic, uploads, or trust was still pointed at it.
+
+That gap between a name being referenced and a name being owned is the heart of cloud bucket squatting. An attacker who learns that an application, a script, a template, or a piece of documentation refers to a bucket that does not currently exist, or that used to exist and was deleted, can create a bucket with that name in their own account. From then on, systems that were configured to read from or write to the original bucket are, without any code change and without any obvious error, talking to the attacker's bucket instead. Depending on what the bucket was for, the consequences range from embarrassing to catastrophic: backups and logs uploaded to a stranger, software updates or configuration files served by an attacker to trusting clients, static website content replaced, or build artifacts poisoned at the source.
+
+This article explains how bucket squatting works, why the global namespace design creates the risk, and where the dangling references that attackers exploit come from. We will distinguish squatting from related attacks such as subdomain takeover and typosquatting, walk through the main scenarios in which squatting causes real harm, and look at how researchers and defenders find vulnerable references. Most importantly, we will focus on prevention: naming strategies that make squatting impractical, lifecycle discipline around deletion, infrastructure-as-code hygiene, monitoring, and the platform features that reduce exposure. The goal is educational and defensive. Understanding the attack is what makes the defenses obvious, and the defenses, applied consistently, are highly effective.
+
+![Illustration of glowing translucent cloud storage buckets floating in a digital sky, one unclaimed bucket being claimed by a shadowy figure with a flag while its legitimate owner arrives too late, with padlock and shield motifs nearby](/images/how-cloud-bucket-squatting-attacks-work.jpg)
+
+## Why bucket names are global
+
+To understand the attack, start with why the namespace is global at all. Object storage services were designed so that a bucket could be addressed by a simple, stable URL from anywhere on the internet, without needing to know which account owned it or which region it lived in. Putting the bucket name in the hostname, as in virtual-hosted-style URLs, gives every bucket a globally unique DNS name, enables straightforward TLS certificates, and lets requests be routed efficiently. The cost of that convenience is that names are a shared, finite resource: short, meaningful names are scarce, and ownership of a name is a first-come, first-served claim that lasts only as long as the bucket exists.
+
+Different platforms draw the boundary differently, and the details matter for risk assessment. Amazon S3 bucket names are globally unique across all accounts and regions. Google Cloud Storage bucket names are likewise globally unique. Microsoft Azure takes a related but distinct approach: storage account names are globally unique because they form part of the endpoint hostname, and containers live inside a storage account, so squatting in Azure usually targets the storage account name rather than an individual container. Other providers and S3-compatible services vary; some scope names to an account or a region, which changes the attack surface. The defensive principle, however, is constant across all of them: any name that forms part of a globally addressable endpoint, and that can be released and re-claimed by someone else, is a name whose references must be managed carefully.
+
+It is also important to understand what owning a squatted bucket does and does not give an attacker. Creating a bucket with a previously used name does not resurrect the old bucket's contents. The data that was in the deleted bucket is gone; the attacker gets an empty bucket with a familiar name. The danger is not recovery of old data. The danger is the future: every system still configured to use that name will now interact with the attacker's bucket, uploading new data to it or downloading whatever the attacker chooses to serve from it. Squatting is therefore an attack on references and trust, not on stored objects. That distinction explains both why the attack is powerful and why it is preventable: if no system references a name you do not own, squatting that name accomplishes nothing.
+
+<Callout title="The one-sentence version" tone="green">
+Cloud bucket squatting happens when an attacker claims a globally unique storage name that some system still references but nobody currently owns, so uploads, downloads, or trust intended for the original owner flow to the attacker instead.
+</Callout>
+
+## Where dangling references come from
+
+Attackers do not guess names at random, or at least the effective ones do not. They find references to buckets that are not currently owned by the people referencing them. Those dangling references are created by ordinary engineering processes, which is why the problem persists in organizations with otherwise good security.
+
+The most common source is deletion without cleanup. A team decommissions a project, deletes its buckets to stop paying for storage, and moves on, while references survive in deployment scripts, scheduled jobs, documentation, client software already shipped to users, partner integrations, and forgotten corners of infrastructure code. The bucket is gone, the name is claimable, and every surviving reference is now a liability. The longer the reference lives in shipped software or third-party systems, the less control the original owner has over removing it.
+
+A second source is the bucket that was never created. Tutorials, sample code, open-source projects, and infrastructure templates often contain placeholder or example bucket names. If a template says to upload artifacts to a bucket with a specific hardcoded name, and thousands of people deploy that template, the first person to actually create a bucket with that name, who may not be any of the deployers, becomes the recipient of everyone's uploads. Security researchers have repeatedly demonstrated this pattern: names embedded in public code, mobile applications, and deployment templates that nobody owned, waiting to be claimed. The reference is public, the name is predictable, and ownership is unclaimed, which is the exact combination squatting needs.
+
+A third source is naming predictability combined with lifecycle gaps. Organizations often name buckets with patterns such as company name plus purpose plus environment. Predictable names are not a problem while the bucket exists and is owned. But during migrations, account restructures, region moves, or disaster-recovery rebuilds, there can be windows where the expected bucket has not yet been created in the new account, or was deleted from the old one before the new one was ready. An attacker who anticipates the pattern, or who simply monitors for names becoming available, can claim the name in that window and intercept the migration itself.
+
+A fourth source is the long tail of the software supply chain. Build scripts download dependencies, tools, or data files from buckets. Client applications fetch configuration, feature flags, or content from buckets. Devices and agents upload telemetry or logs to buckets. Each of these is a reference that may outlive the bucket, the team, or the product. Mobile and desktop applications are especially exposed because old versions remain installed for years, still pointing at names the developer may have deleted long ago. The reference cannot be recalled, so the only safe options are to keep owning the name or to have designed the reference so that a squatted bucket cannot cause harm, for example by verifying signatures on downloaded content.
+
+Finally, there are references created by the platforms themselves and by third-party services: log delivery destinations, backup targets configured in a console years ago, website hosting buckets behind custom domains, and integrations that were set up by a vendor. These are easy to forget because they do not appear in the codebase. An inventory that only scans source code will miss them, which is why defense requires looking at the cloud accounts and the DNS zone as well as the repositories.
+
+## Squatting, takeover, and typosquatting: telling them apart
+
+Bucket squatting is often confused with two neighboring attacks, and the distinctions matter because the defenses differ.
+
+Subdomain takeover occurs when a DNS record, typically a CNAME, points to a third-party service resource that no longer exists, and an attacker claims that resource, thereby gaining control of content served under the victim's subdomain. Bucket squatting can be one ingredient of a subdomain takeover: if `assets.example.com` is a CNAME to a storage bucket endpoint and the bucket is deleted, an attacker who recreates the bucket may be able to serve content under the victim's subdomain, with all the trust that implies for cookies, reputation, and phishing. But squatting does not require DNS. A hardcoded bucket URL in an application is exploitable on its own, with no subdomain involved.
+
+Typosquatting, by contrast, relies on human error: registering names that are misspellings or lookalikes of a legitimate name, hoping users or developers will type the wrong one. Bucket squatting relies on exact names and machine references; no typo is required, because the software itself contains the correct name of a bucket that happens to be unowned. The defensive postures differ accordingly. Typosquatting is mitigated by monitoring lookalike registrations and by careful review. Squatting is mitigated by ownership discipline: never let a referenced name be unowned, and never reference names you do not control.
+
+There is also a related concept sometimes called bucket name prediction or pre-claiming, where an attacker registers names an organization is likely to want in the future, such as obvious product or company names, before the organization gets around to it. This is closer to domain squatting. It is mostly a nuisance and a brand-protection issue unless the organization then hardcodes the name into software assuming it owns it, at which point pre-claiming becomes full squatting with the same consequences. The lesson is that a name is only yours when your account actually owns it, and software should never assume ownership of a name that has not been verified.
+
+## What an attacker gains: the main harm scenarios
+
+The impact of a squatted bucket depends entirely on what the referencing systems do with it. Surveying the scenarios helps defenders prioritize, because not every dangling reference is equally dangerous.
+
+The upload scenario is about data flowing to the attacker. Applications, scripts, and devices that write logs, backups, telemetry, crash reports, user uploads, or database exports to a bucket will happily write them to a squatted bucket, because from the client's perspective the endpoint exists and accepts the writes, especially if the original design relied on bucket policies or pre-signed URLs rather than strong per-request authentication tied to the owner's account. Logs and backups are particularly sensitive: they often contain credentials, tokens, personal data, and internal details. A squatted backup destination is effectively a data exfiltration channel that the victim maintains for the attacker, on a schedule, with retries.
+
+The download scenario is about content flowing from the attacker to trusting clients. If software fetches updates, plugins, configuration, templates, machine-learning models, or data files from a bucket, a squatter can serve malicious or manipulated content to every client that asks. Where clients verify cryptographic signatures or checksums obtained through a separate trusted channel, the damage is limited to denial of service, because forged content fails verification. Where clients trust whatever the bucket serves, which is still common in internal tools and older software, squatting becomes remote code execution or supply-chain compromise at scale. The bucket's familiar name is doing the work of authentication that the protocol never performed.
+
+The website scenario combines squatting with hosting. Buckets frequently host static websites, documentation, or asset libraries, sometimes behind custom domains. A squatted hosting bucket lets an attacker publish arbitrary content under a name, and potentially a subdomain, that users and search engines associate with the victim. That enables phishing, malware distribution, defacement, and search-engine poisoning, and it can undermine trust in the legitimate domain even after the issue is fixed.
+
+The infrastructure scenario involves automation that assumes a bucket exists with particular properties. Deployment pipelines that publish artifacts, infrastructure templates that read state or configuration from a bucket, and recovery procedures that restore from a bucket can all be subverted if the name is claimed by someone else first. Terraform state, for example, is often stored in a bucket; a template that references a state bucket by a hardcoded name that the deployer does not own is a serious hazard, because state files contain sensitive infrastructure details and because manipulating state can redirect entire deployments. The general pattern is that automation trusts names, and squatting breaks the link between a name and its intended owner.
+
+The reputation and cost scenarios are milder but real. A squatted name can be used to host content that impersonates a brand, to receive misdirected traffic, or to squat on a name an organization needs for a launch, forcing renaming at an inconvenient moment. Even when no system is actively exploited, discovering that a stranger owns your obvious bucket names is an unpleasant surprise during an incident or an audit.
+
+| Scenario | Direction of flow | What the attacker gets | Key mitigating control |
+| --- | --- | --- | --- |
+| Logs, backups, telemetry uploads | Victim writes to attacker | Sensitive data, on a schedule | Authenticated writes tied to owner account; keep owning the name |
+| Updates, config, artifact downloads | Attacker serves to victim | Code execution or supply-chain influence | Signature and checksum verification via separate channel |
+| Static website or asset hosting | Attacker publishes as victim | Phishing, defacement, trust abuse | DNS hygiene; never delete hosting buckets before removing records |
+| Infrastructure state and templates | Automation trusts the name | Deployment manipulation, state disclosure | Unique names per account; verify ownership in templates |
+| Brand and launch names | Attacker holds the name | Impersonation, forced renaming | Reserve important names early; monitor registrations |
+
+## How vulnerable references are found
+
+Defenders and researchers find dangling bucket references by looking where references live. Understanding the discovery process is essential for defense, because anything a researcher can find, an attacker can find, and the remediation is the same regardless of who finds it first.
+
+Public code is the richest source. Searching public repositories for storage URL patterns and bucket name conventions surfaces hardcoded names in scripts, templates, and documentation. The question for each name is whether it is currently owned, and if the code suggests it belongs to the project, whether the project's owners actually control it. Mobile and desktop application binaries are another source, since embedded endpoints can be extracted and checked. Public datasets of bucket names, certificate transparency logs, and DNS records also reveal names that were once used. On the defensive side, organizations should run the same searches over their own public footprint: repositories, documentation, container images, application packages, and DNS zones.
+
+Within an organization, the authoritative inventory comes from the cloud accounts themselves and from infrastructure code. Listing every bucket across every account, and diffing that list against every name referenced in code, templates, DNS, and third-party configurations, exposes references with no corresponding owned bucket. Cloud audit logs help too: repeated failed requests to a nonexistent bucket, or successful requests to a bucket in an unexpected account, are signals worth alerting on. The point of this exercise is not to claim other people's names; it is to find your own dangling references before someone else does, and to fix them by owning the name, removing the reference, or making the reference safe.
+
+Ethics and legality deserve a clear statement. Claiming a bucket name that belongs to another organization's referenced infrastructure, in order to intercept their data or serve content to their users, is unauthorized access and fraud in most jurisdictions, regardless of how easy the platform makes it. Security research in this area is legitimate when it is done with authorization, or when it is limited to demonstrating the existence of a dangling reference and responsibly disclosing it without intercepting real data or harming users. Defenders should treat found references as vulnerabilities to remediate, and researchers should disclose rather than exploit. This article describes the attack so that it can be prevented, and the prevention section is the part to act on.
+
+## Prevention: naming that cannot be squatted
+
+The strongest defense is to make bucket names unguessable and unreusable by anyone else, which in practice means including a unique, hard-to-predict component in every name. A common pattern combines a human-readable prefix with the cloud account identifier or a random suffix, for example `acme-prod-backups-7f3a9c1e` rather than `acme-prod-backups`. Account IDs and random suffixes serve two purposes: they make collisions with other customers essentially impossible, so creation never fails because a stranger took the name, and they make the name impractical for an attacker to anticipate or to find referenced-but-unowned, because the name only ever appears in your own configuration, attached to a bucket you actually created.
+
+Infrastructure-as-code tools make this easy. Rather than hardcoding a full bucket name in a template, generate the name from variables, account context, and a random resource, and pass the resulting name to applications through configuration outputs. Templates shared publicly should never contain a concrete bucket name that deployers are expected to use as-is; they should require the deployer to supply a name or generate one uniquely per deployment. The same rule applies to sample code and documentation: use clearly fictitious placeholder names that cannot be mistaken for real endpoints, and instruct readers to substitute their own unique names. A placeholder that happens to be a claimable, plausible bucket name is an accident waiting for an audience.
+
+Naming discipline also includes reserving important names early. If a product or company name matters, create the obvious buckets in your own account before you need them, even if they sit empty, so that nobody else can claim them. Empty buckets cost essentially nothing, and ownership is the whole point. This is the storage equivalent of registering your domain names before announcing the product. Conversely, never build software that assumes ownership of a name you have not created and verified. The verification step, creating the bucket in your account and confirming the endpoint resolves to it, should precede any release that references the name.
+
+## Prevention: lifecycle discipline around deletion
+
+Most squatting opportunities are created at deletion time, so deletion deserves a process. Before deleting a bucket, find every reference to its name: code, configuration, DNS records, documentation, third-party integrations, scheduled jobs, and shipped client software. Remove or update the references first, and only then delete the bucket. If references exist in shipped software that cannot be updated, such as old mobile app versions, the safe choice is usually to keep owning the bucket indefinitely, perhaps emptied and locked down with policies that reject writes and serve nothing, rather than releasing the name to whoever claims it next. The cost of keeping an empty bucket is negligible compared with the cost of an attacker receiving your old clients' uploads.
+
+The same discipline applies to DNS. When a bucket backs a custom domain or subdomain, remove the DNS record before deleting the bucket, and allow time for caches to expire. Deleting the bucket while the CNAME remains is the classic subdomain takeover setup. Order of operations matters: references first, bucket last.
+
+Account migrations and restructures need special care because names cannot be transferred directly between accounts; moving a bucket generally means creating a new bucket, copying data, updating references, and deleting the old one. During that process, the old name will eventually be released. Plan the sequence so that references point to the new name before the old bucket is deleted, and consider keeping the old bucket, empty and locked, if any reference might lag. Where a name itself must move to a new account, recognize that deleting it in one account and recreating it in another creates a window in which anyone can claim it, and treat that window as a risk to be minimized, monitored, and, if the name is sensitive, avoided entirely by choosing a new name instead.
+
+Finally, keep an inventory. A living list of buckets you own, names you have reserved, and names you have released, with the reason and date, turns squatting defense from memory into process. When someone proposes deleting a bucket, the inventory is where the reference check starts. When an auditor asks whether a name in old documentation is safe, the inventory answers.
+
+## Prevention: making references safe even if a name is lost
+
+Ownership discipline is the first line of defense, but mature systems assume a name might still be lost and design references so that a squatted bucket cannot cause serious harm. This defense-in-depth mindset is what separates an embarrassing incident from a breach.
+
+For downloads, the essential control is integrity verification through a separate trusted channel. Software updates, artifacts, models, and configuration fetched from storage should be signed, and clients should verify signatures with keys that do not come from the same bucket. Checksums published alongside the download on the same endpoint provide little protection against a squatter, who can replace both; checksums or signatures anchored elsewhere, in the application binary, in a signed manifest, or in a transparency log, provide real protection. With verification in place, a squatted bucket can deny service but cannot inject code.
+
+For uploads, the essential control is authentication that binds writes to the intended owner. Clients should authenticate with credentials scoped to the owning account, and bucket policies should reject anonymous or cross-account writes unless there is a specific, reviewed reason to allow them. If an old client uploads to a squatted bucket using credentials the attacker does not control, the write should fail rather than deliver data, provided the client does not fall back to unauthenticated writes. Designing upload paths to fail closed, and alerting when uploads start failing, converts a silent exfiltration channel into a visible outage, which is the preferable failure mode.
+
+For websites and assets, transport security and DNS hygiene help but do not solve squatting by themselves. A squatter who owns the bucket behind a dangling CNAME may be able to obtain certificates and serve content under the subdomain, because from the certificate authority's perspective, control of the endpoint looks like control of the name. The fix remains removing dangling records. Content Security Policy and subresource integrity can limit the blast radius for assets loaded into pages, and they are worth using, but they complement rather than replace ownership discipline.
+
+Monitoring ties these controls together. Alert on bucket deletions, on DNS records pointing to storage endpoints that no longer resolve to your accounts, on applications receiving unexpected errors from storage endpoints, and on your important names being registered by accounts you do not control where such signals are available. Periodically scan your public footprint for storage references and verify ownership of each name, the same way an external researcher would. The scan is cheap, and finding your own dangling reference is always better than reading about it in someone else's disclosure.
+
+## Platform features and the evolving landscape
+
+Cloud platforms have not been static in this area, and defenders should know which features reduce exposure. Bucket policies, access control lists, and public-access blocks govern who can read and write, and they are essential for preventing the related but distinct problem of publicly exposed buckets. They do not, by themselves, prevent squatting, because a squatted bucket is governed by the attacker's policies, not yours. What prevents squatting is ownership of the name and safety of the reference.
+
+Some platforms and services have moved toward account-scoped or region-scoped naming, or offer reserved namespaces, which shrink the global-name problem by construction. Where such options exist, preferring them for new workloads is sensible, while remembering that existing global names and references still need the discipline described above. Access points, private endpoints, and VPC-scoped access can also reduce reliance on public global names for internal workloads: a bucket reached only through a private endpoint inside your network is far less exposed than one addressed by a public URL hardcoded into distributed software. The architectural direction is consistent: the fewer public, global, hardcoded names your systems depend on, the smaller the squatting surface.
+
+It is worth contrasting squatting with the more familiar problem of misconfigured public buckets. A public bucket exposes data you stored. A squatted bucket intercepts data and trust you directed at a name. Both stem from treating storage names and permissions casually, and both are addressed by inventory, least privilege, and review. A security program that scans for public buckets should scan for dangling references with the same regularity, because the second finding is at least as likely to be the one that matters.
+
+## A defensive checklist
+
+For teams that want to operationalize this article, the checklist is short enough to fit in a runbook.
+
+First, inventory every bucket and storage account name you own, across all accounts and providers, and every storage name referenced in code, templates, DNS, documentation, and shipped clients. Diff the two lists; every referenced name you do not own is a finding to remediate.
+
+Second, adopt a naming standard that includes an account identifier or random suffix, generate names in infrastructure code rather than hardcoding them, and never ship templates or samples containing concrete bucket names for others to use.
+
+Third, reserve important brand and product names early by creating the buckets, and verify ownership before releasing any software that references a name.
+
+Fourth, treat deletion as a process: remove references and DNS records first, delete last, and keep owning names that shipped software still references, emptied and locked down if necessary.
+
+Fifth, make references safe: sign downloads and verify through a separate channel, authenticate uploads to the owning account and fail closed, and use subresource integrity for web assets.
+
+Sixth, monitor: alert on deletions and dangling DNS, scan your public footprint periodically, and include storage references in code review and supply-chain checks.
+
+None of these steps is expensive. The expensive outcome is discovering, after an incident, that a name your systems trusted belonged to someone else.
+
+## Frequently asked questions
+
+### What exactly is cloud bucket squatting?
+
+It is the claiming of a globally unique cloud storage bucket name that some system still references but nobody currently owns, typically because the original bucket was deleted or never created. The attacker creates a bucket with that exact name in their own account, and systems configured to use the name then upload to, download from, or trust the attacker's bucket.
+
+### Does squatting give an attacker the data that was in the deleted bucket?
+
+No. Deleting a bucket destroys its contents, and recreating the name creates an empty bucket. The danger is future traffic: uploads that arrive after the claim, downloads served to trusting clients, and content published under a trusted name or subdomain. Squatting attacks references and trust, not stored objects.
+
+### How is bucket squatting different from subdomain takeover?
+
+Subdomain takeover requires a dangling DNS record pointing to a third-party resource an attacker can claim, giving them content under the victim's subdomain. Bucket squatting needs no DNS at all; a hardcoded bucket URL in software is enough. The two combine when a deleted website bucket sits behind a CNAME, which is why DNS records must be removed before buckets are deleted.
+
+### What is the single most effective defense?
+
+Never let a referenced name be unowned, and never reference names you do not control. In practice that means unique names with account or random components, generated rather than hardcoded names in templates, reserving important names early, and a deletion process that removes references first or keeps owning names that shipped software still uses.
+
+### If a name is squatted anyway, how can damage be limited?
+
+Design references to fail safe: verify signatures on downloads using keys from a separate channel, authenticate uploads so writes to a foreign bucket fail closed, and monitor for deletion events, dangling DNS, and unexpected storage errors. With those controls, a squatted name causes at most an outage rather than data loss or code execution.
+
+## Conclusion
+
+Cloud bucket squatting is a consequence of a convenient design, globally unique storage names, meeting ordinary engineering entropy: deleted projects, hardcoded template names, shipped clients that cannot be recalled, and references that outlive the buckets they pointed to. The attack itself is simple, claiming an unowned name, but its impact flows from the trust systems place in that name, whether they upload backups to it, download updates from it, or serve a website through it. The defenses are equally clear and, applied consistently, highly effective: generate unique names that cannot be anticipated, reserve the names that matter, delete buckets only after their references are gone, keep owning names that old software still uses, and design uploads and downloads to fail safe if a name is ever lost. Security, in this corner of the cloud, is largely the discipline of knowing which names you own and which names you trust, and making sure the two lists match. That same attention to small details with outsized consequences is what Ayman AL Aziz builds into MeridianParagon, a collection of free browser-based tools for everyday technical tasks. Whether the task is generating a strong password, hashing a file, or parsing a URL, careful handling of names, identifiers, and trust is simply good engineering.
+
+## Free tools to try
+
+These free tools pair nicely with the security and identifier hygiene in this article:
+
+- [Password Generator](https://meridianparagon.com/password-generator) — create strong, random passwords with custom length and character sets.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA-1, SHA-256, and other hashes for text and files.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate unique identifiers for resources, records, and test data.
+- [URL Parser](https://meridianparagon.com/url-parser) — break a URL into its protocol, host, path, and query components.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text with live match highlighting.

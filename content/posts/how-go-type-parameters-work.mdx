@@ -1,0 +1,292 @@
+import { Callout } from '@/components/Callout';
+
+## The feature Go said no to, until it could say yes properly
+
+For more than a decade, generics were the most requested and most resisted feature in the Go programming language. Every survey of Go developers put parametric polymorphism near the top of the wish list, and every year the language team explained, carefully and in public, why they were not ready to add it. The resistance was never about whether generic code is useful. Anyone who had written the same slice-searching function for strings, then for integers, then for a custom struct, knew it was useful. The resistance was about cost: Go's identity rests on simplicity, fast compilation, readable code, and a small set of orthogonal features that compose well. A generics design that compromised any of those would, in the team's judgment, make the language worse even while making some programs shorter.
+
+That changed with Go 1.18, released in March 2022, which introduced type parameters: a way to write functions and types that operate over a family of types, with the specific types supplied at the point of use and checked by the compiler. Type parameters are Go's implementation of generics, but they are deliberately not a copy of generics from Java, C#, Rust, or C++. The syntax uses square brackets rather than angle brackets. Constraints are expressed through interfaces, the same mechanism Go already used for behavior, extended to describe sets of types. Methods cannot introduce their own type parameters. Type inference is present but intentionally modest. Every one of those choices reflects the design pressure that delayed the feature for so long: add the expressive power, keep the language recognizably Go.
+
+This article explains how Go type parameters actually work, from the surface syntax down to the compiler implementation. We will look at the problem they solve, the grammar of declaring and instantiating generic functions and types, the constraint system built on type sets and union elements, how type inference decides what you meant, and how the compiler compiles generic code using a hybrid strategy called GC shape stenciling with dictionaries. We will also cover the standard library packages that generics unlocked, the performance characteristics to expect, the situations where generics are the wrong tool, and the pitfalls that surprise newcomers. By the end, type parameters should feel less like a bolted-on feature and more like what they are: a carefully bounded extension of ideas Go already had.
+
+![Illustration of interchangeable type shapes flowing through a single reusable generic function pipeline, with translucent constraint frames filtering which shapes may pass](/images/how-go-type-parameters-work.jpg)
+
+## Life before generics: three workarounds, three costs
+
+To understand what type parameters buy, it helps to remember what Go programmers did without them. There were three main workarounds, and each traded away something Go values.
+
+The first workaround was duplication. If you needed a function that finds the maximum element of a slice, you wrote it once for `int`, again for `float64`, again for `string`, and again for every domain type that needed it. The code was type-safe and fast, but it was repetitive, and every bug fix had to be applied in every copy. Libraries responded by picking a few common types and ignoring the rest, which pushed duplication onto their users.
+
+The second workaround was the empty interface, `interface{}` (now usually written `any`). A function could accept `[]any` or `any` values and use type assertions or reflection to recover the concrete types at runtime. This avoided duplication but surrendered compile-time type checking: pass the wrong type and the program compiled happily, then panicked or misbehaved at runtime. It also imposed performance costs, because values boxed into interfaces may allocate, and reflection is slower than direct typed code. For a language that sells safety and speed, this was an uncomfortable bargain, yet it was the backbone of many pre-generics container libraries.
+
+The third workaround was code generation. Tools such as `go generate` with templates, or dedicated generators, could stamp out type-specific copies of an algorithm from a single template. This recovered type safety and performance, but at the cost of build complexity, generated files cluttering repositories, and error messages that pointed into code nobody wrote by hand. It worked, and some projects still use it, but it is a sign that the language is missing an abstraction.
+
+Type parameters remove the need to choose among these costs for the common cases. One definition, checked once, instantiated by the compiler for the types you actually use, with no runtime type assertions and no generated source files. The rest of this article is about how Go achieves that while keeping its character.
+
+<Callout title="The one-sentence version" tone="green">
+Go type parameters let a function or type be written once over placeholder types, constrained by interfaces that describe which concrete types are allowed, so the compiler can check the generic code once and instantiate it safely and efficiently for each use.
+</Callout>
+
+## Declaring a generic function
+
+A generic function declares its type parameters in square brackets between the function name and the ordinary parameter list. Each type parameter has a name and a constraint. Here is the classic example, a function that returns the larger of two ordered values:
+
+```go
+package main
+
+import "fmt"
+
+// Max returns the larger of a and b.
+func Max[T int | float64 | string](a, b T) T {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func main() {
+	fmt.Println(Max(3, 7))          // 7
+	fmt.Println(Max(2.5, 1.5))      // 2.5
+	fmt.Println(Max("apple", "pear")) // pear
+}
+```
+
+Several things are happening here. `T` is the type parameter: a placeholder that stands for a concrete type chosen by the caller. The expression `int | float64 | string` is the constraint, describing the set of types `T` is allowed to be. Inside the function body, `a` and `b` have type `T`, and because every type in the constraint supports the `>` operator, the comparison `a > b` is legal. The compiler checks the body once, against the constraint, not separately against each possible instantiation. That is the core bargain of generics in every language: the definition is verified in the abstract, so every instantiation is guaranteed to be valid.
+
+Calling the function looks almost like calling an ordinary function. In `Max(3, 7)`, the compiler infers that `T` is `int` from the arguments. You may also specify the type argument explicitly, which is called instantiation with explicit type arguments:
+
+```go
+x := Max[int](3, 7)
+y := Max[float64](2.5, 1.5)
+```
+
+Explicit instantiation is occasionally necessary, for example when the type cannot be inferred from the arguments, or when you want to assign a generic function to a variable of a specific function type. Most of the time, inference handles it and generic code reads exactly like ordinary code, which was a deliberate design goal: the feature should disappear at the call site.
+
+The choice of square brackets deserves a note, because it confuses people arriving from other languages. Go uses `[]` for type parameters partly because angle brackets collide with comparison operators and make parsing genuinely hard, the famous ambiguity that forces C++ parsers to do name lookup during parsing. Square brackets were already used for array and slice types and for indexing, and the Go team judged that the grammar could accommodate type parameter lists with manageable ambiguity. There is one visible consequence: a generic function whose type parameter list could be confused with an array type needs care, and expressions like `Max[int](...)` can look like indexing. In practice the compiler resolves these cases, and programmers get used to the look quickly.
+
+## Constraints are interfaces, extended
+
+The constraint in the example above, `int | float64 | string`, is not a special new kind of syntax bolted onto the language. It is an interface, written inline. Go 1.18 extended interfaces so that, in addition to listing methods, an interface can list types. An interface that lists types defines a type set: the set of concrete types that satisfy it. A type parameter's constraint is an interface, and a concrete type argument is valid exactly when it belongs to the constraint's type set.
+
+This unification is the most elegant part of the design. Before generics, an interface such as `io.Reader` described a set of types too, namely all types with a `Read` method, but that set could only be described by behavior. Now an interface can describe a set by behavior, by listing member types, or by both. The constraint for a function that needs values it can compare and print might look like this:
+
+```go
+type Stringer interface {
+	String() string
+}
+
+func Describe[T Stringer](v T) string {
+	return v.String()
+}
+```
+
+Here the constraint is an ordinary method interface, and any type with a `String` method satisfies it, exactly as it would for a normal interface parameter. The difference is what happens inside the function and at the call site. With an ordinary interface parameter, the value is boxed into the interface and method calls dispatch dynamically. With a type parameter, the concrete type is known at compile time for each instantiation, the value keeps its concrete type, and the function can return that same concrete type, something an interface parameter cannot express. That last point matters enormously: generics preserve type relationships. A function that takes a slice of `T` and returns an element of `T` guarantees the element type matches the slice type, a guarantee that `[]any` could never make.
+
+Two predefined constraints cover the most common cases. The constraint `any` is an alias for the empty interface; its type set is all types, so `func Identity[T any](v T) T` accepts anything. The constraint `comparable` describes types that support the `==` and `!=` operators and can be used as map keys. It is what makes a generic set or a generic deduplication function possible:
+
+```go
+func Contains[T comparable](s []T, target T) bool {
+	for _, v := range s {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+```
+
+Note that `comparable` is not quite an ordinary interface. It can only be used as a constraint, or embedded in another constraint interface; you cannot declare a variable of type `comparable`. That restriction exists because comparability is a property the compiler must verify for the concrete type, not a set of methods it can dispatch to. Similarly, an interface that lists types, such as `interface{ int | string }`, can only be used as a constraint, not as the type of a value, because there is no single dynamic type such a value could have. The compiler enforces this distinction, and the error messages point it out when you cross the line.
+
+## Type sets, unions, and the tilde
+
+The type-set view of interfaces gives constraints a small algebra. A union element, written with vertical bars, is the union of type sets: `int | float64` means the set containing `int` and `float64`. Embedding one interface in another is intersection: a type must satisfy both. So a constraint requiring ordered values that are also printable can be assembled by embedding.
+
+The subtlest piece of syntax is the tilde, `~`. Writing `~int` in a constraint means all types whose underlying type is `int`, which includes defined types such as `type Score int`. Without the tilde, `int` in a constraint means exactly the type `int`, and `Score` would not satisfy it. This distinction is crucial for real-world code, because Go programmers define domain types constantly, and a numeric constraint that rejected `type Celsius float64` would be nearly useless. The standard library's `cmp` and `constraints`-style definitions therefore use tildes everywhere:
+
+```go
+type Ordered interface {
+	~int | ~int8 | ~int16 | ~int32 | ~int64 |
+		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr |
+		~float32 | ~float64 |
+		~string
+}
+```
+
+This is, in essence, the definition of `cmp.Ordered` in the standard library. Any type whose underlying type is one of those built-in ordered types satisfies it, and inside a function constrained by `Ordered`, the operators `<`, `<=`, `>`, and `>=` are available because they are valid for every type in the set.
+
+The rule for what operations are permitted inside generic code follows directly from the type-set idea: an operation is allowed if it is valid for every type in the constraint's type set. If the set includes `string`, then arithmetic like `a + b` is allowed only if it makes sense for strings too, which concatenation does, but `a - b` is not allowed because strings do not support subtraction. If the set includes types with different method sets, only the methods common to all of them can be called. This rule is strict, and occasionally frustrating, but it is what makes the check-once guarantee possible. The compiler never needs to re-examine the body for a particular instantiation, because validity for the whole set implies validity for each member.
+
+There is one more subtlety worth knowing: when a constraint's type set contains types with different underlying structures, some operations that look harmless are restricted. Converting a value of type `T` to another type, for example, is only allowed when the conversion is valid for every type in the set. And a type parameter value cannot be used in a type switch or type assertion in the way an interface value can, because `T` is not an interface. These restrictions surprise people at first, but they follow from the same principle, and the compiler's errors usually explain which member of the type set breaks the operation.
+
+## Generic types: containers that remember their element type
+
+Type parameters are not only for functions. Named types can declare type parameters too, which is how Go finally got type-safe generic containers: stacks, queues, sets, trees, and result types. A generic stack looks like this:
+
+```go
+type Stack[T any] struct {
+	items []T
+}
+
+func (s *Stack[T]) Push(v T) {
+	s.items = append(s.items, v)
+}
+
+func (s *Stack[T]) Pop() (T, bool) {
+	if len(s.items) == 0 {
+		var zero T
+		return zero, false
+	}
+	v := s.items[len(s.items)-1]
+	s.items = s.items[:len(s.items)-1]
+	return v, true
+}
+```
+
+Using it requires naming the instantiation, because there is no argument from which to infer `T` when you declare a variable:
+
+```go
+var names Stack[string]
+names.Push("ada")
+names.Push("grace")
+top, ok := names.Pop() // "grace", true
+```
+
+Each instantiation, `Stack[string]`, `Stack[int]`, `Stack[User]`, is a distinct named type with its own method set, checked by the compiler. Pushing an `int` onto a `Stack[string]` is a compile error, not a runtime panic, which is precisely the safety that `[]any`-based containers could not provide.
+
+One restriction stands out: methods cannot declare their own type parameters. The receiver type may be generic, as `Stack[T]` is, but a method like `func (s *Stack[T]) Map[U any](f func(T) U) *Stack[U]` is not allowed. This is a deliberate limitation. Go's method dispatch and interface satisfaction rules assume a type's method set is fixed and known; allowing methods to introduce new type parameters would complicate interface implementation checking enormously, because whether a type implements an interface could depend on instantiations. The standard workaround is to write a free function instead: `func Map[T, U any](s *Stack[T], f func(T) U) *Stack[U]`. It is less pretty than method chaining, and it is the single most common complaint about Go generics, but it is a considered trade-off in favor of keeping interfaces simple. The standard library's design reflects it: transformation helpers live as package-level functions in `slices` and `maps`, not as methods on slice types.
+
+Generic types also interact with the zero value in a way worth internalizing. Inside generic code, `var zero T` declares the zero value of whatever `T` turns out to be: `0` for numbers, `""` for strings, `nil` for pointers, slices, and maps. You cannot write `return nil` for a `T` that might be an `int`, and you cannot write `return 0` for a `T` that might be a string. The `var zero T` idiom is the universal answer, and you will see it throughout generic code, including the `Pop` method above.
+
+## Type inference: helpful, deliberately modest
+
+If every call site had to spell out type arguments, generic code would be painful to use. Go therefore infers type arguments from the ordinary arguments in most cases. The inference algorithm, simplified, works by matching the types of the arguments you passed against the types of the parameters as declared, and solving for the type parameters. In `Max(3, 7)`, the parameter type is `T` and the argument type is `int`, so `T` is `int`. In a call like `Contains([]string{"a", "b"}, "a")`, the parameter types are `[]T` and `T`, and both point to `T` being `string`.
+
+Inference has limits, and they are intentional. Go does not infer type arguments from the return value or from the assignment context, so `var s Stack[string] = NewStack()` will not deduce anything; you write `NewStack[string]()`. Go also does not do the kind of whole-program, constraint-solving inference that languages like Rust or Haskell perform. If a type parameter appears only in the result type, or only inside a function parameter that you pass as an untyped nil or a generic function literal, inference may fail and you must supply the type argument explicitly. The failure mode is a clear compile error asking for explicit instantiation, not a mysterious wrong guess.
+
+There is a related subtlety with untyped constants. In `Max(3, 7)`, the constants are untyped, and inference gives `T` the default type `int`. In `Max(3, 7.5)`, the arguments suggest different types and the call fails, because `T` cannot be both. Programmers sometimes expect the compiler to widen to `float64`, as it might in an arithmetic expression, but generic inference does not perform that kind of unification. Writing `Max[float64](3, 7.5)` resolves it. These edges are the price of an inference system that stays predictable: what you see in the arguments is what determines the types.
+
+Function values add one more wrinkle. A generic function is not itself a value with a single type; only its instantiations are. You cannot pass `Max` where a `func(int, int) int` is expected without instantiating it as `Max[int]`, although in some contexts, such as passing a generic function to another generic function whose type parameters can be inferred from it, the compiler will instantiate automatically. This is another area where Go chose explicitness over magic.
+
+
+## How the compiler implements generics: GC shape stenciling
+
+The implementation strategy matters because it determines binary size, compile time, and runtime performance, all things Go programmers care about. Broadly, languages implement generics in one of two ways. Monomorphization, used by C++ templates and Rust, generates a separate copy of the generic code for each concrete instantiation: fast at runtime, but code size and compile time grow with the number of instantiations. Type erasure, used by Java, compiles one copy that operates on a common representation, typically object references: compact, but it requires boxing and loses some type information at runtime.
+
+Go chose a hybrid called GC shape stenciling, sometimes described as dictionary-passing with shape-based sharing. The key observation is that many concrete types have the same representation from the garbage collector's point of view: the same size, the same pointer layout, the same GC shape. All pointer types, for example, share a shape; so do many integer types of the same width, and structs whose fields have identical pointer layouts. The compiler generates one copy, a stencil, of a generic function for each distinct GC shape among its instantiations, rather than one copy per concrete type. A `Max` instantiated for `int`, `int64`, and a defined type with underlying `int64` can share a stencil, because the machine code is identical. Instantiations with genuinely different shapes, such as `string` versus `int`, get separate stencils.
+
+Sharing code across types raises a question: when the shared code needs type-specific information, such as how to compare two values, what a type's method set is, or what to pass to an interface conversion, where does it get it? The answer is a dictionary: a hidden extra argument passed to each generic function instantiation, containing pointers to the type descriptors and method implementations for the specific type arguments. When generic code needs to call a method on a `T`, or convert a `T` to an interface, it looks the implementation up in the dictionary. This is why the approach is sometimes called dictionary-passing.
+
+The practical consequences are a middle path between the two classic strategies. Binary size grows more slowly than full monomorphization, because instantiations share stencils by shape. Compile times stay reasonable for the same reason. Runtime performance is close to hand-written typed code for most operations, since arithmetic and memory access operate on concrete representations, with dictionary lookups only where type-specific behavior is genuinely needed, such as method calls through a constraint or interface conversions. There is a small overhead in passing the dictionary argument itself, and in some cases the compiler cannot inline as aggressively as it would for a non-generic function, though inlining of generic functions has improved steadily across releases since 1.18.
+
+It is worth being precise about what this means for the common fear that generics are slow. A generic `Contains` over `[]int` compiles to a loop over integers with direct comparisons; it does not box elements into interfaces or use reflection. Compared with the pre-generics `[]any` version, it is dramatically faster and allocation-free. Compared with a hand-written `ContainsInt`, it is essentially equivalent, apart from the dictionary argument. The honest summary is that Go generics cost a little code size and a little compile time, and buy type safety without runtime penalty in the cases that matter.
+
+| Approach | Code generated | Runtime cost | Used by |
+| --- | --- | --- | --- |
+| Monomorphization | One copy per instantiation | Minimal; fully specialized | C++ templates, Rust |
+| Type erasure | One copy total | Boxing, casts, lost type info | Java |
+| GC shape stenciling | One copy per GC shape, plus dictionaries | Near-typed; dictionary lookups for methods | Go |
+| Empty interface plus reflection | One copy total | Boxing, reflection, runtime panics | Pre-generics Go |
+
+## The standard library generics unlocked
+
+Generics would have been worthwhile for user code alone, but their largest visible effect is in the standard library. Three packages arrived in Go 1.21 built entirely on type parameters. The `slices` package provides typed operations over slices of any element type: `slices.Contains`, `slices.Sort`, `slices.BinarySearch`, `slices.Clone`, `slices.Compact`, and dozens more, replacing a generation of hand-rolled loops and the old `sort` package's interface-based API. The `maps` package does the same for maps, with `maps.Keys`, `maps.Values`, `maps.Clone`, and `maps.Equal`. The `cmp` package provides the `Ordered` constraint and comparison helpers such as `cmp.Compare` and `cmp.Or`, which returns the first non-zero argument.
+
+These packages changed everyday Go style. Sorting a slice of structs used to mean implementing `sort.Interface` with three methods, or using `sort.Slice` with a less function that took indices and compared elements through closures, with reflection under the hood in some paths. Now it is `slices.SortFunc(users, func(a, b User) int { return cmp.Compare(a.Name, b.Name) })`, fully typed, with the comparison function receiving values rather than indices. Searching, filtering patterns, deduplication, and equality checks all became one-liners that the compiler verifies.
+
+Later releases kept building on the foundation. Go 1.23 added range-over-function iterators and the `iter` package, whose `iter.Seq[T]` type is generic, along with iterator-based helpers in `slices` and `maps` such as `slices.Collect` and `maps.Collect`. Go 1.24 added generic type aliases as a fully supported feature, allowing an alias like `type Set[T comparable] = map[T]struct{}` to name a generic type without creating a new defined type. Each addition follows the same pattern: a small, composable piece that type parameters made expressible, added only after the design settled.
+
+For library authors, the lesson of the standard library is about API shape. Generic functions in `slices` take the slice as the first argument and operate on it directly, rather than wrapping it in a generic container type with methods. That style, free functions over plain data, composes well with inference, avoids the no-generic-methods limitation, and keeps the data representation transparent. When you design your own generic APIs, imitating that shape usually leads to code that is easier to call than a class-like hierarchy transplanted from another language.
+
+## When generics help, and when they do not
+
+Generics earn their keep in a recognizable set of situations. Container and collection types are the obvious case: stacks, queues, sets, trees, caches, and result or option types that wrap a value of unknown type. Algorithms over slices and maps are the second case: searching, sorting, filtering, mapping, reducing, grouping, and deduplicating, where the logic is identical regardless of element type. The third case is preserving type relationships across an API boundary: a function that takes a `[]T` and returns a `T`, a constructor that builds a `Cache[K, V]` from keys and values, a pipeline stage that transforms `Stream[T]` into `Stream[U]`. Whenever the correctness of the code depends on two types being the same type, or on an output type being derived from an input type, generics express what interfaces cannot.
+
+Equally important is knowing when not to reach for them. If a function only ever operates on one or two concrete types, writing it concretely is simpler and clearer; generics add a layer of abstraction that readers must decode, and abstraction that is never reused is pure cost. If the variation between types is behavioral rather than structural, an ordinary interface is usually the better tool: a function that takes an `io.Reader` does not need to be generic over reader types unless it must return the same concrete type it received. Over-generalizing is a real failure mode in early generics adoption, where every function acquires type parameters just in case, and the code becomes harder to read than the duplication it replaced.
+
+There are also hard limits to keep in mind. Generic code cannot perform operations that are not valid for every type in the constraint, so a function that needs both arithmetic and string formatting over the same `T` may find no constraint that admits what it wants; the fix is usually to pass a function parameter for the varying behavior, which is why `slices.SortFunc` takes a comparison function instead of demanding an ordering constraint on the element type. Type parameters cannot be used to overload functions, since Go has no overloading and generic functions are distinguished by name alone. And reflection over a type parameter requires converting to `any` first, at which point you are back to runtime type handling, with the usual caveats.
+
+A useful rule of thumb comes from the Go team's own guidance: write the concrete version first, and generalize when you find yourself writing the same code for a third type, or when you are designing a library whose users' types you cannot foresee. Generics are for removing duplication that exists, not for anticipating duplication that might.
+
+## Pitfalls that catch newcomers
+
+A few recurring mistakes are worth cataloguing, because each teaches something about the model. The first is forgetting the tilde: defining a numeric constraint as `interface{ int | float64 }` and then discovering that `type Score int` does not satisfy it. The fix is `~int | ~float64`, admitting defined types with those underlying types. The second is the mirror image: using a tilde where exactness matters, for example in a constraint meant to admit only the built-in `string` type for a serialization format, and accidentally admitting defined string types whose methods might behave differently. Exactness is occasionally what you want; the point is to choose deliberately.
+
+The third pitfall is expecting method values and interface satisfaction to behave as they do for concrete types. A generic type's methods exist per instantiation, and a value of type `Stack[string]` satisfies interfaces based on that instantiation's method set. Code that stores generic values of different instantiations in one collection must erase the type parameter through an interface, which is fine, but the erasure is explicit and the concrete type must be recovered with assertions if needed later.
+
+The fourth is nil handling. A type parameter constrained by `any` might be instantiated with a non-nilable type, so comparing a `T` value to `nil` inside generic code is a compile error unless the constraint restricts `T` to nilable types. The `var zero T` idiom, plus a separate boolean or an option type to signal absence, is the standard pattern, as in the `Pop` method earlier.
+
+The fifth is assuming inference will figure out everything. When a type parameter appears only in a return type, or when arguments are untyped constants of mixed kinds, or when you pass a generic function as an argument, inference may need help in the form of explicit type arguments. Learning to read the compiler's inference errors, which name the type parameter it could not determine, turns this from a frustration into a quick fix.
+
+Finally, there is a performance pitfall in the opposite direction from the usual fear: because generic code is efficient, it is tempting to build deeply nested generic abstractions, pipelines of generic stages each instantiating the next. The compiler handles this, but compile times and binary size can grow, and error messages from deep generic stacks can be long. The remedy is the same as everywhere in Go: prefer shallow, concrete composition, and let generics remove duplication at the leaves rather than architect the whole program.
+
+## A worked example: a small generic cache
+
+Putting the pieces together, consider a simple in-memory cache with a maximum size, keyed by any comparable type and storing values of any type. Before generics, this would have been `map[any]any` with assertions at every use. With type parameters it is fully typed:
+
+```go
+package cache
+
+type Cache[K comparable, V any] struct {
+	max   int
+	items map[K]V
+	order []K
+}
+
+func New[K comparable, V any](max int) *Cache[K, V] {
+	return &Cache[K, V]{max: max, items: make(map[K]V)}
+}
+
+func (c *Cache[K, V]) Get(key K) (V, bool) {
+	v, ok := c.items[key]
+	return v, ok
+}
+
+func (c *Cache[K, V]) Set(key K, value V) {
+	if _, exists := c.items[key]; !exists {
+		c.order = append(c.order, key)
+	}
+	c.items[key] = value
+	for len(c.items) > c.max && len(c.order) > 0 {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		delete(c.items, oldest)
+	}
+}
+```
+
+Usage is exactly as safe as it looks. `New[string, int](100)` creates a cache from strings to integers; `Get` returns an `int` and a boolean, with no assertion; `Set` rejects a value of the wrong type at compile time. The two type parameters carry different constraints, `comparable` for the key because map keys must be comparable, and `any` for the value because values face no such requirement. That asymmetry, each parameter constrained by exactly what the implementation needs, is the signature of well-designed generic code. Notice also what the example does not do: it does not try to be generic over its eviction policy, its storage backend, and its locking strategy. Those variations, if needed, would be better expressed with ordinary interfaces and composition. Generics handle the types; interfaces handle the behavior; the design stays readable because each mechanism does its own job.
+
+## Frequently asked questions
+
+### Why does Go use square brackets for type parameters instead of angle brackets?
+
+Angle brackets conflict with comparison operators and make parsing ambiguous, forcing the parser to know whether a name refers to a type before it can decide how to parse an expression. Go's grammar prizes fast, unambiguous parsing, so the team chose square brackets, which the grammar could accommodate. The result looks unusual to programmers from C++ or Java backgrounds, but it keeps compilation simple and error messages clear.
+
+### Can methods have their own type parameters in Go?
+
+No. A method's receiver type may be generic, so `func (s *Stack[T]) Push(v T)` is fine, but a method cannot introduce new type parameters of its own. This keeps every type's method set fixed and interface satisfaction decidable. When you need a transformation that introduces a new type, write a package-level generic function instead, as the standard library does in the `slices` and `maps` packages.
+
+### What is the difference between `any` as a constraint and `any` as a parameter type?
+
+As a parameter type, `any` boxes the value into an interface, erasing its concrete type; the function must assert or reflect to recover it, and it cannot guarantee relationships between input and output types. As a constraint, `any` means the type parameter may be instantiated with any type, but each instantiation keeps the concrete type, so a function taking `T` and returning `T` guarantees they match, with no boxing and full compile-time checking.
+
+### Are Go generics slower than hand-written typed code?
+
+In most cases, no. The compiler generates specialized code per GC shape and passes a hidden dictionary for type-specific operations such as method calls. Arithmetic, comparisons, and slice or map operations on concrete types compile to essentially the same code as a hand-written version, and far faster than the pre-generics approach of empty interfaces and reflection. The costs are modest increases in binary size and compile time.
+
+### When should I avoid using generics?
+
+Avoid them when the code only serves one or two concrete types, when the variation you need is behavioral and an ordinary interface expresses it, or when the abstraction would make the code harder to read than the duplication it removes. A good rule is to write the concrete version first and generalize when the same logic is genuinely needed for several types, or when designing a library for types you cannot foresee.
+
+## Conclusion
+
+Go type parameters are a study in adding power without surrendering identity. The syntax reuses square brackets to protect the grammar. Constraints reuse interfaces, extended with type sets, unions, and the tilde, so one mechanism describes both behavior and membership. Inference is present where it is predictable and absent where it would guess. Methods stay non-generic so interfaces stay simple. Underneath, GC shape stenciling and dictionaries deliver typed performance without the code explosion of full monomorphization or the boxing of erasure. The result is a feature that removes real duplication, makes containers and algorithms type-safe, and unlocked standard library packages like `slices`, `maps`, and `cmp`, while leaving Go code looking and compiling like Go code. That same preference for tools that do one job cleanly, without ceremony, is the spirit behind the free browser-based utilities that Ayman AL Aziz publishes through MeridianParagon. Whether you are instantiating a generic cache or formatting a snippet of code, the goal is the same: say what you mean once, and let the machinery check it.
+
+## Free tools to try
+
+These free tools pair nicely with the code formatting, data conversion, and hashing ideas in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code in your browser.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON into typed code structures for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text interactively.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries for readability.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes from text instantly.

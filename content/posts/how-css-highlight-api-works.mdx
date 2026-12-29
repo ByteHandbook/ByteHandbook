@@ -1,0 +1,240 @@
+import { Callout } from '@/components/Callout';
+
+## Highlighting text without touching the DOM
+
+Every web developer who has built a search feature, a spell checker, a code editor, or a collaborative document tool has run into the same awkward problem. You need to paint a background color, an underline, or some other decoration over an arbitrary span of text on the page. The text already exists inside paragraphs, headings, list items, and nested inline elements. The span you care about may start in the middle of one text node and end in the middle of another. It may overlap with other spans that also need decoration. And the obvious way to style it, wrapping the text in a `<span>` or `<mark>` element, turns out to be surprisingly destructive.
+
+Wrapping text in new elements means mutating the DOM. Mutating the DOM means splitting text nodes, re-parenting fragments, and keeping track of exactly how to undo the surgery when the highlight moves or disappears. If the page is rendered by a framework such as React, Vue, or Angular, those manual DOM edits fight with the framework's own bookkeeping, because the framework believes it owns the nodes it rendered and may reconcile against a tree that no longer matches reality. If the text is inside a `contenteditable` region, inserting elements can disturb the user's selection, break undo history, or confuse the editing model entirely. If the document is large, wrapping thousands of search matches in spans can trigger expensive layout and style recalculation, and unwrapping them all again costs just as much. Even the humble `<mark>` element, which is semantically designed for highlighted text, becomes a liability when highlights are ephemeral, overlapping, and constantly changing.
+
+The CSS Custom Highlight API exists to dissolve this problem. It lets you define named highlights in JavaScript, register them with the browser, and style them from CSS with a dedicated pseudo-element, all without inserting a single node into the document. The text stays exactly where it was. The DOM tree is untouched. The highlight is a layer of paint applied over ranges of text, conceptually similar to how the browser already paints the user's own text selection, spelling error underlines, and find-in-page matches. Those built-in highlights never required extra markup, and now your application can create its own.
+
+This article explains how the API works in depth. We will look at the core objects, `Highlight`, the `CSS.highlights` registry, and the `::highlight()` pseudo-element. We will examine how ranges define what gets painted, how overlapping highlights are resolved through priority, which CSS properties are allowed inside a highlight rule and why the list is deliberately short, and how highlights interact with inheritance, accessibility, and the rest of the CSS cascade. Then we will walk through realistic use cases, from search results and syntax highlighting to collaborative editing, discuss performance characteristics and browser support, and finish with the pitfalls that catch people the first time they use the API in production.
+
+![Illustration of flowing lines of abstract text on a web page with translucent glowing highlight bands in yellow, pink, cyan, and green painted over selected ranges, some of them overlapping](/images/how-css-highlight-api-works.jpg)
+
+## The core idea: ranges plus a registry plus a pseudo-element
+
+The API has three moving parts, and understanding how they divide responsibility makes everything else fall into place.
+
+First, there are ranges. A range describes a contiguous slice of a document, defined by a start point and an end point, where each point is a node plus an offset within that node. The DOM has offered the `Range` interface for decades; it is the same object used by selections, by `document.createRange()`, and by many editing operations. A range can cover part of a text node, several whole elements, or anything in between. Crucially, a range is a reference into the document, not a copy of it, and creating one does not modify the document at all.
+
+Second, there is the `Highlight` object and the global registry, `CSS.highlights`. A `Highlight` is a set of ranges that share a meaning: all the search matches, all the spelling errors, all the comments anchored by a particular collaborator. You register a highlight under a name, such as `"search-results"`, by setting it into `CSS.highlights`, which behaves like a JavaScript `Map` from names to `Highlight` objects. Registration is what makes the highlight visible to the styling system.
+
+Third, there is the `::highlight()` pseudo-element in CSS. A rule such as `::highlight(search-results) { background-color: yellow; }` tells the browser how to paint every range registered under that name. The name inside the parentheses connects the stylesheet to the registry. JavaScript decides *what* is highlighted and *where*; CSS decides *how it looks*. That separation mirrors the normal division of labor on the web, and it means a designer can restyle highlights in a stylesheet, including inside media queries and theme variants, without touching application logic.
+
+A minimal example shows the whole flow:
+
+```js
+const paragraph = document.querySelector('#intro');
+const textNode = paragraph.firstChild;
+
+const range = new Range();
+range.setStart(textNode, 10);
+range.setEnd(textNode, 24);
+
+const highlight = new Highlight(range);
+CSS.highlights.set('search-results', highlight);
+```
+
+```css
+::highlight(search-results) {
+  background-color: #ffe58a;
+  color: #1a1a1a;
+}
+```
+
+That is the entire mechanism. No span was created, no text node was split, and removing the highlight later is a single `CSS.highlights.delete('search-results')` call, after which the page looks exactly as it did before. Everything else in this article is refinement: multiple ranges, overlapping ranges, live updates, priorities, styling limits, and the engineering judgment about when this tool is the right one.
+
+<Callout title="The one-sentence version" tone="green">
+The CSS Custom Highlight API lets JavaScript register named sets of DOM ranges in `CSS.highlights` and lets CSS paint those ranges through the `::highlight(name)` pseudo-element, so text can be decorated without inserting wrapper elements or mutating the document.
+</Callout>
+
+## Ranges: describing exactly what gets painted
+
+Because ranges carry the positional information, their behavior determines much of the API's character. A `Range` has a start container and start offset, and an end container and end offset. When the container is a text node, the offset counts characters. When the container is an element, the offset counts child nodes. This dual meaning is a long-standing quirk of the DOM, and it matters when you construct ranges programmatically: setting an offset on an element selects between children, while setting it on a text node selects within the text.
+
+In practice, most highlight ranges are built over text nodes. A search feature, for example, typically walks the text nodes of a container with a `TreeWalker`, finds matches inside each node's string, and creates a range for each match using character offsets. Matches that span multiple text nodes, which happen when inline markup interrupts a word or phrase, require more care: you can build a range whose start is in one text node and whose end is in another, and the browser will paint everything between, including the intervening elements' text. The API handles multi-node ranges gracefully, which is precisely the case that makes span-wrapping so painful, because a single span cannot legally wrap half of two sibling elements.
+
+Ranges are live. If the document changes, a `Range` object adjusts its boundary points according to the DOM's range mutation rules: inserting text before a range shifts it, deleting text inside it shrinks it, and removing its container can collapse it. For highlights over static content, liveness is invisible. For highlights over editable content, it is a double-edged sword. A spell-check highlight that tracks the word as the user types is convenient, but a highlight whose boundaries drift in surprising ways after edits can paint the wrong characters. This is why the specification also allows `StaticRange` objects in a highlight. A `StaticRange` is an immutable snapshot of boundary points; it does not adjust when the document changes. If the underlying nodes are removed or the offsets become invalid, the static range simply stops matching anything paintable rather than silently moving. Editors that maintain their own document model often prefer static ranges, recomputing them from the model on every change, because predictability beats automatic adjustment when the application already knows exactly where everything is.
+
+One more property of ranges deserves emphasis: they can overlap freely, and they can be nested, adjacent, or partially intersecting in ways that HTML elements never could. Two spans cannot partially overlap, because elements form a tree. Two ranges can, because they are just pairs of boundary points. A search match and a grammar error and a collaborator's comment can all cover overlapping text, each painted by its own highlight. The browser composites the result. This freedom is the API's superpower, and it raises the obvious question of what happens when two highlights want to paint the same character different colors. The answer is priority, which we will come to shortly.
+
+## The Highlight object and the registry
+
+A `Highlight` instance is constructed from zero or more ranges and behaves like a set: it has `add()`, `delete()`, `clear()`, and `has()` methods, a `size` property, and it is iterable. You can create an empty highlight, register it, and then add ranges as they are discovered, for instance as search results stream in or as a spell checker processes paragraphs in chunks. Adding a range to a registered highlight causes the browser to repaint the affected text. Deleting ranges, clearing the set, or removing the highlight from the registry likewise updates the painting. There is no explicit "apply" or "commit" step; the registry is live, and the browser keeps the paint in sync.
+
+The registry itself, `CSS.highlights`, is a map-like object exposed on the `CSS` namespace. Setting a name that already exists replaces the previous highlight under that name. Deleting a name removes its painting. Because names are global to the document, applications should choose namespaced, descriptive names, such as `"app-search-match"` or `"editor-spelling"`, to avoid colliding with another script or an embedded widget that picked the same obvious name. This global namespace is a real design consideration in pages that compose independently developed components: two libraries both registering `"highlight"` will overwrite each other. A naming convention costs nothing and prevents a confusing class of bug.
+
+Each `Highlight` also carries two configurable properties. The first is `priority`, an integer that defaults to zero and controls paint order when highlights overlap. The second is `type`, which defaults to `"highlight"` and can be set to values such as `"spelling-error"` or `"grammar-error"`. The type exists primarily for accessibility and semantics: it hints to the browser and assistive technology what the highlight means, so that, for example, a spelling error can be exposed appropriately rather than as a generic decoration. Setting a meaningful type when your highlight represents an error is a small act of correctness that costs one line of code.
+
+It is worth pausing on what the registry is not. It is not part of the DOM tree, it does not appear in `innerHTML`, it is not serialized when the page is saved, and it does not survive navigation. Highlights are a runtime painting layer. If the user copies highlighted text, the clipboard receives plain text (and possibly rich text based on the underlying markup), not your highlight. If the page is printed, highlight painting may or may not appear depending on print styles and browser behavior, so print-critical emphasis still belongs in real markup and print CSS. Treating highlights as presentation, not content, is the right mental model throughout.
+
+## Styling with ::highlight() and the deliberately short property list
+
+The `::highlight()` pseudo-element accepts only a restricted set of CSS properties. The supported list centers on paint-level decoration: `color`, `background-color`, `text-decoration` and its longhand properties such as `text-decoration-color`, `text-decoration-line`, and `text-decoration-style`, `text-shadow`, and `-webkit-text-stroke` with its related properties in engines that support them. Properties that would affect layout, such as `font-size`, `font-weight` in the general case, `padding`, `margin`, `border`, or `display`, are not allowed, and declarations using them inside a highlight rule are ignored.
+
+This restriction is not an oversight; it is the design. A highlight must never change the size or position of the text it paints. If highlighting a search match made the matched text bolder and therefore wider, the paragraph would reflow, line breaks would move, other matches would shift, and the act of highlighting would disturb the very document being read. By limiting highlights to properties that only affect painting, the specification guarantees that adding, moving, or removing a highlight never triggers layout. That guarantee is what makes the API fast and safe to use over huge documents with thousands of ranges: the browser repaints, but it does not re-lay-out.
+
+Within the allowed properties, there is still expressive range. Background color is the classic search-match look. A wavy underline via `text-decoration: underline wavy red;` is the classic spelling-error look, and because text decoration properties are supported, you can distinguish error categories by underline style and color without any background at all. Text shadow can produce a glow effect for an active or focused match. Color changes can dim non-matching text indirectly by highlighting everything else, a technique some reading tools use for focus modes. What you cannot do is draw boxes, rounded corners, or outlines around a range, because a range is not a box; it may wrap across lines and fragment into several line boxes, and the painting model follows the text fragments rather than inventing a rectangle.
+
+Cascade and inheritance behave in ways worth knowing. The `::highlight()` pseudo-element inherits from the element that contains the highlighted text, so properties like `color` that you do not set in the highlight rule fall back to the surrounding text's computed values. Specificity works as it does for other pseudo-elements, and you can scope highlight rules with ancestor selectors, for example `.dark-theme ::highlight(search-results)` to give matches a different treatment in a dark theme, or `@media (forced-colors: active)` rules to respect Windows forced-colors mode, where background colors may be overridden by the system and a text decoration may be the more reliable signal. Because highlights are styled in real CSS, they participate in theming, media queries, and user stylesheets exactly like the rest of your design system. That is a significant advantage over canvas-drawn or absolutely-positioned overlay highlights, which must reimplement all of that by hand.
+
+There is also a relationship with the built-in highlight pseudo-elements: `::selection`, `::spelling-error`, and `::grammar-error`. The custom highlight API generalizes the same painting machinery the browser already used for those. When a custom highlight overlaps the user's selection, the selection painting generally takes precedence in the composite, which is the behavior users expect: what they have selected should look selected. Developers building editors should test these interactions rather than assume, particularly around selection color contrast over a strong highlight background.
+
+## Overlapping highlights and priority
+
+Overlap is where the API earns its keep, and priority is the mechanism that keeps overlap predictable. When two registered highlights cover the same character, the browser paints them in priority order: lower priority first, higher priority on top. For properties both highlights set, such as `background-color`, the higher-priority value wins for the overlapping region. For properties only one sets, both apply; a search highlight's background and a spelling highlight's wavy underline compose naturally because they touch different properties. If two highlights have equal priority, the order in which they were registered breaks the tie, with later registration painting above earlier. Relying on registration order is fragile across refactors, so explicit priorities are the better habit for any application with more than one highlight type.
+
+Consider a document editor with three simultaneous layers: search matches, spelling errors, and the current collaborator's selection. A sensible priority scheme might give search matches a low priority, spelling underlines a middle priority, and the active collaborator presence the highest, so that presence is never hidden under a search background. Within search itself, many interfaces distinguish the current match from other matches; the usual technique is two highlights, one for all matches and one, at higher priority, containing only the active match's range, styled more strongly. When the user jumps to the next match, you move a single range between sets rather than restyling anything.
+
+Priority is a property of the whole `Highlight`, not of individual ranges within it. All ranges in one highlight paint at the same level. If different ranges need different precedence, they belong in different highlights. This constraint is mild in practice, because ranges are usually grouped by meaning anyway, and meaning is exactly what should determine precedence. It does mean that an application with many collaborators, each with their own color, will register one highlight per collaborator, which is fine; the registry can hold many entries, and each can be updated independently as presence information arrives over the network.
+
+A subtle point: priority affects painting, not hit testing or events. Highlights do not receive pointer events. There is no `click` on a highlight, no hover state, no `:hover` variant of `::highlight()`. If your interface needs to react when the user clicks highlighted text, you must implement that yourself, typically by listening for clicks on the container and using `document.caretRangeFromPoint()` or the newer caret position APIs to find where the click landed, then checking which of your ranges contain that point. The API is deliberately a painting layer, not an interactive element replacement. Applications that need rich per-highlight interaction, such as popovers anchored to comments, combine highlights for painting with their own geometry and event logic for interaction.
+
+## A worked example: search highlighting done right
+
+To make the pieces concrete, consider implementing find-in-page style search over an article element. The naive span-wrapping version would rewrite the article's HTML on every keystroke. The highlight version looks like this in outline:
+
+```js
+const registryName = 'article-search';
+const matches = new Highlight();
+matches.priority = 1;
+CSS.highlights.set(registryName, matches);
+
+function search(container, query) {
+  matches.clear();
+  if (!query) return;
+
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const needle = query.toLowerCase();
+  let node;
+  while ((node = walker.nextNode())) {
+    const haystack = node.nodeValue.toLowerCase();
+    let index = haystack.indexOf(needle);
+    while (index !== -1) {
+      const range = new Range();
+      range.setStart(node, index);
+      range.setEnd(node, index + needle.length);
+      matches.add(range);
+      index = haystack.indexOf(needle, index + needle.length);
+    }
+  }
+}
+```
+
+Several details in this sketch generalize. Clearing and rebuilding the set on each query change is simple and, because no DOM mutation is involved, cheap enough for typical article sizes; for very large documents you can debounce input and process in chunks. Case-insensitive matching via lowercasing both sides is a starting point, but production search must think about Unicode: lowercasing can change string length for some characters, accents may need normalization, and users may expect diacritic-insensitive matching. Those concerns belong to your matching logic, not the highlight layer, which is exactly the separation you want. Matches spanning multiple text nodes will not be found by this per-node scan; handling them requires concatenating text with a map back to nodes and offsets, which is more code but entirely doable, and the resulting cross-node ranges paint correctly.
+
+The active-match pattern layers on top:
+
+```js
+const active = new Highlight();
+active.priority = 2;
+CSS.highlights.set('article-search-active', active);
+// On navigation: active.clear(); active.add(currentRange);
+// currentRange.scrollIntoView() is not available on ranges,
+// so scroll using the range's bounding client rect.
+```
+
+Ranges do not have `scrollIntoView()`, but `range.getBoundingClientRect()` gives geometry you can scroll to with `window.scrollTo()` and appropriate offsets for sticky headers. This is another instance of the API's philosophy: it gives you painting and leaves navigation, interaction, and accessibility announcements to the application. A good search interface still needs a match count, keyboard shortcuts, focus management, and an `aria-live` announcement of results. The highlight API removes the DOM surgery; it does not remove the interface design.
+
+Cleanup matters too. When the search UI closes or the component unmounts, delete your registry entries. A leaked highlight keeps painting ranges in a document that may have moved on, and in a single-page application that swaps content without reloading, stale registry entries are a real source of ghost decorations. Framework wrappers around this API typically register in an effect and delete in the cleanup function, which maps neatly onto component lifecycles.
+
+## Where the API shines: use cases
+
+Search highlighting is the canonical use case, but the range of applications is broader, and surveying it clarifies when the API is the right tool.
+
+Syntax highlighting in code viewers is a natural fit. Tokenizing source code produces spans of text with categories: keywords, strings, comments, numbers. The traditional approach generates nested span markup, which for a large file means an enormous DOM. With custom highlights, the code can live in a single text node inside a `<pre>`, and each token category becomes a highlight with its own color. The DOM stays tiny, copying the code yields clean text, and re-tokenizing after an edit only updates range sets. The trade-off is that token colors are limited to the allowed properties, which for syntax highlighting is usually sufficient, since color is the main signal. Editors that need italic comments or bold keywords face the property restrictions and may still need markup or a different rendering strategy for those styles.
+
+Spell checking, grammar checking, and writing assistance are another strong fit, and indeed the `type` property's spelling-error and grammar-error values exist for this. A writing tool can underline issues with wavy decorations, update them as the user types, and never disturb the editable DOM, which is critical because mutating a `contenteditable` subtree under the user's caret is a reliable way to break selection and undo. The same logic applies to translation tools, readability analyzers, and any annotation layer over user-editable text.
+
+Collaborative editing and presence benefit from overlap freedom. Each collaborator's selection or cursor-adjacent range can be a highlight in that person's color, updated as presence messages arrive, overlapping freely with search matches and error underlines. Because highlights do not affect layout, a collaborator selecting a paragraph cannot make your document reflow, which removes a whole category of jitter that span-based presence rendering suffered from.
+
+Reading and annotation interfaces, such as highlighting passages a user has bookmarked, emphasizing defined terms, or dimming everything except the current sentence in a focus reader, all map well. So do diff viewers that tint added and removed text, log viewers that mark matched patterns, and data tools that emphasize cells' substrings. The common thread is ephemeral, overlapping, presentation-only decoration over text the application does not want to restructure.
+
+| Approach | DOM mutation | Overlapping spans | Layout impact | Interaction | Best for |
+| --- | --- | --- | --- | --- | --- |
+| Wrapper spans / `<mark>` | Yes, splits text nodes | No, elements form a tree | Possible reflow | Native events, semantics | Permanent, semantic emphasis |
+| CSS Custom Highlight API | None | Yes, ranges overlap freely | None, paint-only properties | None built in; DIY hit testing | Search, errors, presence, annotation |
+| Absolutely positioned overlays | Adds overlay nodes | Yes | None if positioned carefully | Custom | Boxes around regions, not text flow |
+| Canvas rendering | Replaces text entirely | Yes | Full custom layout | Fully custom | Editors that own rendering end to end |
+
+## Performance characteristics
+
+The performance story follows from the paint-only guarantee. Adding or removing highlights does not invalidate layout, because no allowed property can change geometry. The browser needs to repaint the affected text, which is the same kind of work it does for selection changes, and modern engines are heavily optimized for exactly that. For documents with thousands of ranges, this is dramatically cheaper than inserting and removing thousands of span elements, each of which can trigger style recalculation and layout for its subtree.
+
+That said, ranges are not free. Each range is an object the browser must track, and live ranges must be updated when the document mutates. An application that creates a highlight range for every character of a huge document, or that keeps tens of thousands of ranges registered while the user edits heavily, will feel the bookkeeping cost. Static ranges avoid mutation tracking but must be recomputed by the application. Sensible engineering applies: highlight what is visible or relevant, virtualize enormous documents, debounce recomputation during typing, and clear highlights that are no longer needed. The API removes the layout cliff; it does not repeal the cost of maintaining large data structures.
+
+There is also a memory dimension in syntax highlighting scenarios. One highlight per token category with a range per token means range count scales with token count. For a file of a few thousand lines this is generally workable, and it compares favorably with an equivalent span-per-token DOM, which carries far more overhead per node. For truly massive files, virtualization, rendering only the visible region's text and highlights, remains the answer, just as it is with markup-based highlighting.
+
+## Accessibility considerations
+
+Highlights are visual decoration, and decoration alone does not communicate meaning to assistive technology. A screen reader user does not perceive your yellow background. If the highlight conveys information, such as "this is a spelling error" or "this matched your search," that information needs a non-visual channel: an accessible list of results, `aria-live` announcements, proper semantics in the underlying markup, or the highlight `type` where supported. The specification's `type` property is a step toward exposing highlight semantics, but support and exposure through accessibility APIs have been evolving, so it should be treated as an enhancement rather than the sole channel.
+
+Color contrast deserves the same care as any text styling. Highlighted text must remain readable: a pale yellow background behind dark text is a classic for a reason, while saturated backgrounds with low-contrast foregrounds fail users with low vision. Because the highlight rule can set both `color` and `background-color`, set them as a pair and test the combination, including in dark mode and forced-colors mode. Users who rely on forced colors may have backgrounds overridden entirely, so conveying state through underline style in addition to color, where appropriate, makes the interface more robust. Finally, never encode meaning in highlight color alone; pair color with position in a results list, an icon, a label, or text that explains the state.
+
+## Browser support and graceful degradation
+
+The CSS Custom Highlight API shipped in Chromium-based browsers in version 105, arrived in Safari in version 17.2, and reached Firefox in 2025, which makes it broadly available across modern browsers. As with any platform feature, the right posture is feature detection rather than browser sniffing: check that `CSS.highlights` exists and that the `Highlight` constructor is available before using them.
+
+```js
+const supportsHighlights =
+  typeof CSS !== 'undefined' &&
+  'highlights' in CSS &&
+  typeof Highlight !== 'undefined';
+```
+
+When support is absent, the graceful degradation depends on how essential the highlight is. For a search feature, a fallback that wraps matches in `<mark>` elements preserves functionality at the cost of DOM mutation, and is reasonable if the content is static and framework-managed conflicts can be avoided. For purely decorative emphasis, skipping the highlight entirely may be acceptable. For an editor, the fallback decision is more consequential, because the whole architecture may assume non-mutating decoration. The important thing is to decide deliberately, test the fallback path, and avoid a situation where an unsupported browser throws an exception and takes the feature, or the page, down with it. Guarding registry access behind the feature check and keeping the rest of the logic, such as match counting and navigation, independent of the painting layer makes degradation clean.
+
+Server-side rendering deserves a mention. Highlights are a client-side runtime layer; there is nothing to render on the server and no hydration mismatch to worry about, because the server HTML simply contains the plain text. After hydration, the client registers highlights as needed. This is a quiet but real advantage over span-based highlighting in SSR applications, where server and client must agree on the wrapped markup or risk hydration errors.
+
+## Pitfalls and hard-won lessons
+
+Several recurring mistakes are worth cataloguing. The first is name collisions in the global registry, already mentioned: prefix your highlight names with your application or component name. The second is forgetting cleanup in single-page applications, leaving ghost highlights painting over new content that happens to share nodes or positions. The third is expecting layout-affecting styles to work and being confused when `font-weight: bold` or `border-radius` inside `::highlight()` does nothing; the declaration is invalid for the pseudo-element and is dropped silently, so the failure mode is absence, not an error message.
+
+A fourth pitfall is range boundary confusion, especially mixing element offsets and text offsets, which produces highlights that cover one character too many or too few, or that swallow an adjacent element. When a highlight looks off by one, inspect the boundary containers and offsets before blaming the painting. A fifth is assuming highlights are interactive: they are not, and click handling must be implemented with caret position APIs and range containment checks. A sixth is contrast and theming neglect, where a highlight designed on a light background becomes unreadable in dark mode because the rule was never revisited. A seventh is over-highlighting: painting every occurrence of a common word in a huge document can be visually overwhelming and computationally wasteful; cap, paginate, or summarize when match counts explode.
+
+There is also a subtle interaction with text that is transformed or generated. Ranges refer to DOM text, so text produced by CSS `text-transform` is painted according to the transformed rendering while offsets still count the underlying characters, which is consistent but can surprise developers measuring widths. Generated content from `::before` and `::after` is not part of the DOM text and cannot be included in a range. Shadow DOM boundaries also matter: ranges and highlights operate within a tree scope, and highlighting text inside a component's shadow root requires cooperation from that component. None of these are flaws; they are consequences of highlights being ranges over the document, and knowing them prevents misdiagnosis.
+
+## How it relates to neighboring platform features
+
+It helps to place the API among its relatives. The Selection API and `::selection` handle the user's own highlight; custom highlights generalize the painting without touching selection state, which is why search features no longer need to hijack the user's selection to show matches, a hack that used to destroy whatever the user had selected. The `<mark>` element remains the right choice for semantic, persistent highlighting that should be part of the document, exposed to assistive technology, and preserved when the content is copied or saved. The Highlight API is for the ephemeral layer. The two compose: a document can contain `<mark>` elements for authored emphasis and custom highlights for transient search state at the same time.
+
+Text decoration, forced-colors adjustments, and the cascade all apply as described. The API also pairs well with `contenteditable` and newer editing primitives, precisely because it does not disturb the editable tree. And for frameworks, the imperative registry model wraps cleanly: a component owns a highlight name, registers on mount, updates ranges when its inputs change, and deletes on unmount. Several editor and search libraries have adopted exactly this pattern internally, which is a good sign for the API's ergonomics.
+
+Looking ahead, the platform conversation around highlights includes richer semantics, better exposure to assistive technology, and possibly more styling capability, always constrained by the no-layout guarantee that makes the feature safe. Even without further evolution, the current API covers the core need that developers spent years working around with span surgery.
+
+## Frequently asked questions
+
+### Does the CSS Custom Highlight API modify the DOM?
+
+No. Highlights are registered in the `CSS.highlights` registry and painted by the browser over existing text ranges. No elements are inserted, no text nodes are split, and removing a highlight restores the exact original appearance. This makes the API safe to use with framework-rendered content and editable regions.
+
+### Which CSS properties can I use inside ::highlight()?
+
+Only paint-level properties: `color`, `background-color`, `text-decoration` and its longhands, `text-shadow`, and text-stroke properties where supported. Layout-affecting properties such as `font-size`, `padding`, `border`, or `display` are ignored. The restriction guarantees that highlighting never causes the text to reflow.
+
+### Can highlights overlap, and how is the result decided?
+
+Yes, ranges can overlap freely, including partial overlaps that HTML elements cannot represent. Each `Highlight` has a `priority`; higher-priority highlights paint on top, winning for properties both set, while properties set by only one highlight still apply. Equal priorities fall back to registration order, so explicit priorities are recommended.
+
+### Can users click on a highlight or hover over it?
+
+Not directly. Highlights are a painting layer with no events or hover state. To implement interaction, listen for pointer events on the container, convert the pointer position to a caret position or range, and test which of your highlight ranges contain that point. Navigation, popovers, and announcements are the application's responsibility.
+
+### When should I use the mark element instead of a custom highlight?
+
+Use `<mark>` when the highlighting is part of the document's meaning and should persist, be exposed semantically, and survive copying or saving. Use the Custom Highlight API when decoration is ephemeral, overlapping, frequently updated, or applied over content you must not restructure, such as search matches, spelling errors, or collaborator presence.
+
+## Conclusion
+
+The CSS Custom Highlight API solves a problem that web developers worked around for years with fragile DOM surgery. By separating the question of *what* is highlighted, expressed as ranges grouped into named `Highlight` objects in the `CSS.highlights` registry, from the question of *how* it looks, expressed in a `::highlight()` rule, it gives text decoration the same clean architecture the rest of the web platform enjoys. Overlaps are handled by priority, layout is protected by a deliberately short property list, and cleanup is a single registry deletion. Search interfaces, writing tools, code viewers, and collaborative editors all become simpler and faster when highlighting stops being a mutation and becomes a layer of paint. That philosophy, solving a recurring developer problem with a small, composable platform primitive, is the same spirit behind the free browser-based utilities that Ayman AL Aziz publishes through MeridianParagon: focused tools that do one job well, right in the browser, without ceremony. Whether you are painting search matches over an article or formatting code for display, the best tool is the one that leaves your document exactly as it found it.
+
+## Free tools to try
+
+These free tools pair nicely with the CSS and markup work in this article:
+
+- [CSS Grid & Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — build grid and flexbox layouts visually and copy the CSS.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — design layered box shadows with a live preview.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — create linear and radial CSS gradients with custom color stops.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — shrink HTML by removing unnecessary whitespace and comments.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — compress stylesheets for faster page loads.

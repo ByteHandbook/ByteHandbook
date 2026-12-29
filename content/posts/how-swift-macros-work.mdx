@@ -1,0 +1,292 @@
+import { Callout } from '@/components/Callout';
+
+## Code that writes code, inside the compiler
+
+Every experienced programmer eventually meets a pattern that is too repetitive to write by hand and too structured to leave to copy and paste. In Swift, that moment arrives in many familiar forms. You define a struct and then write the same memberwise initializer the compiler almost gave you. You conform a type to a protocol by forwarding every method to a wrapped value. You register a set of routes, tests, or database columns by listing the same names three times in three slightly different shapes. You add logging, validation, or observation boilerplate to property after property, each copy identical except for the name it mentions. None of this code is intellectually difficult. All of it is error-prone, because a human maintaining five copies of the same idea will eventually update four of them.
+
+Before Swift 5.9, released in 2023, the language offered only partial answers to this problem. Property wrappers and result builders covered specific, compiler-blessed patterns. Code generation tools such as Sourcery, SwiftGen, and GyB templates ran outside the build, producing files that had to be checked in, regenerated, and kept in sync. Reflection through Mirror could inspect types at runtime, but at a performance and type-safety cost, and it could not generate new declarations at all. What Swift lacked was a general, type-safe, compiler-integrated way to say: here is a transformation, apply it to this piece of syntax, and show me the result as if I had written it myself.
+
+Swift macros are that mechanism. Introduced with Swift 5.9 and built on the open-source SwiftSyntax library, macros let you write ordinary Swift code that runs during compilation, receives the syntax tree of the code it is attached to, and returns new syntax that the compiler inserts into your program. The generated code is then type-checked, optimized, and debugged like any other code. Macros power some of the most visible features in modern Swift development, including the Observation framework's `@Observable`, SwiftData's `@Model`, and Swift Testing's `@Test` and `#expect`. Understanding how they work, what kinds exist, how expansion proceeds, and where their limits lie is now part of understanding the language itself.
+
+![Editorial illustration of a glowing Swift macro blueprint expanding into generated source code, with an abstract syntax tree unfolding into code blocks and a subtle orange swift motif](/images/how-swift-macros-work.jpg)
+
+## What a macro actually is
+
+A macro is a compile-time transformation from syntax to syntax. That short definition contains several ideas worth separating, because each one distinguishes Swift macros from superficially similar features in other languages.
+
+First, a macro operates on syntax, not on text and not on runtime values. When you write `@Observable class Counter { var count = 0 }`, the macro does not receive the string `"class Counter"` and it does not receive a live `Counter` object. It receives a structured syntax tree: a class declaration node with a name token, a member block containing a variable declaration, and so on, with every token, keyword, and piece of punctuation represented as a typed node. The macro inspects that tree using SwiftSyntax APIs, builds new nodes, and hands them back. Because both input and output are syntax trees, the result is guaranteed to be grammatically well-formed Swift, and the compiler can report errors with precise source locations instead of pointing into generated text.
+
+Second, a macro runs at compile time, in a separate process, before type checking of the expanded code. This timing matters. The macro implementation is compiled ahead of time into a compiler plugin executable. During your build, the compiler launches that plugin, sends it the syntax it needs over a pipe, and receives expanded syntax in return. The macro code itself never becomes part of your shipped binary, cannot touch your app's runtime state, and cannot perform arbitrary side effects on your machine, because plugins run in a sandbox with no file or network access. A macro is a pure function from syntax to syntax, and that purity is what makes builds reproducible and expansions cacheable.
+
+Third, the expansion becomes part of your program in every way that matters. Expanded declarations participate in type checking, overload resolution, access control, and optimization. If a macro generates a method with a type error, you get a compiler diagnostic. If it generates efficient code, you get efficient code, with no runtime dispatch penalty for having used a macro. And because the compiler records the relationship between macro invocation and expansion, tools such as Xcode can show you the generated code, let you step through it in the debugger, and jump from a diagnostic in expanded code back to the invocation that produced it.
+
+<Callout title="The one-sentence version" tone="green">
+A Swift macro is sandboxed Swift code that runs inside the compiler, receives the syntax tree it is attached to, and returns new syntax that is inserted into your program and type-checked as if you had written it by hand.
+</Callout>
+
+## Why Swift waited so long
+
+Macros have a long and sometimes cautionary history. C preprocessor macros are textual substitution, famous for evaluating arguments twice, ignoring scope, and producing errors that mention code nobody wrote. Lisp macros are far more principled, operating on the language's own data structures, but they lean on Lisp's uniform syntax in a way that does not transfer to a language with Swift's rich grammar. Rust's procedural macros, which run Rust code over token streams at compile time, are the closest modern relative to Swift's design, and Swift's designers studied them carefully.
+
+The Swift team set a high bar. A macro system for Swift had to be type-safe in its API, so that writing a macro felt like writing Swift rather than manipulating strings. It had to preserve source fidelity, including comments and formatting where possible, because SwiftSyntax is a full-fidelity tree that can reproduce the original source exactly. It had to be hygienic enough that generated names would not accidentally collide with user names, or at least provide tools to avoid collisions. It had to be safe to run during builds of untrusted code, which meant sandboxing. And it had to integrate with the compiler's diagnostic engine so that errors inside expansions were understandable. Meeting all of those constraints took years, and it required SwiftSyntax, originally built for tooling such as formatters and linters, to mature into a stable foundation. The result, proposed in a series of Swift Evolution proposals in the SE-0382 to SE-0397 range and related proposals, is a system that is deliberately more constrained than Lisp or Rust macros in some ways and considerably more structured in others.
+
+## The two families: freestanding and attached
+
+Swift macros come in two families, distinguished by how they are invoked and what they can see.
+
+Freestanding macros are invoked like function calls, with a `#` prefix, and expand to an expression or a declaration in place. `#stringify(x + y)` might expand to a tuple containing the value and its source text. `#URL("https://example.com")` can validate a URL literal at compile time and expand to a force-unwrapped initializer, turning a runtime crash risk into a compile-time error. Freestanding expression macros replace the invocation with an expression; freestanding declaration macros, invoked at the top level or inside a type, expand to one or more declarations.
+
+Attached macros are invoked with an `@` prefix on a declaration and generate code related to that declaration. They are the workhorses behind `@Observable`, `@Model`, and most code-generation use cases, because they can see the declaration they decorate: its name, its members, its attributes, its inheritance clause. Attached macros come in several roles, and a single macro can play more than one role at once. The role determines what the macro is allowed to generate and where the generated code lands.
+
+| Macro kind | Invocation | What it receives | What it can generate |
+| --- | --- | --- | --- |
+| Freestanding expression | `#name(...)` | The macro's arguments as syntax | A single expression replacing the call |
+| Freestanding declaration | `#name(...)` at declaration level | The macro's arguments as syntax | One or more declarations |
+| Attached peer | `@name` on a declaration | The decorated declaration | Sibling declarations next to it |
+| Attached member | `@name` on a type or extension | The decorated type declaration | New members inside the type |
+| Attached member attribute | `@name` on a type | The decorated type declaration | Attributes added to existing members |
+| Attached accessor | `@name` on a property | The decorated property | Getters, setters, and other accessors |
+| Attached extension | `@name` on a type | The decorated type declaration | Extensions, often adding conformances |
+| Attached body | `@name` on a function or closure | The decorated declaration | A replacement or wrapped body |
+| Attached preamble | `@name` on a function | The decorated declaration | Statements inserted before the body |
+
+The role system is more than bureaucracy. It tells the compiler exactly how to splice the expansion into the program, and it tells readers of the code what kind of change to expect. When you see an accessor macro on a property, you know the property's storage behavior is being transformed, which is how Observation rewrites stored properties into computed ones backed by registrar calls. When you see an extension macro, you know conformances may appear that are not visible in the type's own declaration, which is how many serialization and persistence macros add protocol conformances. Constraining each macro to declared roles also keeps expansion predictable: a peer macro cannot secretly rewrite the body of the function it decorates, and an accessor macro cannot add unrelated types to your module.
+
+### A first example: stringify
+
+The canonical first macro is `#stringify`, which takes an expression and produces a pair of its value and its source text. Its declaration in a client module looks like an ordinary function declaration with a special attribute:
+
+```swift
+@freestanding(expression)
+public macro stringify<T>(_ value: T) -> (T, String) =
+    #externalMacro(module: "MyMacros", type: "StringifyMacro")
+```
+
+Three things are happening here. The `@freestanding(expression)` attribute declares the macro's role. The signature, `stringify<T>(_ value: T) -> (T, String)`, declares how it is called and what type the expansion must have, so the compiler can type-check call sites and expansions against it. And `#externalMacro(module:type:)` points to the implementation, a type in a separate macro target. When client code writes `#stringify(a + b)`, the compiler checks the argument against the signature, asks the plugin to expand it, and substitutes the result, which the implementation builds as `(a + b, "a + b")`.
+
+The implementation lives in a macro target, a special Swift package target type that builds a compiler plugin executable rather than a library. It depends on SwiftSyntax and the macro support libraries, and it defines a type conforming to a protocol matching the macro's role:
+
+```swift
+import SwiftSyntax
+import SwiftSyntaxMacros
+
+public struct StringifyMacro: ExpressionMacro {
+    public static func expansion(
+        of node: some FreestandingMacroExpansionSyntax,
+        in context: some MacroExpansionContext
+    ) throws -> ExprSyntax {
+        guard let argument = node.arguments.first?.expression else {
+            throw MacroError.noArgument
+        }
+        return "(\(argument), \(literal: argument.description))"
+    }
+}
+```
+
+Even this tiny example shows the flavor of macro implementation. The input is a syntax node. The output is built with string interpolation into a syntax literal, where `\(argument)` splices an existing subtree and `\(literal:)` safely embeds a string as a literal. The compiler then parses that construction into a proper tree. Writing macros this way, mixing programmatic tree inspection with quasi-quoted syntax construction, is the everyday experience of macro authors, and it is far more pleasant than concatenating strings.
+
+## How expansion actually proceeds
+
+It helps to trace a build step by step, because several otherwise mysterious behaviors, such as why macros cannot see type information and why build times can grow, follow directly from the pipeline.
+
+### Step one: the plugin is built
+
+Macro implementations are compiled for the build machine, not for your app's target platform. In a Swift package, a `.macro` target depends on SwiftSyntax, SwiftSyntaxMacros, and SwiftCompilerPlugin, and its product is an executable that the compiler will launch. Because the plugin must run on the machine doing the compiling, cross-compiling an app for a phone still builds macros for the host. This is also why macro targets cannot import your app's code or platform frameworks in any useful way: they are host tools, closer in spirit to a linter than to a library.
+
+### Step two: the compiler finds invocations
+
+As the compiler parses your source files, it builds syntax trees and notes macro invocations: freestanding `#` calls and `@` attributes that resolve to macro declarations. Resolving an attribute to a macro requires knowing which macro it refers to, which is why macro declarations are ordinary declarations in a module you import. If you write `@Observable` without importing Observation, the compiler cannot find the macro, and you get an error before expansion ever begins.
+
+### Step three: syntax goes to the plugin
+
+For each invocation, the compiler serializes the relevant syntax, the invocation node, the decorated declaration for attached macros, and contextual information such as the lexical scope's declarations where the role permits it, and sends it to the plugin process. The plugin's `expansion` method runs, inspecting the tree with SwiftSyntax APIs. It may throw an error or emit diagnostics through the expansion context, which the compiler presents to you at the invocation site. It returns new syntax nodes, which are serialized back to the compiler.
+
+Crucially, the plugin receives syntax only. It does not receive type information. A macro cannot ask what type an expression has, whether a type conforms to a protocol, or what members a superclass declares, because expansion happens before semantic analysis, and indeed the expanded code is an input to semantic analysis. This is the single most important limitation to internalize. Macros reason about the shape of code as written: names, structure, attributes, literal values. They cannot reason about meaning. If a user writes a type alias, the macro sees the alias name, not the underlying type. If a property's type is inferred, the macro sees no type annotation at all. Well-designed macros embrace this constraint and generate code that lets the type checker do the semantic work, rather than trying to outguess it.
+
+### Step four: expansion is spliced and type-checked
+
+The compiler inserts the returned syntax at the location the macro's role dictates, records the expansion in its source-location mapping, and continues. Expansions can themselves contain macro invocations, which are expanded recursively. Once expansion settles, the full program, original code plus all expansions, goes through name lookup, type checking, and the rest of compilation. Diagnostics in expanded code are mapped back so that Xcode can show both the error and the macro invocation responsible, and the "Expand Macro" editor command displays the generated code inline, which is the fastest way to understand what any macro actually did to your program.
+
+### Step five: caching and incrementality
+
+Because macros are pure functions of their input syntax, the compiler can cache expansions and reuse them when inputs have not changed. In practice, macro-heavy builds still cost time: plugins must be built, launched, and fed syntax, and SwiftSyntax itself is a large dependency. This is why the Swift ecosystem has worked hard on prebuilt macro plugins and why library authors are encouraged to keep macro implementations lean. A macro that is slow to expand will be felt in every build of every client, so performance is part of macro design, not an afterthought.
+
+## Attached macros in depth: the Observable pattern
+
+To see attached macros doing real work, consider what `@Observable` must accomplish. The Observation framework lets SwiftUI and other clients track which properties a view reads and re-render only when those properties change. For that to work, every stored property of an observable class must notify a registrar when it is accessed and when it is about to change. Writing that by hand for every property would be unbearable. The macro does it in three coordinated moves.
+
+First, as a member macro, it adds storage and machinery to the class: a registrar instance and access methods that wrap the framework's tracking calls. Second, as a member-attribute macro, it attaches an accessor macro, `@ObservationTracked`, to each stored property. Third, that accessor macro rewrites each property, turning the stored property into a computed property whose getter registers access and whose setter registers mutation, backed by a hidden stored property with an underscore-prefixed name. A simplified sketch of the transformation looks like this:
+
+```swift
+// What you write
+@Observable
+class Counter {
+    var count = 0
+}
+
+// Roughly what the compiler sees after expansion
+class Counter {
+    private let _$observationRegistrar = ObservationRegistrar()
+
+    var count: Int {
+        get {
+            access(keyPath: \.count)
+            return _count
+        }
+        set {
+            withMutation(keyPath: \.count) {
+                _count = newValue
+            }
+        }
+    }
+    private var _count = 0
+}
+```
+
+The real expansion is more elaborate, handling key paths, isolation, and the `Observable` protocol conformance added by an extension macro, but the shape is the same. Notice how the roles compose: member, member-attribute, accessor, and extension macros cooperate to transform a plain class into a tracked one, and the user writes none of the machinery. Notice also what the macro does not need: it never asks what type `count` is in any semantic sense. It copies the property's syntax, renames the storage, and wraps access. Syntax-level transformation is exactly powerful enough for the job.
+
+This pattern, one macro attaching another, is common in serious macro designs. It lets a single user-facing attribute orchestrate a whole transformation while each individual macro stays within a single, well-defined role. SwiftData's `@Model` works similarly, generating schema metadata, accessors, and conformances from a plain class declaration. Swift Testing's `@Test` is a peer macro that generates registration code beside your test function, while `#expect` is a freestanding expression macro that captures the source text of a condition so failures can show the exact expression that was false, something no ordinary function could do, because a function receives only the evaluated Boolean and loses the spelling entirely.
+
+## Writing your own macro, end to end
+
+Suppose your team defines many small value types that need a stable string identifier derived from their type name and a memberwise description for logging. A member macro could generate both. The work splits across three targets in a Swift package: the macro implementation target, a library target that declares the macro and re-exports it to clients, and optionally a test target using SwiftSyntaxMacrosTestSupport to assert expansions.
+
+The declaration, in the library target, states the role and signature:
+
+```swift
+@attached(member, names: named(identifier), named(logDescription))
+public macro Identified() =
+    #externalMacro(module: "MyMacros", type: "IdentifiedMacro")
+```
+
+The `names:` argument deserves attention. Attached macros must declare the names they will introduce, either specifically, as here, or with broader categories such as `arbitrary` or `named` patterns for macros whose generated names depend on the input. This declaration lets the compiler know, before expansion, which names the macro will provide, so that other code referring to `identifier` can be resolved and so that two macros do not silently fight over the same name. It is a small piece of ceremony that buys a great deal of predictability in name lookup.
+
+The implementation conforms to `MemberMacro` and returns an array of declarations:
+
+```swift
+import SwiftSyntax
+import SwiftSyntaxMacros
+
+public struct IdentifiedMacro: MemberMacro {
+    public static func expansion(
+        of node: AttributeSyntax,
+        providingMembersOf declaration: some DeclGroupSyntax,
+        in context: some MacroExpansionContext
+    ) throws -> [DeclSyntax] {
+        let typeName = declaration.asProtocol(NamedDeclSyntax.self)?.name.text ?? "Unknown"
+        return [
+            """
+            public var identifier: String { "\(raw: typeName)" }
+            """,
+            """
+            public var logDescription: String { "\\(identifier)" }
+            """
+        ]
+    }
+}
+```
+
+Finally, the plugin's entry point registers every macro type the module provides:
+
+```swift
+import SwiftCompilerPlugin
+import SwiftSyntaxMacros
+
+@main
+struct MyPlugin: CompilerPlugin {
+    let providingMacros: [Macro.Type] = [
+        IdentifiedMacro.self,
+        StringifyMacro.self,
+    ]
+}
+```
+
+With that in place, a client writes `@Identified struct Session {}` and gains the two generated members. Testing is done by asserting on expansion text: the test support library expands a source snippet and compares it with the expected output, including expected diagnostics for misuse. That test style, golden-file expansion tests, is the standard way to develop macros, because the entire behavior of a macro is visible in its expansion.
+
+## Hygiene, names, and not stepping on the user
+
+Any code generation system must answer an uncomfortable question: what happens when generated names collide with names the user already wrote? If a macro generates a helper called `storage` and the user's type already has a `storage` property, the program breaks in a way that feels like the macro's fault, because it is.
+
+Swift macros address this in layers. The `names:` declaration described above makes introduced names explicit and checkable. For truly private helpers, the expansion context provides `makeUniqueName`, which vends a name guaranteed not to collide with anything in scope, producing identifiers like `__macro_local_...` that user code cannot spell. Well-behaved macros use unique names for all internal machinery and reserve predictable names only for the API they intentionally provide. Observation's underscore-prefixed backing storage follows this discipline, as do SwiftData's generated properties.
+
+There is a related discipline around referencing types and functions from generated code. If a macro expands to a call to `Foundation.Date()`, it should spell the name in a fully qualified way, because the user's file might have its own `Date` type shadowing the framework's. Macro authors learn to qualify every external reference, to avoid assuming particular imports, and to generate code that compiles in the widest possible range of client contexts. The expansion happens inside the user's module, with the user's imports and shadowing, and the macro must be a polite guest there.
+
+## Diagnostics: failing helpfully
+
+Because macros see syntax before the type checker does, they are often the first to know that something is wrong: an attribute applied to the wrong kind of declaration, a missing argument, a property shape the macro cannot handle. The expansion context lets a macro emit diagnostics with severity, message, and source location, and even attach fix-its that Xcode offers as one-click corrections. A macro that throws a bare error produces a generic failure at the invocation site; a macro that emits a precise diagnostic, pointing at the offending token and explaining the expected shape, feels like part of the language. The best macro libraries invest heavily here, because for many users the diagnostic is the documentation they actually read.
+
+Diagnostics also flow in the other direction. When expanded code fails to type-check, the compiler maps the error back through the expansion, and Xcode presents it with a note identifying the macro responsible. This is a profound improvement over external code generators, whose output files produced errors in code the user was told not to edit. With macros, there is no generated file to be afraid of; there is only your code, an expansion you can inspect, and an error that names its origin.
+
+## Macros versus the alternatives
+
+It is worth placing macros against the other tools in Swift's toolbox, because choosing the right one is a design decision with long consequences.
+
+Property wrappers transform a single property's storage and access, with runtime behavior and a backing value. They remain the right tool when the transformation is genuinely about storage semantics at runtime, but they cannot add members to the enclosing type, cannot see sibling properties, and impose their wrapper type on the property's interface. Accessor macros overlap with property wrappers and are often preferable when the goal is code generation without a wrapper type in the way, as Observation demonstrates.
+
+Result builders transform a closure's statements into a builder expression, enabling declarative syntax such as SwiftUI's view bodies. They are a specialized, compiler-supported transformation with no general syntax access. Macros cannot replace them, because builders work through type checking in a way macros deliberately do not.
+
+Generics and protocols solve problems of abstraction over types and behavior. If a pattern can be expressed as a protocol with a default implementation, that is almost always better than a macro, because it is visible, debuggable, and composable in ways generated code is not. Macros earn their keep precisely where protocols cannot reach: when the generated code must mention the specific members of a specific type, when conformance requires per-property boilerplate, or when the source text itself is data, as with `#expect` and `#stringify`.
+
+External code generators still have a place for very large-scale generation, for inputs that are not Swift syntax at all, such as schemas and interface definitions, and for generating whole files that a team wants to review as artifacts. But for transformations anchored to a declaration in Swift source, macros win on integration: no build phases to configure, no generated files to check in, no drift between input and output.
+
+| Approach | Runs when | Sees | Best for |
+| --- | --- | --- | --- |
+| Macro | Compile time, in the compiler | Syntax tree of the invocation and decorated declaration | Per-declaration boilerplate, source-aware expressions |
+| Property wrapper | Runtime, as a wrapper type | One property's storage | Reusable storage and access semantics |
+| Result builder | Compile time, via type checking | Statements in a closure | Declarative DSL syntax |
+| Protocol extension | Compile time, via generics | Abstract requirements | Shared behavior over many types |
+| External generator | Build time, outside the compiler | Files, schemas, whole modules | Large or non-Swift inputs |
+
+## Limitations and sharp edges
+
+Macros are powerful, and their limits are as important to understand as their capabilities.
+
+The absence of type information is the deepest limit. A macro cannot know that a property's type is an `Int` if the type is inferred from a literal in a way that requires semantic analysis, cannot enumerate the members of a superclass, cannot tell whether a type conforms to a protocol, and cannot resolve an identifier to its declaration. Designs that need semantic knowledge must either restrict themselves to what is spelled in the source, asking users to annotate types explicitly, or generate code that defers decisions to the type checker through generics and overloads. Many macro bugs trace back to an author assuming semantic knowledge the system never promised.
+
+Expansion is also local. An attached macro sees its declaration and, depending on role, some lexical context, but it does not see the whole module, cannot search other files for related declarations, and cannot coordinate across invocations. Two macros on the same type expand independently, each ignorant of the other's output, which is why the `names:` declaration and unique-name facilities exist. If a design requires global knowledge, such as a registry of every type in the program, a macro alone cannot build it; the usual pattern is for each macro invocation to generate a registration declaration and for a runtime or linker mechanism to collect them.
+
+Build performance and dependency weight are practical concerns. SwiftSyntax is a large library, macro targets compile slowly, and every client pays that cost. The ecosystem has responded with prebuilt plugins distributed as binaries, but a team adding its first macro should expect a noticeable build-time conversation. Debugging macro implementations themselves, as opposed to debugging expansions, means attaching to a compiler plugin process, which is doable but less smooth than debugging ordinary code. Expansion tests mitigate this by making most behavior observable without a debugger.
+
+Finally, macros affect readability in both directions. A good macro removes noise and lets the essential declaration stand alone; `@Observable class Counter` is clearer than pages of registrar boilerplate. A bad macro hides behavior that readers need to see, invents a private dialect, and makes the program's actual declarations undiscoverable by search. The Swift community's emerging etiquette is conservative: use macros for boilerplate that is mechanical and predictable, name them so their effect is guessable, document the expansion, and always keep the Expand Macro view as the ground truth. A macro should feel like a well-named function for declarations, not like a trapdoor.
+
+## Where macros are heading
+
+The macro system continues to evolve. Body and preamble macros, which let an attribute wrap or prefix a function's implementation, extend attached macros into territory previously reserved for compiler features, enabling patterns such as automatic logging, tracing, and transaction wrapping without manual edits to every function. Work on macro visibility and access levels refines how generated declarations interact with `public` and `private`. The SwiftSyntax library itself keeps gaining conveniences that make implementations shorter and more robust.
+
+The larger trend is that features which once required compiler changes are increasingly delivered as macros in libraries. Observation, SwiftData, and Swift Testing all shipped as frameworks built on macros rather than as language changes, which means they can evolve on framework schedules and even be back-deployed. That is the deepest significance of the system: it moves a whole class of language-like features out of the compiler and into libraries that anyone can write. The boilerplate that used to require either manual repetition or a compiler team's attention can now be captured once, in a macro, and reused everywhere with full tooling support.
+
+## Frequently asked questions
+
+### What is the difference between a freestanding macro and an attached macro?
+
+A freestanding macro is invoked with a `#` prefix, like a function call, and expands in place to an expression or to declarations. An attached macro is invoked with an `@` prefix on a declaration and generates code related to that declaration, such as new members, accessors, peer declarations, or extensions. Freestanding macros suit source-aware expressions such as `#expect` and `#stringify`; attached macros suit transforming types and properties, as `@Observable` and `@Model` do.
+
+### Can a Swift macro see the types of the code it transforms?
+
+No. Macros run during compilation, before type checking, and receive only syntax trees. A macro can see names, structure, attributes, and literal spellings exactly as written, but it cannot ask what type an expression has, whether a type conforms to a protocol, or what members a superclass declares. Good macro design works with what is spelled in the source and generates code that lets the type checker make semantic decisions.
+
+### Do macros add runtime cost to my app?
+
+The macro implementation itself never ships in your binary; it runs only inside the compiler. The expanded code is ordinary Swift that is type-checked and optimized like handwritten code, so any runtime cost is exactly the cost of the generated code, no more and no less. A macro that generates a stored property and two computed accessors costs what that code would cost if you had typed it yourself.
+
+### How do I see what a macro generated?
+
+In Xcode, place the cursor on a macro invocation and use the Expand Macro command, or click the expansion indicator in the editor gutter. The generated code appears inline, read-only, with its relationship to the invocation preserved. You can also step into expanded code in the debugger, and diagnostics in expansions point back to the macro that produced them.
+
+### When should I write a macro instead of using a protocol or property wrapper?
+
+Reach for a protocol with default implementations first, since it is the most visible and composable tool. Use a property wrapper when the transformation is about reusable runtime storage semantics for a single property. Write a macro when the boilerplate must mention the specific members of a specific type, when conformance requires per-property generated code, when the source text itself matters, or when no combination of generics and wrappers can express the pattern without repetition.
+
+## Conclusion
+
+Swift macros close a long-standing gap in the language by making code generation a first-class, type-safe, compiler-integrated activity. A macro is sandboxed Swift code that receives syntax, returns syntax, and lets the compiler type-check the result as if it were handwritten. Freestanding macros capture source-aware expressions; attached macros, through their peer, member, accessor, extension, and other roles, transform declarations in disciplined ways that power Observation, SwiftData, and Swift Testing. The system's limits are real and instructive: no type information, local vision, build-time cost, and a responsibility to keep generated behavior predictable and inspectable. Within those limits, macros remove exactly the kind of mechanical repetition that breeds bugs, and they move language-like features from the compiler into libraries anyone can write. It is a philosophy that Ayman AL Aziz and MeridianParagon share at a different scale: capture a repetitive, error-prone task once, in a tool that does it correctly every time, and let people spend their attention on the parts of the problem that actually require thought.
+
+## Free tools to try
+
+These free tools pair nicely with writing, formatting, and checking the code that macros generate:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy generated or handwritten code into clean, readable source.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model code for Swift and other languages.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions with live matching and explanations.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries into a consistent, readable layout.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA-256 and other hash digests from any text input.

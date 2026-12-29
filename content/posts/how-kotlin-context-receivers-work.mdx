@@ -1,0 +1,215 @@
+import { Callout } from '@/components/Callout';
+
+## The dependency you have to pass through every function
+
+Almost every nontrivial Kotlin program contains a quiet, repetitive chore: threading the same few objects through layer after layer of functions that do not really care about them. A logger is created at the top of the application, and then it is passed to the service, which passes it to the repository, which passes it to the helper that finally writes one line of output. A database transaction begins in a request handler and must be handed down through five intermediate functions so that the innermost query can run inside it. A configuration object, a coroutine scope, a metrics registry, an authenticated user, a tenant identifier: these are ambient dependencies. They are not the subject of most functions that carry them. They are the environment in which those functions run, and yet Kotlin, like most languages, has traditionally forced you to name them explicitly in every signature along the path, or to hide them somewhere worse, such as a global singleton, a service locator, or a thread-local variable.
+
+Context receivers were Kotlin's answer to that chore. Introduced as an experimental prototype in Kotlin 1.6.20, they let a function declare, in a `context(...)` clause before its name, the types it requires from its surroundings. The caller does not pass those values as ordinary arguments. Instead, the compiler looks at the call site, finds suitable values already in scope, and passes them for you. Inside the function, the members of a context receiver were available directly, almost as if the function were a member of that receiver's type. A function could therefore say "I need a `Logger` and a `Transaction` around me" and then simply call `log(...)` or `execute(...)`, while every intermediate function that also declared the same context could forward the dependency without ever mentioning it in a call.
+
+The story has an important second chapter. After several years of feedback, the Kotlin team redesigned the feature. Context parameters, previewed in Kotlin 2.2.0 in June 2025 and promoted to stable in a later release, replace context receivers. The core idea is identical: dependencies declared in a `context(...)` clause and supplied implicitly by the compiler from the caller's scope. The difference is that a context parameter has a name, like an ordinary parameter, and is not introduced as an implicit receiver inside the function body. You write `context(logger: Logger)` and then call `logger.log(...)` explicitly, rather than writing `context(Logger)` and calling `log(...)` out of thin air. That change sounds small, but it resolves the ambiguity and readability problems that kept the original design experimental for so long.
+
+This article explains how context receivers work, why they were designed the way they were, how the compiler actually resolves and passes them, where the original design ran into trouble, and how context parameters keep the benefits while fixing the flaws. Along the way we will look at the classic use cases, transactions, logging, DSL scopes, and capability-style APIs, compare the feature with extension receivers, explicit parameters, dependency injection frameworks, and Scala's `given`/`using` mechanism, and finish with practical guidance on when ambient context clarifies a design and when it merely hides a dependency that deserved to be visible.
+
+![Illustration of a central function block receiving dependency streams from surrounding context modules such as a database, a logger, a transaction ring, and configuration gears, with luminous threads passing automatically into the center](/images/how-kotlin-context-receivers-work.jpg)
+
+## The problem: ambient dependencies and the plumbing tax
+
+To appreciate the feature, it helps to name the problem precisely. Most function parameters are data: the values the function transforms. An invoice renderer takes an invoice. A parser takes a string. Those parameters belong in the signature because they define what the function is about, and different calls genuinely supply different values. Ambient dependencies are different. They are usually the same object for an entire request, an entire screen, or an entire process. They represent capabilities the code needs in order to do its work: the ability to log, to query a database inside a transaction, to read configuration, to report metrics, to know who the current user is. The functions that need these capabilities are often deep in a call tree, while the place where the capability is created, a transaction boundary, a request handler, an application entry point, is near the top.
+
+Without language support, there are four common ways to bridge that distance, and each has a cost. The first is explicit parameter threading: every function between the boundary and the use site takes the dependency as a parameter and forwards it. This is honest and type-safe, but it pollutes signatures with parameters that most functions never use directly, and adding one new ambient dependency means editing every signature on every path. The second is constructor injection: classes receive their dependencies once and store them in fields. This works well for long-lived services, and it is the foundation of frameworks such as Dagger, Hilt, and Koin, but it fits poorly for dependencies whose lifetime is a single operation, such as a transaction, a request-scoped user, or a DSL builder that exists only inside one block. You cannot inject a transaction into a repository's constructor if the transaction does not exist yet when the repository is created. The third is global state: a singleton `object Logger`, a static registry, a service locator you query on demand. This removes the plumbing and removes the honesty with it, because the dependency disappears from every signature, tests must fight over shared mutable state, and nothing in the type system tells you that a function needs a database. The fourth is thread-local or coroutine-context storage, which is invisible in signatures and fragile across dispatchers and thread hops.
+
+Context receivers, and now context parameters, are a fifth option: declare the dependency in the signature, so it is visible and type-checked, but let the compiler do the threading. The declaration lives in one place, the function that actually needs the capability, plus any intermediate functions that want to forward it. The call sites stay clean. The boundary where the capability is created is explicit, because somebody has to bring the value into scope. And because the mechanism is resolved at compile time by type, there is no runtime registry, no reflection, and no framework magic. It is, in essence, dependency injection performed by the type checker.
+
+<Callout title="The one-sentence version" tone="green">
+A context receiver lets a function declare the ambient types it needs in a `context(...)` clause; the compiler finds matching values in scope at each call site and passes them implicitly, so dependencies are visible in signatures but never threaded by hand.
+</Callout>
+
+## How the original context receivers worked
+
+The original syntax placed a `context` clause before the function declaration, listing bare types with no names:
+
+```kotlin
+interface Logger {
+    fun log(message: String)
+}
+
+interface Transaction {
+    fun execute(sql: String)
+}
+
+context(Logger, Transaction)
+fun saveUser(name: String) {
+    log("Saving $name")
+    execute("INSERT INTO users(name) VALUES ('$name')")
+}
+```
+
+Inside `saveUser`, the members of both receivers, `log` and `execute`, are callable without any qualifier, exactly as if `saveUser` were an extension function on both types at once. That is the "receiver" part of the name: each context type is introduced as an implicit receiver, in the same family as the receiver of an extension function or the receiver of a lambda with receiver, the mechanism behind Kotlin DSLs such as `buildString { append(...) }` and the HTML builder. Kotlin programmers already know how implicit receivers behave; context receivers simply allowed several of them, declared on a function rather than supplied by an extension or a lambda type.
+
+To call such a function, the caller had to have suitable values in scope as implicit receivers. The usual way was `with`:
+
+```kotlin
+fun main() {
+    val logger = ConsoleLogger()
+    val tx = beginTransaction()
+    with(logger) {
+        with(tx) {
+            saveUser("Ada")
+        }
+    }
+}
+```
+
+The `with` function introduces its argument as an implicit receiver inside the lambda, and the compiler, seeing the call to `saveUser`, checks that the required context types, `Logger` and `Transaction`, are available among the implicit receivers in scope. If they are, it passes them along. If one is missing, compilation fails with an error saying that no context argument of the required type is in scope. There is no runtime lookup and no possibility of a missing dependency slipping through to production; the call either type-checks with a complete context or it does not compile at all.
+
+The crucial behavior is transitivity. If an intermediate function declares the same context, it can call deeper functions that need it without passing anything:
+
+```kotlin
+context(Logger, Transaction)
+fun registerUser(name: String) {
+    log("Registering $name")
+    saveUser(name)   // context forwarded automatically
+}
+```
+
+Notice what is absent: no argument list carrying the logger and transaction from `registerUser` to `saveUser`, and no fields storing them. The context flows down the call tree as long as each function on the path declares it. A function that does not declare the context cannot call `saveUser`, which is exactly the safety property you want: the requirement propagates outward through signatures until it reaches a boundary where real values are provided. The dependency is therefore impossible to forget and impossible to hide. It appears in the signature of every function that needs it or forwards it, but it never appears in a call expression.
+
+Context receivers could also be declared on properties, and in the prototype, on classes, where they acted a bit like constructor requirements that the instantiation site had to satisfy. The class form did not survive the redesign; the modern guidance is to use ordinary constructor parameters for class dependencies, reserving context for functions and properties, where the ambient, operation-scoped nature of the dependency is the point.
+
+## What the compiler actually does
+
+Under the hood, there is no exotic runtime machinery. A function with context receivers, or context parameters, compiles to a function with additional parameters. On the JVM, `saveUser` above becomes a method that takes a `Logger`, a `Transaction`, and a `String`, in some order determined by the compiler. The implicitness exists only in the source language and in the metadata the Kotlin compiler writes into the compiled output, which records which parameters are context parameters so that other Kotlin code calling the function knows to supply them from scope. Java callers, who have no notion of context, simply see and pass the extra parameters explicitly, which is a nice interoperability property: the feature is a compile-time convenience layered over an ordinary calling convention, not a new runtime protocol.
+
+Resolution at a call site is by type. When the compiler encounters a call to a function requiring context, it searches the scopes enclosing the call, from the innermost outward, for values that can serve: the context parameters of the enclosing function, and implicit receivers introduced by `with`, by lambdas with receivers, by extension functions, or by being inside a class. A candidate matches if its type is the required type or a subtype of it. The nearest suitable candidate wins, which means an inner scope can deliberately shadow an outer context, for example by wrapping a block in `with(testLogger)` to redirect logging for that block. If two equally near candidates of the same type are in scope, the call is ambiguous and the compiler reports an error rather than guessing. This type-based, scope-based resolution is what makes the feature feel like lexical scoping for capabilities: the context a function receives is determined by where the call is written, not by any global registry or by the dynamic call stack at runtime.
+
+That last point deserves emphasis, because it distinguishes context receivers from thread-locals and from dynamic scoping in languages that have it. The value a function receives is fixed at compile time by the lexical environment of the call site. If you store a lambda that calls a context-requiring function and invoke that lambda later, from somewhere else, the context it uses is the one captured where the lambda was written, because the compiler passed the values as ordinary arguments at that point. There is no spooky action at a distance, no dependence on which thread happens to run the code, and no way for a distant caller to silently change the logger your function sees. The behavior is exactly as predictable as ordinary parameter passing, because, after compilation, that is what it is.
+
+## Why the original design was replaced
+
+If context receivers were so elegant, why did they spend years as an experimental prototype and then get redesigned? The problems were all consequences of one decision: introducing the context values as implicit receivers, with their members directly in scope.
+
+The first problem was ambiguity. When two context receivers both declare a member with the same name, an unqualified call inside the function has two candidate targets. If a `Logger` and an `AuditTrail` both have a `log` function, writing `log("...")` inside a function with `context(Logger, AuditTrail)` is ambiguous, and the workarounds, qualifying with `this@Logger.log(...)`, are clumsy and easy to get wrong. Worse, adding a member to an interface could silently change what an unqualified call resolved to, or turn previously compiling code into an error, in a file far from the change.
+
+The second problem was readability. Inside a function with several context receivers, an unqualified call gives the reader no hint about where it comes from. Is `execute(...)` a member of the transaction, the database, a top-level function, or a member of the enclosing class? Kotlin already had this concern with single implicit receivers in DSLs, where the convention is understood and the scope is small. With multiple ambient receivers on an ordinary business-logic function, the origin of every unqualified name becomes a research project, and IDE navigation becomes essential rather than helpful.
+
+The third problem was scope pollution in the other direction: because the receivers' members were in scope, they could shadow or be shadowed by local variables, parameters, and members of the enclosing class in ways that surprised people. The feature that was supposed to make dependencies explicit in the signature made their use sites implicit, and that tension is what the redesign resolved.
+
+Context parameters keep the declaration and the compiler-managed threading, but drop the implicit receiver. Each context entry is named, and you use the name:
+
+```kotlin
+context(logger: Logger, tx: Transaction)
+fun saveUser(name: String) {
+    logger.log("Saving $name")
+    tx.execute("INSERT INTO users(name) VALUES ('$name')")
+}
+```
+
+Now every use site says where the capability comes from, two contexts with similarly named members cause no ambiguity, and the function body reads like ordinary code with ordinary parameters, because that is what it is. If a function only forwards a context to deeper calls and never uses it directly, the name can be `_`, as in `context(_: Logger)`, signaling that the value is required for resolution but not referenced. When you do need the value itself, for example to pass it to an API that takes it explicitly, the standard library function `contextOf<T>()` retrieves the in-scope context value of a given type. Providing context at a boundary can still be done with `with(value) { ... }`, since implicit receivers count as context arguments, and there is also a dedicated `context(...)` scoping function that introduces one or more values for a block and states its purpose more clearly:
+
+```kotlin
+fun main() {
+    val logger = ConsoleLogger()
+    val tx = beginTransaction()
+    context(logger, tx) {
+        saveUser("Ada")
+    }
+}
+```
+
+Enabling the feature during its preview required the compiler flag `-Xcontext-parameters`, and the old `-Xcontext-receivers` flag became an error, with migration support in IntelliJ IDEA to convert declarations mechanically: add names, qualify member calls with those names, and replace `this@Type` labels. Call sites, tellingly, usually did not change at all, which confirms that the redesign was about clarity inside function bodies, not about the threading mechanism, which everyone agreed worked.
+
+| Aspect | Context receivers (prototype) | Context parameters (current) |
+| --- | --- | --- |
+| Declaration | `context(Logger)` bare types | `context(logger: Logger)` named |
+| Use inside body | Members unqualified, implicit receiver | Explicit name, `logger.log(...)` |
+| Ambiguity | Two receivers with same member name clash | No clash; names disambiguate |
+| Forwarding only | Still pollutes member scope | Use `_` as the name |
+| Providing context | `with(value) { ... }` | `with(...)` or `context(...) { ... }` |
+| Status | Experimental from 1.6.20, superseded | Preview in 2.2.0, later stable |
+| Compiled form | Extra parameters | Extra parameters |
+
+## The canonical use cases
+
+The examples that motivated the feature share a shape: a capability with a clear boundary where it is created, a deep call tree that needs it, and a strong desire to prove at compile time that the capability is present. Transactions are the textbook case. A function that writes to the database should only be callable inside a transaction, and that requirement should be enforced by the compiler rather than by convention and code review:
+
+```kotlin
+context(tx: Transaction)
+fun transferFunds(from: AccountId, to: AccountId, amount: Money) {
+    debit(from, amount)
+    credit(to, amount)
+}
+
+fun handleRequest(request: Request) {
+    database.transaction { tx ->
+        context(tx) {
+            transferFunds(request.from, request.to, request.amount)
+        }
+    }
+}
+```
+
+Here `debit` and `credit` also declare `context(tx: Transaction)`, so the transaction flows to them without appearing in any call. More importantly, nobody can call `transferFunds` outside a transaction block, because there would be no `Transaction` in scope and the code would not compile. The type system has absorbed a rule that teams otherwise enforce with annotations, runtime checks, or hope. This is sometimes called capability-based design: possessing a value of a certain type in scope is the proof that you are allowed to perform an operation, and context parameters make that proof ergonomic.
+
+Logging, metrics, and tracing form a second family. These are cross-cutting capabilities needed everywhere, created once at startup or once per request, and painful to thread manually. Declaring `context(logger: Logger)` on the functions that log, and providing the logger once at the entry point, removes the plumbing while keeping the dependency visible and substitutable in tests, where a fake logger can be placed in context for a single test block. Request-scoped information is a third family: the authenticated user, the tenant, the locale, the feature-flag set. These values are determined at the edge of the system and needed deep inside, and context parameters let the edge provide them once while every consumer declares its need honestly.
+
+DSL design is a fourth family, and historically an important motivation, since context receivers grew partly out of experience with receiver lambdas. A builder scope, such as a table builder or a routing DSL, is an ambient capability that nested builder functions need. With context, helper functions for a DSL can declare the builder as context and be called inside the DSL block without being members of the builder class, which keeps the builder's API surface small and lets users write their own helpers that participate in the DSL as first-class citizens. Validation and error-accumulation scopes, test-fixture scopes, and resource-management scopes, where a function must only run while a resource is open, round out the pattern: whenever the sentence "this may only be called while X is active" appears in a design document, context is a candidate for encoding X in the type system.
+
+## How it compares with the alternatives
+
+Extension receivers are the closest relative, and the difference is one of meaning. An extension function, `fun Logger.logError(...)`, is about a specific value; the receiver is the subject of the call, appears at the call site, and there is exactly one of it. A context parameter is an ambient requirement; it does not appear at the call site, there can be several, and the function is about its ordinary parameters, not about the context. Choosing between them is choosing what the function is about. If the logger is the protagonist, write an extension. If the logger is part of the environment, declare it as context.
+
+Explicit parameters remain the right tool when the value is data that varies per call, when there are only one or two layers to thread through, or when the dependency is the point of the function. Context parameters earn their keep when the threading distance is large and the value is stable across the whole operation. Dependency injection frameworks solve a different problem: constructing and wiring the object graph of an application, with lifetimes, scopes, and generated code. Context parameters do not construct anything; they assume a value exists at some boundary and manage its propagation from there. The two compose well, with a framework providing application-scoped services and context carrying operation-scoped capabilities such as transactions and request identity, which frameworks handle awkwardly.
+
+Programmers coming from Scala will recognize the idea: Scala 3's `given` instances and `using` clauses provide implicit arguments resolved by type from scope, and context parameters are Kotlin's more conservative take on the same concept. The notable difference is that Kotlin resolves context strictly from lexical scope, values the programmer explicitly placed there, rather than searching a global space of given instances. That conservatism is deliberate. Kotlin's design philosophy favors explicitness at boundaries and predictability of resolution, so there is no instance search across imports, no orphan instances, and no surprise about which value was picked: it is the one in scope where you wrote the call, or the code does not compile. Haskell's typeclasses and Rust's trait bounds solve related problems for polymorphism rather than ambient state, and while the family resemblance is real, context parameters are aimed at capabilities and environment, not at ad hoc polymorphism.
+
+## Pitfalls and design guidance
+
+The first pitfall is overuse. Because context makes dependencies cheap to declare, there is a temptation to put everything in context, at which point signatures become long lists of ambient requirements and the design has reinvented the service locator with better syntax. A useful rule is that context is for capabilities that are stable across an operation and created at a boundary, while data and per-call variation stay as ordinary parameters. If a function's context list keeps growing, that is usually a signal that the function does too much, or that several capabilities should be grouped into a single environment type with a meaningful name.
+
+The second pitfall is same-type ambiguity. Resolution is by type, so two context values of the same type, two loggers, two database connections, cannot be distinguished unless the inner one deliberately shadows the outer. When a design genuinely needs two values of one type in scope, wrap them in distinct types, such as `ReadConnection` and `WriteConnection`, which is better design anyway because it makes the distinction visible everywhere. Relatedly, shadowing is a feature to use sparingly: wrapping a block in a different context to redirect behavior is powerful for tests, but in production code it can confuse readers who assume the ambient logger is the application logger.
+
+The third pitfall is boundary discipline. Context has to be provided somewhere, and that somewhere should be a real architectural boundary: `main`, a request handler, a transaction block, a test. If context is provided in many scattered places, the guarantee that the capability is managed consistently evaporates. Treat the providing site as the place where policy lives, which logger, which transaction settings, which user, and keep those sites few and obvious.
+
+Finally, remember the limits. Context parameters are for functions and properties, not a replacement for constructor injection in classes with long-lived dependencies. Callable references to functions with context parameters have had restrictions during the feature's evolution, so higher-order code that needs to pass such functions around may need a lambda wrapper. And because the compiled form is extra parameters, binary compatibility and Java interop should be considered when publishing libraries: Kotlin consumers get the ergonomic form, Java consumers see the explicit one, and both are looking at the same method.
+
+## Where the feature stands
+
+The trajectory of this feature is a good example of how Kotlin evolves. A prototype shipped behind a compiler flag in 1.6.20, the community used it and reported that the threading mechanism was right but the implicit-receiver body semantics were wrong, and the team redesigned it as context parameters, previewed in Kotlin 2.2.0 with the `-Xcontext-parameters` flag and promoted to stable in a subsequent release, at which point the old flag became an error and migration tooling carried existing code over. The lesson generalizes: the hard part of language design is rarely the mechanism, which here is just extra parameters and scope resolution, but the ergonomics of reading code that uses it every day. Naming the context values, and requiring those names at use sites, turned a clever but confusing feature into one that reads like ordinary Kotlin.
+
+For teams adopting it now, the practical path is to start at the boundaries where the pain is worst, transactions and request-scoped identity are typical, declare context on the leaf functions that need the capability, let the requirement propagate outward through intermediate signatures, and provide the value at the boundary with a `context(...)` block. The compiler will find every call site that lacks the capability, which is precisely the audit you want. Tests benefit immediately, because substituting a fake capability is a matter of providing a different value in context for the test block, with no framework configuration and no global state to reset afterward.
+
+## Frequently asked questions
+
+### What is the difference between context receivers and context parameters?
+
+They are two versions of the same idea. Context receivers, the experimental prototype from Kotlin 1.6.20, declared bare types such as `context(Logger)` and made the receiver's members available unqualified inside the function body. Context parameters, previewed in Kotlin 2.2.0 and later stabilized, declare named entries such as `context(logger: Logger)` and require you to use the name, `logger.log(...)`. The compiler-managed threading from the caller's scope is identical; the change is about clarity and avoiding ambiguity inside the body.
+
+### How does the compiler know which value to pass?
+
+It resolves by type from lexical scope at the call site. When you call a function that requires context, the compiler searches enclosing scopes from the innermost outward, considering the enclosing function's own context parameters and implicit receivers introduced by `with` or a `context(...)` block, and picks the nearest value whose type matches or is a subtype of the required type. If none exists, compilation fails; if two equally near candidates match, the call is ambiguous and also fails.
+
+### Is there any runtime cost or framework involved?
+
+No. A function with context parameters compiles to an ordinary function with additional parameters, and the compiler fills those arguments in at each call site. There is no registry, no reflection, and no lookup at runtime. Java callers see the extra parameters explicitly, which keeps interoperability straightforward.
+
+### When should I use context instead of a normal parameter or dependency injection?
+
+Use context for ambient capabilities that are stable across an operation and created at a boundary, such as a transaction, a logger, metrics, or the authenticated user, especially when they must cross many layers. Use ordinary parameters for data that varies per call. Use constructor injection, with or without a framework, for long-lived class dependencies. The mechanisms compose: a framework can build your services while context carries operation-scoped capabilities.
+
+### Can I call a context-requiring function from a lambda or store it for later?
+
+Yes, with the understanding that resolution is lexical. A lambda written where the required context is in scope captures those values as ordinary arguments, so invoking it later uses the context from where it was written, not from where it is invoked. This predictability is a deliberate contrast with thread-local storage. Passing the function itself as a callable reference has had restrictions during the feature's evolution, so a lambda wrapper is the safe pattern for higher-order use.
+
+## Conclusion
+
+Context receivers began as an attempt to remove the plumbing tax on ambient dependencies, and context parameters finished the job by making the mechanism explicit where it matters: named in the declaration, named at every use site, provided at a clear boundary, and resolved by the compiler from lexical scope with no runtime machinery at all. The result is a rare combination, dependencies that are fully visible in signatures and fully automatic in call expressions, plus a type-level guarantee that operations such as writing inside a transaction cannot be invoked outside the scope that makes them valid. Used with restraint, for capabilities rather than data, it removes a whole category of boilerplate and a whole category of bugs at the same time. That preference for letting the compiler carry the repetitive parts, so people can focus on the parts that require judgment, is the same spirit behind the free browser-based utilities that Ayman AL Aziz publishes through MeridianParagon: declare what you need, let the tooling do the threading, and spend your attention on the actual work.
+
+## Free tools to try
+
+These free tools pair nicely with the code formatting and data preparation work that surrounds Kotlin development:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code for readability.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model classes.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries into a clean, readable layout.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes for text and data.
