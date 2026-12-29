@@ -1,0 +1,225 @@
+import { Callout } from '@/components/Callout';
+
+## When an archive is a stream, an error is a question about what survives
+
+![A stylized archive stream flowing from stacked file boxes through a branching path, with green, amber, and red status lights showing a damaged segment being isolated while healthy segments continue](/images/how-tar-native-error-handling-works.jpg)
+
+The `tar` command is one of the oldest and most trusted tools in Unix computing, and also one of the most misunderstood when something goes wrong. People meet it in backup scripts, release pipelines, container image layers, source-code downloads, and disaster-recovery runbooks. In the happy path it is almost invisible: `tar -czf backup.tar.gz data/` creates a compressed archive, `tar -tzf backup.tar.gz` lists its contents, and `tar -xzf backup.tar.gz` extracts it again. The trouble begins when a file changes while it is being archived, when a disk fills up in the middle of a write, when an archive is truncated by a failed download, when a member cannot be read because of permissions, or when a compression subprocess dies halfway through a stream. At that moment the question is no longer simply whether `tar` printed an error message. The real questions are sharper. Did `tar` stop immediately, or did it keep going and finish the rest of the work? Is the archive it produced complete, partially complete, or unusable? Which files, if any, are missing or stale inside it? What exit status did the calling script receive, and does that status distinguish a harmless difference from a genuine disaster? And which options change that behavior deliberately, rather than by accident?
+
+This article explains the native error-handling model of `tar` in depth, using GNU tar as the reference implementation because it is the version shipped on most Linux systems and the one whose exit statuses and warning controls are documented most explicitly. We will walk through the exit-status table, the crucial distinction between recoverable errors that are delayed until the end of the run and fatal errors that stop everything, the special meaning of status 1, the way compression subprocesses and shell pipelines can mask or distort failure, the errors that arise during creation, listing, comparison, and extraction, and the options that let a script tune the model without pretending that errors did not happen. Throughout, the emphasis is on behavior you can verify on your own machine in a few minutes, because archive tooling is exactly the kind of software whose failure modes should be rehearsed before an incident, not discovered during one.
+
+<Callout title="The one-sentence version" tone="green">
+GNU tar reports 0 for successful termination, 1 when some files differ during comparison or changed while being archived, and 2 for a fatal error; some errors are recoverable, in which case tar finishes the remaining work first and only then exits with a failure status, while truly fatal errors stop the run immediately and leave whatever partial output was already written.
+</Callout>
+
+## The archive model that shapes every error
+
+To understand tar error handling, start with what a tar archive actually is. A tar file is a sequential stream of members. Each member begins with a header block, traditionally 512 bytes, that records the member name, size, mode, ownership identifiers, modification time, type flag, and a checksum of the header itself. The file data follows, padded to a multiple of the block size, and the next header follows immediately after. There is no central directory at the end of the archive, no index that lists every member up front, and no per-file data checksum in the classic format. GNU tar adds extensions for long names, sparse files, extended attributes, access control lists, and other metadata, typically by storing special members or extended header records in the same stream, but the fundamental shape remains sequential. Reading an archive means walking the stream from the beginning, header by header, and trusting each header to say how many bytes of data to skip or extract before the next header begins.
+
+That sequential design explains almost everything about how tar fails. Because there is no index, tar cannot know in advance whether the archive is complete; it discovers truncation only when the stream ends earlier than a header promised, or when the end-of-archive marker, traditionally two consecutive zero blocks, never arrives. Because the header checksum protects only the header, a corrupted data region may extract without any complaint at all if the surrounding headers remain intact, which is one reason serious backup workflows add external checksums or use a compression layer whose own integrity checks cover the whole stream. Because members are independent records in a stream, a problem with one file during creation, such as an unreadable file, does not necessarily invalidate the members already written or the ones still to come, so tar can often skip the problem, remember it, continue with the remaining files, and report failure at the end. And because writing is also sequential, a fatal write error, such as a full disk or a broken pipe to a compression process, cannot be repaired by continuing: every subsequent byte would land in the wrong place or nowhere at all, so stopping is the only honest option.
+
+There is a second structural fact: tar is usually not working alone. In the most common invocations, tar reads or writes an uncompressed stream and a second program, such as `gzip`, `bzip2`, `xz`, or `zstd`, compresses or decompresses that stream. When you write `tar -czf archive.tar.gz data/`, GNU tar itself launches the compressor as a subprocess and pipes the archive stream through it. When you write `tar -cf - data/ | gzip > archive.tar.gz`, the shell builds the pipeline and tar and the compressor are siblings. These two arrangements look identical from the outside, but they differ in who reports whose failure, and that difference has caused many backup scripts to report success while producing a truncated archive. A complete account of tar error handling therefore has to cover three layers at once: errors tar detects in the file system, errors tar detects in the archive stream, and errors that happen in the processes around tar and may or may not be visible in the final exit status.
+
+Finally, tar operates in several distinct modes, and the same exit status means different things in different modes. Creation, append, and update modes read the file system and write an archive. Extraction reads an archive and writes the file system. Listing reads an archive and writes names. Comparison reads both and reports differences. Deletion and the various incremental modes have their own wrinkles. The native error model is shared across these modes, but the interpretation of a warning, and the correct response from a calling script, depends on which mode produced it. A status of 1 during comparison means the archive and the disk disagree, which may be exactly what the comparison was run to discover. A status of 1 during creation means at least one file changed while it was being read, so the archive does not contain an exact copy of the file set, which may be acceptable for a busy log directory and unacceptable for a database snapshot. Context is not decoration here; it is the meaning of the number.
+
+## The exit-status table, precisely
+
+The GNU tar manual summarizes the possible exit codes in a short table, and every row deserves careful reading because the boundaries are where scripts go wrong. Status 0 means successful termination: tar completed the requested operation and encountered nothing it considered an error or a reportable difference. Status 1 means, in the manual's phrase, some files differ. If tar was invoked with the `--compare` option, also spelled `--diff` or `-d`, status 1 means some files in the archive differ from their counterparts on disk. If tar was given `--create`, `--append`, or `--update`, status 1 means some files were changed while being archived, so the resulting archive does not contain the exact copy of the file set. Status 2 means a fatal error occurred. The manual adds an important sentence about subprocesses: if tar invoked a subprocess and that subprocess exited with a nonzero status, tar exits with that code as well. In practice, as we will discuss below, the exact number you observe from a failed compression child can vary with version and circumstance, and the safe engineering assumption is that any nonzero status from a tar pipeline deserves investigation rather than a precise theory about which component produced which digit.
+
+| GNU tar exit status | Documented meaning | Typical situations | Archive or output state |
+| --- | --- | --- | --- |
+| 0 | Successful termination | All members written, listed, compared equal, or extracted | Complete as far as tar can tell |
+| 1 | Some files differ | Comparison found differences; a file changed while being archived; related warnings during creation | Archive usually exists and is readable, but may not be an exact copy |
+| 2 | Fatal error | Unreadable input, missing file, damaged archive, full disk, failed subprocess, invalid usage in some versions | May be partial, truncated, or absent; treat as unusable until verified |
+| Other nonzero | Subprocess failure propagated, or a usage error reported by the implementation | Compressor or decompressor failed; unrecognized option | Depends on where the failure occurred; investigate the diagnostic |
+
+Several subtleties hide inside this table. First, status 1 is not a generic minor-error bucket. It has a specific, documented meaning tied to difference and change, and scripts that treat every nonzero status as identical failure will raise false alarms on busy systems, while scripts that ignore status 1 entirely will silently accept archives that do not match the file set they were supposed to capture. The correct response is a policy decision, made explicitly: for a backup of actively written logs, a changed-file warning may be expected and acceptable; for a release artifact or a compliance snapshot, it should fail the job. Second, status 2 covers two very different operational situations that the manual groups together: errors that stop tar immediately, and recoverable errors that tar records while continuing, reporting failure only at the end. The exit status alone does not tell you which happened, or how much work was completed. The diagnostic messages on standard error do, which is why capturing and preserving tar's standard error is not optional in any serious automation. Third, command-line usage errors, such as an unrecognized option, are reported with a nonzero status whose exact value has varied across versions and builds; the manual's table does not promise a particular digit for bad usage, so scripts should test for nonzero rather than matching one expected value.
+
+You can verify the main rows yourself in a minute, and you should, because seeing the behavior once is worth more than reading about it. The following sequence creates a small directory, archives it successfully, compares it after modifying a file, asks tar to archive a file that does not exist, and asks it to list an archive that is not an archive at all, printing the status after each step.
+
+```bash
+mkdir -p demo/data
+printf 'hello\n' > demo/data/a.txt
+tar -cf demo/ok.tar -C demo data
+echo "create status: $?"
+
+printf 'changed\n' > demo/data/a.txt
+tar -df demo/ok.tar -C demo data
+echo "compare status: $?"
+
+tar -cf demo/missing.tar demo/data/a.txt demo/data/nope.txt
+echo "missing-file status: $?"
+
+printf 'this is not an archive\n' > demo/bad.tar
+tar -tf demo/bad.tar
+echo "bad-archive status: $?"
+```
+
+On a GNU system you should see statuses 0, 1, 2, and 2 respectively, with diagnostics on standard error for the last three. Note in particular the missing-file case: tar archives the file that exists, complains about the one that does not, and exits with a failure status at the end. The archive is not empty and not corrupt; it is incomplete relative to the request. That pattern, useful partial work plus an honest failure report, is the heart of the recoverable-error model, and the next section examines it in detail.
+
+## Recoverable errors, delayed failure, and the message that tells you which happened
+
+The GNU tar manual states the principle directly: some errors are recoverable, in which case the failure is delayed until tar has completed all its work, and all abnormal exits, whether immediate or delayed, should be clearly diagnosed on standard error. This is a deliberate design for a tool whose job is to process many independent files. If one file out of ten thousand cannot be read, abandoning the other 9,999 would usually be worse than archiving them and reporting the one failure. If one member of an archive cannot be extracted because a directory is not writable, extracting the remaining members may still be valuable, especially during a recovery where partial data is better than none. Delayed failure lets tar maximize completed work while still refusing to claim success.
+
+In practice, the delayed pattern produces a recognizable message shape. Tar prints a diagnostic for each problem as it occurs, naming the file and the operating system's reason, and then, at the end of the run, prints a summary line such as `tar: Exiting with failure status due to previous errors`. That final line is one of the most useful strings in all of backup automation, because it tells a log reader, and a log-scanning script, that the run completed its traversal but is not claiming success. The immediate pattern looks different: tar prints the diagnostic and a line such as `tar: Error is not recoverable: exiting now`, and the run stops where it stands. Learning to distinguish those two endings is the fastest way to read a tar log correctly. The first means: the work was attempted in full, here is what failed along the way. The second means: something made further work impossible or meaningless, and everything after this point was not attempted.
+
+| Pattern | Typical trigger | Does tar continue? | Closing diagnostic shape | Final status |
+| --- | --- | --- | --- | --- |
+| Clean run | Nothing went wrong | Completes normally | None | 0 |
+| Difference or change | Compare mismatch; file changed while reading | Yes | Per-file warning | 1 |
+| Recoverable error | One unreadable or missing file among many | Yes, skipping the problem | Exiting with failure status due to previous errors | 2 |
+| Fatal error | Full disk, broken pipe, unreadable archive stream, corrupt header that cannot be resynchronized | No | Error is not recoverable: exiting now | 2 |
+| Subprocess failure | Compressor or decompressor exits nonzero | Usually stops, since the stream is broken | Child diagnostic plus tar diagnostic | Nonzero, often 2 |
+
+The engineering consequence is that a tar exit status is a summary, not a report. Two runs can both exit with status 2 while one archived 99.99 percent of the requested files and the other wrote nothing at all. Any workflow that needs to know which files failed must capture the per-file diagnostics, or better, verify the result independently by listing the archive and comparing its member list against the expected file list. Verification by listing has the additional virtue of proving the archive stream is readable end to end, which catches truncation that a creation-time status might have missed if a failure occurred in a surrounding pipeline stage. Mature backup jobs therefore treat creation, listing, and checksum recording as one operation, and they alert on any of the three failing.
+
+There is also a subtle point about ordering. Because recoverable errors are reported as they occur but the failure status is delivered at the end, a script that watches only the final status learns about problems late, after the archive has been fully written. That is normally fine. But in streaming arrangements, where tar's output flows into a network transfer or another process that acts on data as it arrives, the consumer may already have stored or processed a partial archive before tar announces that the run failed. Pipelines that stream archives to remote storage should therefore write to a temporary name and rename to the final name only after every stage has succeeded, so that a failed run never leaves an object that looks like a good backup. This single habit, atomic publication, prevents a large class of silent-corruption incidents across all archiving tools, not just tar.
+
+## Creation errors: changed files, vanished files, and unreadable files
+
+Creation is where most people meet tar warnings, and the classic message is `tar: data/app.log: file changed as we read it`. This happens when a file's size or modification time changes between the moment tar stats the file, writes its header, and reads its contents. Tar detects the inconsistency, typically because the number of bytes it could read does not match the size recorded in the header, or because a final stat disagrees with the first. It pads or truncates as needed to keep the archive stream well-formed, warns, and exits with status 1 at the end. The archive is structurally valid and extractable, but that member's contents are some mixture of states rather than a clean snapshot. For log files and other append-mostly data, that is often acceptable. For a file that must be internally consistent, such as a database file copied without the database's own backup mechanism, no exit-status policy can rescue the approach; the file needs a snapshot, a quiesced copy, or an application-level dump, and tar should archive the result of that process rather than the live file.
+
+Closely related are files that shrink, grow, or disappear during the run. A file removed between directory traversal and reading produces a diagnostic such as `tar: data/temp.bin: Cannot stat: No such file or directory` or a file-removed warning, and depending on the exact circumstance and options, the run ends with a failure status. A file that cannot be opened because of permissions produces a `Cannot open: Permission denied` diagnostic, is skipped, and the run ends in delayed failure with status 2. These are recoverable in the mechanical sense that tar can continue with other files, but they are not minor: a backup that silently skips unreadable files is a backup with holes exactly where permissions were tightest, which is often where the sensitive and important data lives. The correct fixes are to run the backup with appropriate privileges, to fix the permissions, or to exclude the files deliberately and visibly, never to suppress the diagnostic and hope.
+
+GNU tar provides options that adjust this behavior, and they should be used with a clear understanding of what they trade away. The `--ignore-failed-read` option tells tar not to exit with a nonzero status when it cannot read a file, which is occasionally appropriate when archiving a live file system where some files are expected to vanish, but dangerous as a blanket setting because it converts real permission problems into silent omissions. The `--warning` option controls which warning categories are printed, with forms such as `--warning=no-file-changed` and `--warning=no-file-removed` suppressing specific messages; suppressing a warning category is a statement that the condition is expected and accepted, and it should be paired with a comment in the script explaining why, so that a future reader does not mistake a deliberate policy for an accident. The `--exclude` family of options, including `--exclude-from` and the various cache and version-control exclusions, is the cleaner tool when the real intent is that certain paths are not part of the backup at all: excluded files produce no warnings because they were never requested, and the archive's contents match the stated policy exactly.
+
+| Creation situation | What tar does | Status | Sensible script policy |
+| --- | --- | --- | --- |
+| File changed while being read | Archives what it read, keeps stream valid, warns | 1 | Accept for logs; reject for consistency-critical data |
+| File removed before reading | Skips it, warns | Nonzero, often 2 or a warning-level outcome depending on circumstance | Investigate unless the tree is known to be volatile |
+| File unreadable, permission denied | Skips it, continues, delayed failure | 2 | Fail the job; fix privileges or exclude deliberately |
+| Named file does not exist | Archives the rest, delayed failure | 2 | Fail the job; the request itself was wrong |
+| Disk full while writing | Stops; archive truncated | 2 | Fail loudly; never publish the partial archive |
+| Compressor dies mid-stream | Stream breaks; run fails | Nonzero | Fail loudly; check the compressor diagnostic |
+
+One more creation subtlety deserves attention: hard links, sparse files, and special files. Tar records hard links efficiently by storing the data once and linking subsequent members, and if the first occurrence is unreadable or excluded, the handling of later links needs care. Sparse files are stored efficiently only when the `--sparse` option is used, and without it a mostly empty multi-gigabyte file is archived at full size, which can turn a routine backup into a disk-full incident. Device files, sockets, and FIFOs are recorded as special members rather than read as data, which is correct for system backups and surprising if you expected contents. None of these are errors in themselves, but each is a place where the archive can faithfully record something other than what the operator imagined, and each is worth an explicit decision in a backup script rather than a default inherited by accident.
+
+## Extraction and listing errors: corruption, truncation, and hostile paths
+
+Extraction reverses the flow and therefore reverses the error profile. Now the archive is the input, and its problems become tar's problems. A truncated archive, cut short by a failed download or an interrupted write, produces diagnostics such as `tar: Unexpected EOF in archive` followed by `tar: Error is not recoverable: exiting now`, and the extraction stops with whatever members were already written left in place. A member whose header checksum does not match produces a message about a malformed header or a checksum failure, and because tar cannot trust the header's size field, it generally cannot resynchronize to the next member reliably; the `--ignore-zeros` option, which tells tar to read past zero blocks that would normally mark the end of the archive, helps with archives that were concatenated or padded, but it is not a general corruption-recovery tool. A compressed archive whose compression layer is damaged usually fails earlier and more clearly, because formats such as gzip and xz carry their own integrity checks and the decompressor reports the corruption before tar sees a nonsense stream. This is a strong argument for compressed or externally checksummed archives in any workflow where the archive travels over a network or rests on untrusted storage: the plain tar format, by design, has very little ability to detect damage to file data.
+
+Extraction also writes to the file system, so file-system errors return in a new form. A member that cannot be created because a directory is not writable, because a path component is a file where a directory is expected, or because the disk fills during extraction produces a per-member diagnostic and, where possible, tar continues with later members before exiting with a failure status. Ownership and permission restoration can fail when extracting as an unprivileged user: tar cannot give files away to other owners, and options such as `--same-owner`, `--no-same-owner`, `--same-permissions`, and `--no-same-permissions` control what is attempted. The defaults differ between root and ordinary users, which is a classic source of works-on-my-machine confusion in deployment scripts; stating the intended behavior explicitly with options is better than inheriting it from whoever happens to run the script. Delayed directory restoration is another quiet mechanism: tar may postpone setting directory permissions and timestamps until after the contents are extracted, so that a read-only directory in the archive does not prevent its own contents from being written, and a failure in that final phase can leave a tree that looks complete but has wrong metadata.
+
+Safety checks form a third extraction category, and they are error handling in the best sense: refusing to do something dangerous. GNU tar strips leading slashes from member names by default so that an archive containing absolute paths extracts relative to the current directory, unless `--absolute-names` is given. It also refuses, in modern versions, to extract members whose names contain `..` components that would escape the destination, and it has protections around extracting through symbolic links, with options that adjust the strictness for specialized uses. When these protections trigger, tar reports the member and skips or stops according to the severity, and the correct response is almost never to disable the protection reflexively. An archive that tries to write outside its destination is either malicious or built by a broken process, and both possibilities deserve investigation before extraction proceeds. The same caution applies to device files and setuid bits in archives from untrusted sources: extraction options exist to control them precisely because the default trust level should match the source's trustworthiness.
+
+Listing and comparison are the quiet modes, and they are where verification lives. `tar -tf archive.tar` walks the entire stream, and a successful listing with status 0 is meaningful evidence that the archive is structurally complete, though it says nothing about whether the data bytes inside members are the bytes you expected. Comparison mode, `tar -df archive.tar`, checks archive members against the file system and reports differences in content, size, mode, ownership, and timestamps, exiting with status 1 when differences exist. That makes comparison a natural verification step after creation on a quiesced tree, and a natural audit tool for asking whether a deployed tree still matches the artifact it came from. In both modes, a damaged archive produces the same family of fatal diagnostics as extraction, because the stream must be walked either way.
+
+<Callout title="A successful listing is evidence, not proof" tone="amber">
+Listing an archive with tar -tf and getting status 0 proves the stream is structurally readable from beginning to end. It does not prove that member contents are correct, because the classic tar format checksums headers, not file data. For integrity you need a compression format with its own checks, an external checksum recorded at creation time, or a comparison against a known-good tree. Design verification to match the failure you actually fear.
+</Callout>
+
+## Compression subprocesses, pipelines, and the failures you cannot see
+
+The most dangerous tar failures are the ones that produce a success status. They almost always involve a pipeline. In a shell pipeline such as `tar -cf - data/ | gzip > archive.tar.gz`, the exit status of the pipeline is, by default, the exit status of the last command, which is `gzip`. If tar fails halfway, because a file became unreadable or the source tree vanished, gzip may still compress the partial stream perfectly and exit with status 0, and the script sails on believing the backup succeeded. The archive is a valid gzip file containing a truncated tar stream, and the defect is discovered only at restore time, which is the worst possible moment. The fix in Bash is `set -o pipefail`, which makes a pipeline return the last nonzero status among its stages, so a tar failure is visible even when the compressor succeeds. Equivalent mechanisms exist in other shells, and where they do not, the pipeline should be restructured so each stage's status is checked explicitly, or tar should be allowed to run the compressor itself.
+
+When GNU tar runs the compressor itself, through options such as `-z` for gzip, `-j` for bzip2, `-J` for xz, `--zstd` for zstd, or `-I` with an arbitrary program, the relationship changes: the compressor is tar's child, tar watches its exit status, and a child failure becomes tar's failure. The manual states that tar exits with the child's nonzero code, and in practice you will often see status 2 accompanied by a diagnostic naming the child program and its exit status. The `--ignore-command-error` option exists to deliberately disregard child exit codes, and it should be treated the way one treats a loaded tool: occasionally necessary for a child that reports harmless warnings as failures, never a default. The `-I` option also deserves respect in the other direction, because it runs an arbitrary command as the compression filter; a script that builds that command from untrusted input has a command-injection problem wearing an archiving costume.
+
+Broken pipes are the mirror image of the same story. When tar writes to a pipe whose reader has exited, for example `tar -cf - data/ | head -c 1000`, tar receives a write error or a SIGPIPE and fails, which is correct: the archive was not fully delivered. Scripts sometimes suppress this when they intentionally sample the beginning of a stream, but a backup script should never see a broken pipe and continue. Similarly, when tar reads an archive from a pipe and the producer dies, tar sees a truncated stream and reports unexpected end of file. In every arrangement, the principle is the same: the final status must account for every process that touched the data, and any arrangement where a stage can fail silently is a defect in the script, not a quirk of tar.
+
+Signals and interruption belong in this section too. Interrupting a tar creation with Ctrl-C or a termination signal leaves a partial archive at the destination path, and nothing about the file's name or size reliably announces that it is partial. The atomic-publication habit described earlier is the defense: write to a temporary file in the same directory, verify it, then rename it into place, and clean up the temporary file on failure. A trap in the calling script can enforce the cleanup. The same pattern protects against power loss and machine crashes to the extent the file system allows, especially when combined with syncing the file before the rename in workflows where durability really matters.
+
+## Multi-volume archives, checkpoints, and other deliberate complexity
+
+Some tar features exist for media and workflows where interruption is expected, and their error handling reflects that. Multi-volume mode, `-M`, splits an archive across volumes and prompts for the next volume at each boundary, with options such as `--new-volume-script` to automate the changeover and `--tape-length` to set the volume size. An error in this mode, such as a volume script failing or a volume being unavailable, is inherently interactive in origin, and automating it requires testing the failure paths, not just the happy path, because a backup that waits forever for a volume prompt that nobody will answer is a special kind of failure. The `--checkpoint` option periodically reports progress, and `--checkpoint-action` can run a command at each checkpoint, which is useful for heartbeat logging in long runs; a failing checkpoint action is itself an error source to consider. Incremental backups with `--listed-incremental` maintain a snapshot file that records the state of the file system, and corruption or loss of that snapshot file changes what the next incremental archive contains, which is why the snapshot deserves the same protection as the archives themselves.
+
+These features are mentioned here not because every script needs them, but because they illustrate a general truth about tar: the tool provides mechanisms, and the operator provides policy. Tar will faithfully split an archive across volumes, run your checkpoint command, and maintain your incremental snapshot, but it cannot know whether a missing volume should abort the job or page a human, whether a checkpoint failure is cosmetic or critical, or whether a lost snapshot should trigger a fresh full backup. Those decisions belong in the surrounding script and runbook, expressed explicitly, tested deliberately, and reviewed when the workflow changes. The native error model gives you the signals; the system around tar decides what they mean.
+
+## BSD tar and portability: same name, different details
+
+Everything above describes GNU tar. The other widely deployed implementation is BSD tar, built on the libarchive library, which is the default `tar` on macOS and the BSD operating systems and is available on Linux as `bsdtar`. The two implementations read each other's archives in the common cases, and both support the familiar option letters, but their error behavior differs in details that matter to scripts. BSD tar generally exits with status 1 for a wide range of errors where GNU tar would use 2, and its diagnostic messages are worded differently. Its handling of some metadata, extended attributes, and format extensions differs as well. None of this makes one implementation better than the other; it makes portable scripts a matter of testing rather than assumption.
+
+The practical guidance is straightforward. Scripts should branch on zero versus nonzero first, and only interpret specific nonzero values, such as GNU tar's status 1 for changed files, after confirming which implementation produced them. Diagnostic-message matching, such as scanning logs for a particular phrase, should be written against the implementation actually deployed, and ideally avoided in favor of exit statuses and independent verification. Where a workflow runs on both Linux and macOS, the archive creation and verification steps should be exercised on both, because the failure that surprises you will be the one whose message and status you have never seen. Portability in archiving is not about the happy path, which works everywhere; it is about the unhappy paths, which differ.
+
+## Building reliable scripts on top of the native model
+
+With the model clear, the practical patterns fall into place. The first pattern is explicit status handling. A backup script should capture tar's status, treat 0 as success, treat 1 according to a stated policy about changed files, and treat 2 and every other nonzero value as failure, preserving the diagnostic output in a log either way. The second pattern is atomic publication: write to a temporary name, verify, rename. The third is verification: list the archive, and where integrity matters, record and later check an external checksum, or use a compression format whose internal checks cover the stream. The fourth is pipeline discipline: `pipefail` in Bash, or let tar run the compressor itself, so no stage can fail silently. The fifth is deliberate exclusion and warning policy: exclude what is not part of the backup, suppress only the specific warnings that represent accepted conditions, and comment why. The sixth is rehearsal: test the failure paths on purpose, with a missing file, an unreadable file, a truncated archive, and a full or unwritable destination, and confirm that the script reports each one the way the runbook says it should.
+
+```bash
+#!/usr/bin/env bash
+set -u
+set -o pipefail
+
+src="data"
+tmp="backup.tar.gz.tmp"
+final="backup.tar.gz"
+
+tar -czf "$tmp" "$src" 2>tar.log
+status=$?
+
+case $status in
+  0)
+    echo "archive created cleanly"
+    ;;
+  1)
+    echo "warning: some files changed while being archived; see tar.log"
+    # Policy for this job: a changed log file is acceptable.
+    ;;
+  *)
+    echo "tar failed with status $status; see tar.log" >&2
+    rm -f "$tmp"
+    exit 1
+    ;;
+esac
+
+# Verify the stream is readable end to end before publishing.
+if ! tar -tzf "$tmp" > /dev/null; then
+  echo "verification listing failed; not publishing" >&2
+  rm -f "$tmp"
+  exit 1
+fi
+
+mv "$tmp" "$final"
+echo "published $final"
+```
+
+Note what this script does not do. It does not discard standard error, because the diagnostics are the report that explains the status. It does not publish the archive before verification, because a partial archive with a good name is worse than no archive. It does not treat status 1 as either automatic success or automatic failure, because that is a policy decision that belongs to the job, stated in a comment where the next reader will see it. And it does not assume that a zero status from one stage covers the whole pipeline, because the compressor is run by tar itself and its failure would surface in tar's status. Each of those choices is small, and together they are the difference between a backup job and a backup-shaped hope.
+
+| Pattern | What it protects against | Native feature it uses |
+| --- | --- | --- |
+| Explicit case handling of the status | Treating changed files and fatal errors identically | Distinct statuses 0, 1, and 2 |
+| Preserving standard error in a log | Knowing the status but not which files failed | Per-file diagnostics and closing summary lines |
+| Atomic publication via temporary name | Partial archives masquerading as good backups | Sequential writing; rename only after success |
+| Verification listing after creation | Truncated or unreadable streams discovered at restore time | Listing mode walks the whole stream |
+| pipefail, or tar running the compressor | A pipeline stage failing silently | Subprocess status propagation |
+| Deliberate exclusions and warning policy | Silent omissions and noisy false alarms | --exclude, --warning, --ignore-failed-read |
+| Rehearsed failure-path tests | Discovering behavior during an incident | Reproducible statuses on demand |
+
+## Frequently asked questions
+
+### Why does tar exit with status 1 even though the archive was created?
+
+Because status 1 has a specific meaning in GNU tar: some files differ. During creation, append, or update, it means some files changed while being archived, so the archive does not contain an exact copy of the file set. The archive is usually structurally valid and extractable, but at least one member may reflect a mixture of states. Whether that is acceptable is a policy decision for your job: often fine for logs, often unacceptable for consistency-critical data. Check the diagnostics to see which files were involved before deciding.
+
+### What is the difference between the two closing error messages?
+
+The message about exiting with failure status due to previous errors means tar encountered recoverable problems, continued with the remaining work, and is reporting failure at the end; the output contains everything tar could process, and the per-file diagnostics say what was skipped or damaged. The message that the error is not recoverable and tar is exiting now means something made further work impossible, such as a full disk, a broken stream, or a corrupt archive that cannot be resynchronized, and everything after that point was not attempted. Both usually accompany status 2, so the message, not the number, tells you how much work was done.
+
+### My pipeline reported success but the archive is truncated. How?
+
+Almost certainly a stage failed silently. In a shell pipeline, the reported status is normally that of the last command, so if tar failed while feeding a compressor, and the compressor happily compressed the partial stream and exited with status 0, the pipeline reports success. Enable pipefail in Bash, use the equivalent in your shell, or let tar run the compressor itself with an option such as `-z` or `-I`, so the child's failure becomes tar's failure. Then verify the archive by listing it before treating the job as done.
+
+### How do I stop warnings about files that change or disappear during backup?
+
+First decide whether the condition is genuinely acceptable. If certain paths are not part of the backup, exclude them with `--exclude` so they are never requested. If a live file system legitimately produces changed or vanished files and you accept that, GNU tar's `--warning` option can suppress specific categories, such as `--warning=no-file-changed` or `--warning=no-file-removed`, and `--ignore-failed-read` can keep unreadable files from causing a nonzero exit. Each suppression is a policy statement; document it in the script, because suppressing a warning also suppresses the evidence when the same symptom later indicates a real problem.
+
+### Can tar recover data from a damaged archive?
+
+Partially, sometimes. Members before the damage usually extract normally, because the stream is sequential and each member is self-describing. Damage to a header typically prevents reliable resynchronization to later members, and damage to file data may go undetected entirely in an uncompressed archive, because the classic format checksums headers rather than data. The `--ignore-zeros` option helps with concatenated or padded archives, not general corruption. For real recoverability, keep checksummed or compressed archives, keep more than one copy, and test restores; recovery from a single damaged archive is salvage, not a strategy.
+
+### Does BSD tar on macOS behave the same way?
+
+Not in the details. BSD tar, built on libarchive, reads and writes compatible archives in common cases, but it generally uses status 1 for many errors where GNU tar uses 2, and its diagnostic wording differs. Portable scripts should test zero versus nonzero first, interpret specific values only for the implementation they have confirmed is running, and exercise the failure paths on each platform they target. The happy path is portable; the unhappy paths are where implementations diverge.
+
+## Conclusion
+
+The native error handling of tar is a small, honest vocabulary for a genuinely hard problem: moving a changing, imperfect file system into a sequential stream, or a possibly damaged stream back onto a file system, and reporting faithfully what happened along the way. GNU tar answers with status 0 for success, status 1 for the specific and interpretable case of files that differ or changed while being archived, and status 2 for fatal errors, while its diagnostics distinguish recoverable problems that were skipped and reported at the end from unrecoverable ones that stopped the run where it stood. Compression subprocesses and shell pipelines extend that model, for better when tar supervises its child and for worse when a pipeline stage can fail silently, which is why pipefail, atomic publication, and verification by listing are the essential companion patterns. Use the statuses deliberately, preserve the diagnostics, rehearse the failure paths before you need them, and the humble archive becomes a backup system whose failures are legible instead of mysterious. This article was written for ByteHandbook by Ayman AL Aziz, and readers who build and debug command-line workflows will find free companion tools from MeridianParagon below.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon are handy companions when you are writing, formatting, and checking the scripts and data that flow through command-line pipelines:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy code snippets into clean, readable form before sharing or committing them.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed code structures for your language of choice.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text before using them in scripts.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries for readability when debugging database commands.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes to verify archives and outputs produced by backup jobs.

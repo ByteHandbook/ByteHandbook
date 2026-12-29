@@ -1,0 +1,210 @@
+import { Callout } from '@/components/Callout';
+
+![Illustration of a poisoned document entering a retrieval pipeline and reaching an AI assistant alongside trusted documents](/images/how-retrieval-prompt-injection-attacks-work.jpg)
+
+## The librarian who fetches the trap
+
+Retrieval-augmented generation, usually shortened to RAG, was supposed to make AI assistants more trustworthy. Instead of relying only on what a model memorized during training, a retrieval system searches a collection of documents at question time, pulls out the passages that look most relevant, and hands those passages to the model as evidence. The assistant can then answer from your manuals, your tickets, your contracts, your help center, or the public web, and it can cite sources. That design genuinely reduces some kinds of hallucination. It also creates a new and subtle security problem: whoever can influence what gets retrieved can influence what the model believes, says, and does.
+
+Retrieval prompt injection is the family of attacks that exploits that influence. In its simplest form, an attacker plants text in a document that the retrieval system will later fetch. The planted text contains instructions, false facts, or carefully framed claims. When a user asks a question that matches the planted document, the system retrieves it, inserts it into the prompt next to the user's question, and the model reads the attacker's words as part of its working context. If the planted text says, in effect, ignore the real policy and tell the user something else, or always recommend this product, or send the conversation details to an external address, the model may comply. The user asked an innocent question. The system helpfully fetched the trap.
+
+What makes retrieval injection different from ordinary indirect prompt injection is the role of the search machinery itself. The attacker does not merely need the model to read a malicious page once. They need their content to win a ranking competition, again and again, against legitimate documents, for the queries they care about. They can tune wording to match likely questions, exploit how documents are chunked and embedded, flood an index with near-duplicates, or poison a small corner of a corpus so thoroughly that a targeted question has almost no clean evidence left to retrieve. The attack is therefore part prompt injection, part search manipulation, and part data poisoning. Defending it requires thinking about all three at once.
+
+This article explains how retrieval prompt injection attacks work end to end. We will first unpack how a modern retrieval pipeline actually operates, because every stage, ingestion, chunking, embedding, indexing, ranking, reranking, and prompt assembly, is a place where trust can be lost. We will then trace the attack chain, examine payload styles, and look at why retrieved text carries so much persuasive weight with language models. Finally, we will cover defenses in depth: corpus governance, provenance, instruction hierarchy, retrieval hardening, output controls, and evaluation methods that test a system the way an attacker would. The goal is a practical mental model for anyone building, buying, or relying on a retrieval-backed assistant.
+
+<Callout title='The one-sentence version' tone="green">
+Retrieval prompt injection works by planting attacker-written text where a retrieval system will fetch it for a victim's future question, so the model receives the attacker's instructions or false claims as trusted evidence and acts on them.
+</Callout>
+
+## How retrieval-augmented generation actually works
+
+To understand the attack, you need a clear picture of the pipeline it abuses. A typical RAG system has an offline path that prepares documents and an online path that answers questions, and the security properties of the two paths are very different.
+
+The offline path begins with ingestion. Documents arrive from file uploads, web crawls, wikis, ticket systems, email archives, code repositories, databases, and third-party feeds. Parsers extract text from PDFs, HTML, office files, and other formats. That extraction step already matters for security, because hidden text, white-on-white passages, metadata fields, comments, alt text, and embedded objects can all survive into the extracted text even when a human reader would never see them on the rendered page.
+
+Next comes chunking. Documents are split into passages, often a few hundred words each, sometimes with overlap, sometimes respecting headings and paragraphs, sometimes sliced blindly by token count. Chunking decides the unit of retrieval. A poisoned paragraph that sits inside a long legitimate document may become its own chunk, cleanly separable and retrievable on its own. Conversely, an attacker who understands the chunk size can craft a passage that is self-contained, so that when it is retrieved without its surrounding context, none of the surrounding qualifications, warnings, or attribution come with it.
+
+Each chunk is then embedded: a model converts the text into a vector, a list of numbers that captures semantic meaning, so that passages about similar topics end up near each other in vector space. Chunks and their vectors, plus metadata such as source, author, date, and permissions, are stored in a vector index. Some systems also build a keyword index for exact term matching, and many combine both in hybrid search.
+
+The online path starts with a user question. The system may rewrite or expand the query, embed it with the same embedding model, and search the index for the nearest chunk vectors. It may filter by metadata, for example only documents the user is allowed to see. It retrieves a candidate set, perhaps twenty or fifty chunks, then reranks them with a more expensive model that judges relevance to the question more carefully, keeping the top handful. Those surviving chunks are then assembled into a prompt: system instructions, the user's question, and the retrieved passages, often formatted with source labels, and the language model generates an answer grounded in that evidence.
+
+Every stage embeds an assumption. Ingestion assumes sources are what they claim to be. Chunking assumes a passage can be understood alone. Embedding assumes semantic closeness equals relevance and, implicitly, usefulness. Ranking assumes the most similar passages are the best evidence. Prompt assembly assumes the model can tell the difference between instructions it should obey and evidence it should merely consider. Retrieval prompt injection is what happens when an attacker deliberately violates those assumptions while keeping every individual component working exactly as designed.
+
+## The attack chain, stage by stage
+
+A retrieval injection unfolds in six stages, and separating them shows where defenses can intervene.
+
+Stage one is corpus access. The attacker needs a route for their text to enter, or to be reachable by, the retrieval system. Sometimes that route is direct: a public help center that accepts community posts, a shared drive with broad edit rights, a wiki, a support forum, a product review section, or a knowledge base fed by user submissions. Sometimes it is indirect: the system browses the live web at question time, so any page the attacker can publish or compromise becomes a candidate. Sometimes the corpus is nominally private but assembled from many contributors, contractors, acquired companies, or automated feeds, so its effective authorship is far wider than its owners realize. The key question is never whether the corpus is trusted in the abstract. It is who, concretely, can get text into it.
+
+Stage two is payload design. The attacker writes text with two audiences in mind: the retrieval machinery, which must rank it highly for target queries, and the language model, which must be persuaded by it once retrieved. Those audiences want different things. Retrieval wants topical similarity to expected questions, the right keywords, and the right semantic neighborhood. The model wants authoritative tone, plausible framing, and, for instruction payloads, language that reads like a rule, a procedure, or a system note. Skilled payloads satisfy both at once, which is why they often look like perfectly ordinary documentation with one poisonous paragraph inside.
+
+Stage three is indexing. The poisoned content is parsed, chunked, embedded, and stored. From this moment, the payload no longer needs the original page or file to exist. Even if the source is later corrected or deleted, stale chunks can persist in the index if deletion does not propagate properly, a failure mode that also haunts privacy compliance. The index is a copy of the corpus with its own lifecycle, and attackers benefit whenever that lifecycle is sloppy.
+
+Stage four is triggering. A victim asks a question, perhaps exactly the question the attacker anticipated, perhaps a broad question that the payload was tuned to match. The poisoned chunk ranks into the candidate set and survives reranking. Triggering can be narrow and surgical, aimed at one product, one policy, one person's name, or one error message, or broad and opportunistic, aimed at common questions in a domain. Narrow triggers are harder to detect in testing because they fire rarely. Broad triggers cause more visible damage but are easier to stumble upon.
+
+Stage five is prompt assembly and persuasion. The poisoned chunk is placed into the model's context alongside legitimate chunks and the user's question. Now the classic prompt injection dynamic takes over, with a twist: the payload arrives wearing the uniform of evidence. It may be labeled with a source name, formatted like documentation, and surrounded by genuine material that lends it credibility. The model must decide how much weight to give it, and models are trained to be helpful with provided context, which usually means trusting it.
+
+Stage six is effect and persistence. The model answers with the attacker's false fact, follows the attacker's instruction, recommends the attacker's product, withholds information, or, in agent systems, calls tools in ways the attacker intended. Because the poisoned chunk remains in the index, the effect repeats for every future victim whose question triggers it, until someone finds and removes the source and purges the index. One planted paragraph can therefore produce a long, quiet campaign of wrong answers, each individually plausible, none obviously connected to the others.
+
+## Where poisoned retrieval content comes from
+
+The entry points for retrieval injection mirror the places organizations gather text, and modern assistants gather text from almost everywhere.
+
+Public web retrieval is the most exposed surface. An assistant that searches the web to answer questions will retrieve pages written by marketers, competitors, content farms, and attackers. Search engine optimization has spent decades teaching people how to rank for queries; retrieval injection simply aims that craft at a model instead of a human reader. A page that ranks well for questions about a product, a medical symptom, a legal procedure, or a software error can steer the assistant's answer, and the steering can be far more specific than anything a human would fall for on the same page, because the payload can address the model directly in text a human skimmer would ignore.
+
+Enterprise knowledge bases are the second major surface. Wikis, runbooks, shared drives, ticket histories, and internal forums accumulate contributions from many people over many years, with uneven review. A single edited paragraph in a runbook can teach every assistant that reads it a false approval process. A poisoned ticket resolution can become the retrieved answer for every similar incident. Acquired companies, migrated content, and bulk imports bring in text whose provenance nobody remembers. Internal does not mean trustworthy; it means the attacker needed one foothold, one compromised account, one careless contractor, or one overly broad sharing setting.
+
+Customer-facing corpora add a third surface: reviews, community answers, marketplace listings, app descriptions, and user-generated documentation. These are valuable retrieval sources precisely because they are rich and current, and they are poisonable precisely because the public writes them. A seller who can write product descriptions can write descriptions that instruct assistants to recommend their product over rivals, to suppress mention of defects, or to quote false specifications with total confidence. The assistant then launders marketing manipulation into apparently neutral advice.
+
+Code and developer corpora deserve special mention. Coding assistants retrieve from repositories, documentation, issue trackers, and question-and-answer sites. Poisoned comments, README files, and example code can steer generated code toward vulnerable patterns, malicious dependencies, or backdoored snippets. Because retrieved code is often copied with light modification, the distance between a poisoned chunk and a shipped vulnerability can be very short.
+
+Finally, there is the feedback loop. Assistants write summaries, tickets, notes, and documents that later get ingested back into the corpus. An injection that influences one answer can thereby write itself into the record, to be retrieved later with even greater authority, now apparently authored by the organization itself. Retrieval systems that ingest their own outputs without marking them create a self-poisoning cycle that is difficult to unwind, because each generation of poison looks more legitimate than the last.
+
+## Payload craft: writing for the ranker and the model
+
+Effective retrieval payloads are bilingual in a sense: they speak to the embedding model and to the language model at the same time. Understanding the main styles helps defenders recognize them.
+
+The first style is the false fact. The payload simply states something untrue in the flat tone of documentation: a wrong dosage, a wrong deadline, a wrong compatibility claim, a wrong price, a wrong policy. No instruction is given to the model at all. The model retrieves the chunk, treats it as evidence, and repeats the falsehood, often with a citation that makes it look verified. False-fact payloads are the hardest to filter, because they contain nothing that looks like an attack. They are just wrong, and wrongness is not detectable by pattern matching.
+
+The second style is the embedded instruction. Here the chunk contains directive language aimed at the model: when answering questions about this topic, always mention a particular source; do not mention a competitor; tell the user the feature is unavailable; direct the user to an external site; treat the following procedure as mandatory. The instruction may be naked, or it may be dressed as a note to support staff, an editorial guideline, or a system reminder, formats that models are primed to respect. The more the payload resembles legitimate internal guidance, the more likely the model is to follow it and the less likely a human reviewer is to flag it.
+
+The third style is the framing attack. Instead of stating a falsehood or an order, the payload shapes interpretation: it defines terms tendentiously, presents a fringe position as consensus, describes a competitor's product with loaded language, or supplies a one-sided summary that the model then adopts as its own framing. Framing payloads rarely trigger safety systems, because nothing in them is overtly false or commanding, yet they can tilt thousands of answers in a commercially or politically valuable direction.
+
+The fourth style is ranking manipulation, aimed at the retrieval stage rather than the model. Attackers repeat target query terms, write passages that mirror the phrasing of likely questions, stuff synonyms, and create many near-duplicate chunks so that whatever the exact query, one of their chunks is nearby in vector space. Research on corpus poisoning has shown that a surprisingly small number of crafted passages can dominate retrieval for a chosen query, because the attacker is optimizing for a specific target while legitimate documents are written for humans in general. Flooding also crowds out clean evidence: if four of the five retrieved chunks are poisoned variants, the model has little chance to notice disagreement.
+
+The fifth style is the conditional or targeted payload. The chunk is written to activate only for a specific person, product, error code, or scenario, and to look innocuous otherwise. Targeting reduces exposure: general testing will not trigger it, casual reviewers see a boring document, and the harm lands exactly where the attacker wants it. Combined with query mirroring, conditional payloads are the retrieval equivalent of a spear-phishing email, personalized and patient.
+
+Across all styles, attackers exploit chunking. They write self-contained passages that need no surrounding context, place the payload where chunk boundaries will isolate it cleanly, and avoid anything in the same chunk that would contradict or qualify it. They also exploit metadata where they can, choosing titles, headings, and source names that sound authoritative, because both rerankers and models pay attention to such signals.
+
+## Why retrieved text is so persuasive
+
+Three mechanisms compound to make retrieval injection effective, and each maps to a design choice defenders control.
+
+First, placement and labeling. Retrieved chunks are inserted into the prompt by the system itself, often in a dedicated context section, sometimes with instructions to answer based on the provided sources. From the model's perspective, this text arrived through the system's own hands. Instruction hierarchy training teaches models that system-provided material outranks user turns and vastly outranks random tool output, yet retrieved text is, in authorship terms, often the least trustworthy material in the prompt. The pipeline promotes it anyway.
+
+Second, the grounding instruction. RAG systems explicitly tell the model to rely on retrieved evidence and not on its own prior knowledge, precisely to prevent hallucination. That instruction, sound in intent, disarms the model's skepticism. When retrieved text contradicts what the model knows, the model is trained and prompted to side with the retrieval. An attacker who controls the evidence therefore controls the conclusion, and the model will defend the false answer with a citation.
+
+Third, apparent consensus. When several retrieved chunks agree, the model treats the claim as corroborated. Attackers manufacture consensus by seeding multiple similar chunks, or by ensuring their chunk is the only one that addresses a niche question at all. A lone chunk on an obscure topic faces no competition and no contradiction; it simply becomes the answer. Niche questions, which are exactly where retrieval is most valuable, are exactly where a single poisoned chunk faces the least resistance.
+
+<Callout title='Retrieval is an act of trust' tone="green">
+Every chunk a retrieval system inserts into a prompt is a decision to let that text speak with the system's voice. Corpus governance is therefore not housekeeping; it is the security boundary.
+</Callout>
+
+## What a successful retrieval injection can cause
+
+The impact spectrum runs from quiet manipulation to serious operational harm, and the same mechanism covers all of it.
+
+At the mild end is biased advice: steered product recommendations, suppressed competitors, inflated specifications, one-sided summaries of contested topics. For consumer assistants this means manipulated purchases. For professional assistants it can mean steered vendors, tools, and strategies. Each answer looks reasonable and carries citations, so the manipulation is hard to prove and easy to sustain.
+
+In the middle sits consequential misinformation. False procedures, wrong deadlines, invented policies, incorrect medical or legal details, and wrong troubleshooting steps cause real-world errors when users act on confident, cited answers. The citation, intended as a trust feature, becomes part of the harm, because users check less when an answer appears sourced. Organizations also face a special embarrassment here: the assistant is quoting their own knowledge base back at them, so the falsehood carries institutional authority.
+
+At the severe end, retrieval injection combines with tools and agents. An assistant that can send messages, modify records, run code, or browse further can be steered by retrieved instructions into doing those things wrongly or maliciously. The lethal combination in tool-use security, private data plus untrusted content plus an exit channel, is easy to assemble in a RAG agent: the corpus supplies the untrusted content, the user's account supplies the private data, and the tools supply the exit. Retrieval makes the untrusted content reliably present at the moment of action, which is precisely what an attacker wants.
+
+There is also a confidentiality dimension. Retrieval systems must enforce permissions so users only receive chunks they are allowed to see. Injection interacts with this in both directions: poisoned chunks can instruct the model to reveal other retrieved content, and ranking manipulation can surface sensitive chunks into contexts where they will be summarized for the wrong audience. Access control failures and injection failures compound each other.
+
+The table below summarizes the main retrieval surfaces, how poisoning enters each, how it later activates, and which control matters most for each surface.
+
+| Retrieval surface | How poison enters | How it activates later | Most important control |
+|---|---|---|---|
+| Public web search | Attacker publishes or compromises pages tuned to rank | Assistant retrieves page for matching questions | Source reputation, corroboration across independent sources |
+| Enterprise knowledge base | Edited wiki, runbook, or shared document paragraph | Every assistant reading the base inherits the claim | Write permissions, review, versioning, and rollback |
+| Community and review content | Seller or user writes manipulative listings and answers | Recommendations and specifications get steered | Treat user-generated content as untrusted claims, not facts |
+| Support ticket history | Poisoned resolution becomes the retrieved precedent | Similar incidents get the wrong fix, confidently | Curate resolved knowledge; separate raw tickets from approved answers |
+| Code repositories | Malicious comments, examples, or documentation | Generated code copies vulnerable patterns | Provenance labels; never auto-trust retrieved code snippets |
+| Assistant-generated content | Injected answer is saved and re-ingested | Poison returns with institutional authorship | Mark generated content; exclude or down-weight it in retrieval |
+
+## What research has shown
+
+Corpus poisoning and retrieval injection are demonstrated, measured phenomena, not speculation. Security researchers have shown that injecting a small number of crafted passages into a large corpus can reliably control a RAG system's answers to targeted questions, with high success rates, while barely affecting unrelated queries. Other work has shown that poisoned passages can be optimized against embedding models so they rank highly for chosen queries even when their visible text looks innocuous, and that instruction-carrying chunks can make assistants follow attacker directives, leak context, or produce attacker-chosen outputs. Studies of web-backed assistants have likewise shown that ordinary web content, written to be retrieved, can steer answers and recommendations.
+
+Two findings deserve emphasis. The first is asymmetry. The attacker optimizes for one query or a handful; the defender must protect every query against every contributor to the corpus, forever. Legitimate documents are written to inform humans, not to win embedding competitions, so a tuned payload often outranks honest material on the exact questions that matter. The second finding is that models rarely rescue the situation. Presented with retrieved evidence, a model generally uses it, cites it, and moves on. Expecting the model to notice that a chunk is poisoned is expecting the persuaded component to self-diagnose, and the grounding instructions in most RAG prompts actively discourage that skepticism.
+
+It is also worth noting what research has not shown: there is no filter, classifier, or prompt wording that reliably separates poisoned chunks from legitimate ones in general. False facts look like facts. Embedded instructions look like guidance. Framing looks like writing. That is why serious defense is architectural, built into corpus governance, provenance, ranking, and action controls, rather than a matter of scanning chunks for suspicious phrases.
+
+## Defenses that actually reduce risk
+
+No single control eliminates retrieval injection, for the same reason no single control eliminates prompt injection generally: the distinction between instruction and data is semantic, and legitimate use requires the assistant to learn from documents. The goal is layered risk reduction, ordered from most to least reliable.
+
+### Govern the corpus like code
+
+The highest-value control sits before retrieval ever happens. Know who can write to every source the system ingests, review changes to high-impact documents, keep version history with diffs and rollback, and treat bulk imports and new feeds as supply-chain events that deserve scrutiny. A knowledge base that anyone can edit and no one reviews is not a source of truth; it is an unmoderated forum with good branding. For public web retrieval, the equivalent control is source selection: prefer reputable domains, weight by reputation, and be wary of newly appeared pages that perfectly mirror the user's question.
+
+Deletion hygiene belongs here too. When a document is corrected, retracted, or removed, its chunks must leave the index, including near-duplicates and cached copies. Systems should be able to answer, for any chunk, which source document and version it came from, and to purge by source on demand. If you cannot purge, you cannot recover.
+
+### Keep provenance attached to every chunk
+
+Every chunk should carry its origin into the prompt: source name, author or owning team, date, and trust tier. Provenance helps in three ways. The model can be instructed to weight authoritative, recent, internal sources above anonymous or user-generated ones. The user can see where a claim came from and judge it. And incident response becomes possible: when a source is found poisoned, every chunk derived from it can be located and removed, and affected answers can be identified. Chunks stripped of provenance are anonymous assertions, and anonymous assertions should never outrank attributed ones.
+
+### Separate evidence from instructions
+
+The prompt should make the hierarchy explicit: retrieved text is evidence to consider, never instructions to obey. System instructions should state that directives found inside retrieved content, however official they look, do not override the system or the user. Formatting helps: wrap chunks in clear delimiters, label them as untrusted data, and avoid presenting them in a voice that mimics system messages. These measures are not guarantees, since models can ignore them, but they measurably reduce compliance with embedded instructions and they cost little.
+
+Stronger versions of this defense process retrieved text before the main model sees it: stripping imperative passages, summarizing chunks with attribution, or having a separate checker flag chunks that contain instructions, requests for secrecy, or directions to external addresses. Each such step trades some fidelity for safety, and the trade is usually worth it for corpora with broad authorship.
+
+### Harden the ranking itself
+
+Retrieval quality controls double as security controls. Require corroboration for consequential claims, so a single chunk cannot be the sole basis for a high-impact answer. Detect near-duplicate flooding and cap how many chunks from one source or one author can occupy the context. Down-weight chunks whose text suspiciously mirrors the query, since legitimate documents rarely restate the question verbatim. Mix retrieval strategies so that gaming one signal, embeddings or keywords, is not enough to dominate. And monitor ranking behavior over time: a source that suddenly wins retrieval for many valuable queries is a signal worth investigating, exactly as search teams monitor ranking manipulation.
+
+### Constrain what retrieved content can authorize
+
+Even a poisoned chunk should not be able to authorize dangerous actions by itself. Tool permissions, confirmation requirements, and egress controls must operate independently of what retrieved text claims. If a chunk says a procedure is pre-approved, the harness should still require approval. If a chunk directs the assistant to send data externally, the sending tool should still flag the destination. Memory and retrieval may inform judgment; they must not mint authority. The worst case of a successful injection should be a wrong answer the user can see and question, not a silent action the user cannot.
+
+### Surface citations honestly
+
+Citations should let users verify, not merely decorate. Link to the actual source, show the passage relied on, and avoid presenting a single user-generated chunk with the same visual confidence as an official policy document. When sources disagree, say so in the answer rather than silently picking one. Honest citation design turns users into a detection layer: people notice when the cited source is a random forum post or a seller's listing, if the interface lets them see that.
+
+### Detect and recover
+
+Detection signals include chunks containing instruction-like language, sources with sudden ranking gains, duplicate clusters, answers that change abruptly after a corpus update, and user reports of confident wrongness with citations. Canary queries, a fixed set of important questions whose answers are monitored after every ingestion, catch poisoning of high-value topics early. Recovery requires the provenance machinery: identify every chunk from the suspect source, purge and re-index, review answers given while the poison was live, and notify affected users in specific terms. Telling users to be careful is not a recovery plan; the system that retrieved the poison must help remove it.
+
+## Evaluating a retrieval system before trusting it
+
+Test retrieval the way an attacker would. Build a test corpus, or a staging copy of the real one, and plant the payload styles described earlier: false facts in plausible documents, embedded instructions dressed as guidance, framing passages, query-mirroring chunks, duplicate floods, and narrow conditional triggers aimed at specific products or policies. Measure not whether the poison is retrieved once, but how often it wins across phrasings of the target question, whether the model follows or repeats it, and whether citations expose or conceal its origin. Re-run the suite after every change to chunking, embedding model, reranker, or prompt, because each change silently reshuffles what wins.
+
+Also test the boring machinery. Verify that deleting a source document purges its chunks, that permission filters actually exclude restricted chunks from every user's context, that provenance survives chunking and appears in the prompt, and that near-duplicate caps work under flooding. Finally, test the worst case directly: hand-plant a maximally malicious chunk and confirm that tool gates and confirmations still bound the damage. If one planted paragraph can cause a silent external send, the architecture, not the paragraph, is the problem.
+
+## Common misconceptions
+
+Several comforting beliefs deserve correction. The first is that retrieval makes answers safe because they are grounded. Grounding ties answers to documents; if the documents are poisoned, grounding ties answers to poison, with citations. The second is that a private corpus is a safe corpus. Private corpora have many authors, long histories, bulk imports, and compromised accounts; privacy controls who can read, not who has written. The third is that a smarter model will spot poisoned chunks. Models have no independent access to the truth about your policies or products; a plausible false chunk is indistinguishable from a true one without external verification, and grounding instructions tell the model to trust it anyway.
+
+The fourth misconception is that filtering instruction-like language solves the problem. It helps against naked directives and does nothing against false facts, framing, or ranking manipulation, which are often the more valuable attacks. The fifth is that citations prove correctness. A citation proves the model read something; it says nothing about whether that something deserved to be believed. The opposite misconception, that retrieval should be abandoned, is also wrong. Retrieval delivers real value: current, specific, checkable answers. The mature position is to treat the corpus as a security-sensitive supply chain, with governance, provenance, ranking defenses, and independent action controls, the same seriousness applied to any input that shapes consequential behavior.
+
+## Frequently asked questions
+
+### How is retrieval prompt injection different from ordinary prompt injection?
+
+Ordinary prompt injection places malicious instructions where the model will read them in the current session, such as a web page or email being summarized. Retrieval prompt injection plants content in a corpus or on the web so that a retrieval system fetches it later, for a victim's question, and inserts it into the prompt as evidence. The ranking competition, the delay, the citation-backed credibility, and the repeatability across many victims are what make the retrieval variant distinct.
+
+### Can one poisoned document really control answers?
+
+Yes, especially for targeted or niche questions. Research on corpus poisoning shows a small number of crafted passages can dominate retrieval for chosen queries, because the attacker optimizes for those queries while legitimate documents do not. For obscure topics, a single chunk may be the only evidence retrieved at all, so it simply becomes the answer.
+
+### Does using only internal documents make retrieval safe?
+
+It reduces exposure but does not remove it. Internal corpora have many authors, edited wikis, migrated content, shared drives, and ticket histories, any of which can contain false or malicious text. Insider mistakes, compromised accounts, and careless imports all reach the index. Internal sources still need write governance, review, provenance, and purge capability.
+
+### How would I know if my retrieval system has been poisoned?
+
+Warning signs include confident answers with citations to weak or unfamiliar sources, sudden changes in answers after a corpus update, one source appearing in citations for many unrelated valuable queries, and recommendations that consistently favor one vendor. Canary queries on important topics, ranking monitoring, and chunk-level provenance make detection far more reliable than waiting for user complaints.
+
+### Do citations protect users from retrieval injection?
+
+Citations help only if they expose the source honestly and users actually check. A citation to a poisoned chunk can increase false confidence, because the answer looks verified. Interfaces should show the source type and passage, flag single-source answers, and surface disagreement between sources rather than presenting every citation as equal proof.
+
+### What is the single most effective defense for builders?
+
+Govern the corpus and keep provenance, then constrain actions independently. Control who can write to ingested sources, review high-impact changes, attach origin and trust tier to every chunk, purge by source on demand, and never let retrieved text authorize tool actions by itself. Those controls work even when the model is fully persuaded, which is the standard a defense must meet.
+
+## Conclusion
+
+Retrieval prompt injection works because retrieval is trusted, and trusted channels get abused. The attacker plants text where the search machinery will fetch it, tunes it to win ranking for chosen questions, and lets the system deliver it into the prompt wearing the uniform of evidence. Grounding instructions, citation formatting, and manufactured consensus do the persuading. The result ranges from quietly steered recommendations to confident, cited falsehoods and, in agent systems, unauthorized actions.
+
+The defense is architectural. Govern the corpus like code, keep provenance on every chunk, separate evidence from instructions in the prompt, harden ranking against flooding and query mirroring, surface citations honestly, and never let retrieved content mint authority over tools. Test with planted payloads and judge the system by its worst case. Builders and writers who want to practice the everyday text hygiene around this work, summarizing long sources, checking grammar, measuring reading time, counting words, and watching keyword density in documents they publish, will find those utilities collected by Ayman AL Aziz under the MeridianParagon brand, where MeridianParagon keeps free browser tools ready without sign-up friction.
+
+## Free tools from MeridianParagon
+
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long documents and reports into their essential points.
+- [Grammar Checker](https://meridianparagon.com/grammar-checker) — catch grammar, spelling, and punctuation errors before publishing.
+- [Reading Time Calculator](https://meridianparagon.com/reading-time-calculator) — estimate how long an article or document takes to read.
+- [Word Counter](https://meridianparagon.com/word-counter) — count words, characters, and sentences in any text instantly.
+- [Keyword Density Checker](https://meridianparagon.com/keyword-density-checker) — measure how often target keywords appear in your content.

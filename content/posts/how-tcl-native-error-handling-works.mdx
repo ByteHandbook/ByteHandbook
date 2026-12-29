@@ -1,0 +1,204 @@
+import { Callout } from '@/components/Callout';
+
+## Errors are return values, not exceptions thrown through the floor
+
+Tcl has survived for decades in places where failure is expensive: electronic design automation flows that run for days, test rigs that drive real hardware, network equipment, and embedded interpreters buried inside larger C and C++ programs. A language that lives in those environments needs an error model that is predictable, inspectable, and hard to lose track of. Tcl's native answer is unfashionable in an era of exception hierarchies, and it is also remarkably coherent. In Tcl, every command evaluation finishes with a completion code and a result. Most of the time the code means "everything is fine, here is the value." Sometimes it means "something failed, here is the message." Sometimes it means something entirely different, such as "stop this loop" or "return from this procedure now," and the genius of the design is that all of those outcomes travel through exactly the same channel.
+
+That single channel is the subject of this article. We will look at how completion codes work, how `catch` intercepts them, how the newer `try` command layers structured handling on top of the same machinery, how `error` and `return` manufacture codes deliberately, and how the interpreter preserves diagnostic state in the `errorInfo` and `errorCode` variables and in the options dictionary that modern Tcl passes around. We will also cover the event loop's background error handler, the C API that exposes the same model to embedding programs, and the design habits that separate Tcl code that fails gracefully from Tcl code that fails mysteriously at three in the morning. If you have only ever used `catch` as a blunt "did it work?" test, there is a great deal more machinery underneath, and it rewards understanding.
+
+![Illustration of a Tcl scripting console with curly-brace code blocks and an amber warning signal branching into a catch net, a stack trace ladder, and a return-code arrow](/images/how-tcl-native-error-handling-works.jpg)
+
+## The completion code model
+
+Every Tcl evaluation, whether it is a single command, a script, a procedure body, or a C-implemented command, ends in one of five standard completion codes. `TCL_OK` (0) means normal completion and the result is the value produced. `TCL_ERROR` (1) means an error occurred and the result is an error message. `TCL_RETURN` (2) means a `return` command executed and the enclosing procedure or script should unwind to its boundary. `TCL_BREAK` (3) and `TCL_CONTINUE` (4) are loop control signals. Beyond those, applications can define custom codes with values above the standard range, and a few extensions do exactly that to signal unusual control flow through generic evaluation machinery.
+
+The crucial insight is that `break`, `continue`, and `return` are not special syntax bolted onto the language. They are completions, just like errors, and they propagate upward through nested evaluations until something consumes them. A `while` loop consumes `TCL_BREAK` and `TCL_CONTINUE` and turns them into loop behavior. A procedure invocation consumes `TCL_RETURN` and turns it into the procedure's result. Nothing consumes `TCL_ERROR` by default, so an error keeps propagating to the top of the interpreter, where it is reported. This uniformity is why Tcl control structures can be written in Tcl itself: a user-defined loop command evaluates its body script, inspects the completion code, and decides what to do, exactly as the built-in loops do in C.
+
+It also explains some behaviors that surprise newcomers. A `return` inside a script evaluated by `uplevel` does not return from the procedure that called `uplevel`; it produces a `TCL_RETURN` completion that the caller sees and must handle, because `uplevel` only changes the variable scope, not the completion plumbing. Similarly, an error raised inside a callback evaluated by the event loop has no caller waiting on the stack, so it needs a completely different reporting path, which we will examine later. Once you internalize "evaluation returns a code plus a result plus options," most of Tcl's control flow stops looking like magic and starts looking like plumbing, which is exactly what good error handling should be.
+
+<Callout title='The one-sentence version' tone="green">
+Tcl error handling is a completion-code system: every evaluation returns a code such as ok, error, return, break, or continue, along with a result and an options dictionary, and commands like catch and try intercept, inspect, and optionally re-raise those completions.
+</Callout>
+
+## catch: the original interceptor
+
+The `catch` command is the oldest and most widely used error handling tool in Tcl. It evaluates a script, suppresses the normal propagation of any non-ok completion, and returns the completion code as an integer. Optionally, it stores the result or error message in a variable, and in modern Tcl it can also store the full options dictionary in a second variable. A return value of 0 means success; anything else means the script completed abnormally in some way, and the caller decides what that means.
+
+```tcl
+if {[catch {open $path r} fh opts]} {
+    puts stderr "cannot open $path: $fh"
+    puts stderr "error code: [dict get $opts -errorcode]"
+} else {
+    set data [read $fh]
+    close $fh
+}
+```
+
+Three details matter here. First, `catch` catches everything, not just errors. A `break` or `return` inside the caught script also stops at the `catch` and shows up as code 3 or 2. This is occasionally exactly what you want, for example when implementing a control structure, and occasionally a subtle bug, when a `return` that was supposed to exit the procedure is silently swallowed by an over-broad `catch`. The standard defense is to check the code precisely: treat 1 as an error, and re-raise anything else with `return -options $opts $result` so the original completion continues its journey. Second, the result variable receives the error message on failure, which means the same variable holds a channel name on success and a message on failure; naming it neutrally, or using separate branches immediately, prevents confusion. Third, the options dictionary is where the real diagnostic wealth lives, and ignoring it throws away information you will wish you had.
+
+Because `catch` is so terse, it is often used as a boolean probe: `if {[catch {expr {$x / $y}} quotient]}`. That idiom is fine for genuinely expected failures, such as probing whether a variable exists or a value parses. It becomes harmful when used as a general-purpose silencer. A `catch` with no inspection, wrapped around a large script, converts every bug inside into a quiet no-op, and the program then fails later, somewhere else, for reasons that appear unrelated. Experienced Tcl programmers treat a bare `catch` the way C programmers treat an unchecked return value: occasionally justified, always worth a comment.
+
+## try, on, trap, and finally
+
+Tcl 8.6 added the `try` command, modeled loosely on structured exception handling in other languages but implemented entirely in terms of completion codes. A `try` evaluates a body script, then dispatches to handler clauses based on how the body completed. An `on` clause matches a completion code name such as `error`, `return`, `break`, `continue`, or `ok`. A `trap` clause matches against the error code list, which lets you handle specific categories of error, such as file-not-found, without catching everything. A `finally` clause runs no matter how the body completed, which is the right place for releasing resources. Handlers receive the result and the options dictionary as variables.
+
+```tcl
+try {
+    set fh [open $path r]
+    set data [read $fh]
+} trap {POSIX ENOENT} {msg opts} {
+    puts stderr "missing file: $path"
+    set data ""
+} on error {msg opts} {
+    puts stderr "read failed: $msg"
+    return -options $opts $msg
+} finally {
+    if {[info exists fh]} { close $fh }
+}
+```
+
+The dispatch rules deserve attention. `trap` patterns match a prefix of the error code list, so `trap {POSIX}` catches all POSIX-flavored errors while `trap {POSIX ENOENT}` narrows to one. Clauses are tried in order, and the first match wins. If no clause matches, the completion propagates unchanged, after `finally` runs. If a handler itself raises an error, that new error replaces the old one, again after `finally`. The `finally` clause's own completion is normally ignored unless it errors, in which case its error wins. These rules mirror the semantics programmers expect from `try`/`finally` in other languages, which is precisely the point: `try` gives Tcl code a familiar shape without changing the underlying model.
+
+When should you prefer `try` over `catch`? Use `try` when you need cleanup guarantees, when different error categories deserve different responses, or when the protected region is more than a line or two and readability matters. Use `catch` for compact probes and for code that must run on very old Tcl versions. The two interoperate freely because both are views onto the same completion machinery; a `try` inside a `catch` inside a `try` is unremarkable, and completions pass through each layer according to its rules.
+
+## Raising errors deliberately: error and return
+
+The `error` command manufactures a `TCL_ERROR` completion. In its simplest form it takes a message. It can also take an `errorInfo` argument to supply a custom stack trace prefix and an `errorCode` argument to supply a machine-readable category. The `return` command is the general-purpose completion factory: `return -code error "message"` is equivalent to raising an error, `return -code break` manufactures a break, and `return -level 2` unwinds through two procedure frames instead of one, which is how some control-structure commands implement nonlocal exits.
+
+```tcl
+proc parsePort {text} {
+    if {![string is integer -strict $text]} {
+        return -code error -errorcode {CONFIG BADPORT NOTINTEGER} \
+            "port is not an integer: $text"
+    }
+    if {$text < 1 || $text > 65535} {
+        return -code error -errorcode {CONFIG BADPORT RANGE} \
+            "port out of range: $text"
+    }
+    return $text
+}
+```
+
+The `-errorcode` option is the most underused feature in Tcl error handling. The error code is a list whose first element names a category and whose remaining elements refine it. Built-in categories include `POSIX` followed by the symbolic errno name, `TCL` for interpreter errors with subcategories such as `LOOKUP` for unknown commands and variables, and `ARITH` for arithmetic failures. Application code should define its own top-level category, usually the package or subsystem name, and build a small taxonomy beneath it. Callers can then `trap` on the prefix they care about instead of pattern-matching human-readable messages, which is fragile across versions and locales. Messages are for people; error codes are for programs. Tcl gives you both channels, and good libraries use both.
+
+The `-level` option deserves respect and restraint. `return -level 0` produces a normal result without unwinding at all, which is how a command can return a value that looks like it came from an inner evaluation. Higher levels let a helper procedure act as if it were inlined into its caller, returning directly from the caller. That power is genuinely useful for implementing control structures and assertion helpers, but it makes call graphs harder to follow, so it should be documented loudly wherever it is used. The related `-options` form, `return -options $opts $result`, re-raises a captured completion exactly as it was, preserving code, level, error code, and stack information. It is the correct way to log-and-rethrow, and it is strictly better than re-raising with a fresh `error $msg`, which discards the original diagnostics.
+
+## The options dictionary and the legacy globals
+
+Modern Tcl packages everything known about a completion into an options dictionary. The keys that matter most are `-code`, the numeric completion code; `-level`, how many frames the completion should unwind; `-errorcode`, the machine-readable category list; `-errorinfo`, the human-readable stack trace; and `-errorstack`, a structured, machine-parseable version of the stack. When `catch` or a `try` handler hands you the options, you hold the complete diagnostic record, and `return -options` can replay it faithfully.
+
+Older Tcl code instead reads two global variables. After an error, `::errorInfo` contains the stack trace text and `::errorCode` contains the category list. These globals still exist and are still maintained for compatibility, and interactive users know `errorInfo` well because it is what you print when a script dies and you want to know where. But globals have the usual global problems: any nested evaluation can overwrite them, library code that reads them after calling other code may see the wrong error, and they cannot represent completions other than errors. New code should capture the options dictionary at the point of interception and pass it around as a value. Treat the globals as a debugging convenience and a compatibility shim, not as an API.
+
+The stack trace itself is worth understanding. As an error propagates, each level of evaluation appends context to `errorInfo`: the command being executed, the procedure invocation, the line information where available. The result reads from the innermost failure outward, which is the order you want when diagnosing. Because Tcl is dynamically evaluated, traces can include the actual substituted command text, which is enormously helpful and occasionally sensitive; a trace from a script handling credentials may embed those credentials in the failing command. Production systems that log traces should be aware of that, and some redact aggressively. The structured `-errorstack` avoids some of this by recording command names and argument counts in a parseable form, and tools that need to analyze failures programmatically should prefer it.
+
+<Callout title='Messages are for people, codes are for programs' tone="blue">
+Branch on the error code list, never on the message text. Messages change between versions, get localized, and embed variable data. A trap on a stable category prefix such as POSIX ENOENT or your own package taxonomy keeps working while the wording evolves.
+</Callout>
+
+## Where errors come from
+
+It helps to catalog the sources of `TCL_ERROR` completions, because each source suggests a different handling strategy. Syntax and substitution errors, such as unmatched braces, bad variable names, and unknown commands, usually indicate programmer mistakes; catching them at runtime rarely helps, and the right fix is in the source. Argument errors, where a command receives the wrong number or type of arguments, are likewise mostly bugs, although at system boundaries, where input comes from users or files, they become validation failures that deserve graceful handling. Arithmetic errors, such as division by zero or domain errors in math functions, sit in between: sometimes bugs, sometimes data.
+
+The errors that most deserve deliberate handling are environmental: files that do not exist or cannot be opened, network connections refused, channels that hit end-of-file or reset mid-read, child processes that exit nonzero, and resources that are exhausted. These carry `POSIX` error codes or subsystem-specific categories, they are expected in any long-running program, and the correct response is usually local: retry, fall back, skip the item, or report and continue. A useful rule of thumb is to catch narrowly around the operation that can fail environmentally, handle the specific categories you understand, and let everything else propagate to a top-level handler that logs the full trace and decides whether the program can continue.
+
+Channel and process errors have Tcl-specific wrinkles. Reading from a nonblocking channel can produce a would-block condition that is not an error at all, signaled through `fblocked` rather than a completion. A pipeline opened with `open |...` reports the child's exit status when the channel is closed, so the error surfaces at `close`, not at the read that consumed the output; code that forgets to catch around `close` loses the child's failure entirely. Similarly, `exec` raises an error when the child exits nonzero, with the child's output in the message and a `CHILDSTATUS` error code carrying the pid and status. Knowing where each subsystem surfaces its failures is half of handling them correctly.
+
+## Background errors and the event loop
+
+Everything discussed so far assumes a caller on the stack waiting for a completion. Event-driven Tcl breaks that assumption. When a `fileevent` handler, an `after` callback, a socket accept procedure, or a variable trace raises an error, there is no application frame to propagate to; the event loop itself invoked the script. Tcl routes these background errors to a handler procedure. By default, in `tclsh` the error is reported and the loop continues; in Tk, a dialog typically appears. Applications can install their own handler by defining the `bgerror` procedure in the relevant interpreter, or, in modern Tcl, by setting the `bgerror` handler through the interpreter's configuration.
+
+A production `bgerror` handler should log the message, the error code, and the stack trace, increment whatever health counters the application keeps, and decide whether the error is survivable. It must not itself raise errors, because an error inside the background error handler has nowhere further to go and is reported by a last-resort mechanism. It should also avoid heavy work and re-entrant event processing, since it runs in the middle of event dispatch. The same considerations apply to errors in traces and in `after idle` callbacks: the stack that caused them is gone, so the diagnostic record captured at the point of failure is all you will ever have. This is another argument for rich error codes and against bare messages; in a background error, the code list may be the only machine-readable clue about which subsystem failed.
+
+Coroutines add a related wrinkle. An error inside a coroutine propagates to the point where the coroutine was resumed, which may be far from where it was created, and if the coroutine yields instead of completing, no completion exists yet at all. Code that drives coroutines should wrap each resume in `catch` or `try` and treat an error completion as the coroutine's death certificate, cleaning up whatever state the coroutine owned. The completion model survives all of this intact, which is a testament to its design: whatever the control structure, evaluation eventually produces a code, a result, and options, and something must be prepared to receive them.
+
+## Namespaces, interpreters, and safe evaluation
+
+Tcl's interpreter model shapes error handling in ways that have no direct parallel in single-runtime languages. A process can host many interpreters, each with its own commands, variables, and error state. Evaluating a script in a child interpreter with `interp eval` returns the completion to the parent, where it behaves like any other completion; an error in the child becomes an error in the parent unless caught, with the child's trace preserved. Aliases that cross interpreter boundaries forward completions faithfully, including error codes, which makes them safe building blocks for capability-style designs.
+
+Safe interpreters, which remove dangerous commands such as `open` and `exec`, turn attempted violations into ordinary errors: the command simply does not exist, and the resulting `TCL LOOKUP COMMAND` error can be caught and logged like any other. This is a clean failure mode. Untrusted code cannot distinguish "forbidden" from "nonexistent" unless the host chooses to tell it, and the host's error handling needs no special cases. The same principle applies to resource limits: Tcl can cap command counts and evaluation time in an interpreter, and hitting a limit raises an error that unwinds the offending script. Hosts that run untrusted or semi-trusted scripts should combine safe interpreters, limits, and a `catch` around every evaluation, then inspect the error code to decide whether the script misbehaved or merely failed.
+
+Namespaces interact with errors mostly through naming. An error message that names a procedure by its fully qualified namespace path is far easier to locate than a bare name, and library authors should let Tcl's automatic trace generation do this work rather than hand-writing messages that duplicate it. When a namespace ensemble dispatches subcommands, argument errors should name the ensemble and the subcommand so users can find the right manual page. These are small courtesies, but error text is a user interface, and in a language where errors are values that travel, the quality of that interface compounds.
+
+## The C API: the same model, one level down
+
+For programmers embedding Tcl, the completion model is exposed directly. `Tcl_Eval` and its relatives return the completion code as an `int`, the result is available through `Tcl_GetObjResult`, and error details can be retrieved and manipulated with functions such as `Tcl_SetErrorCode`, `Tcl_AddErrorInfo`, and `Tcl_GetReturnOptions`. A C command implementation signals failure by setting the interpreter result to a message, optionally setting an error code, and returning `TCL_ERROR`. It signals loop control by returning `TCL_BREAK` or `TCL_CONTINUE`, and it can manufacture any completion with the return-options machinery.
+
+Two disciplines matter at this level. First, preserve the original error when adding context. `Tcl_AddErrorInfo` appends to the trace without destroying it, and the equivalent Tcl-level habit is re-raising with `-options`. Wrapping an error in a brand-new message that omits the original is the C equivalent of a bare `catch`: it feels tidy and destroys evidence. Second, respect the reference counting and result ownership rules, because error paths are where leaks and double-frees breed; the success path gets tested constantly, while the failure path runs first in production. The `Tcl_Preserve` and `Tcl_Release` discipline around interpreters that might be deleted during evaluation is part of error handling too, since a callback that deletes its own interpreter turns the next touch into a crash rather than a catchable error.
+
+Extensions that define custom completion codes should choose values that do not collide with the standard five and should document how generic machinery, such as `catch` and `try` `on` clauses, will see them. A custom code that escapes to the top level is reported as an unusual completion rather than an error, which can confuse operators. In practice, most extensions are better served by raising ordinary errors with well-chosen error codes and reserving custom completions for genuine control-flow constructs, exactly as the core does with break and continue.
+
+| Mechanism | Catches | Best for | Main risk |
+| --- | --- | --- | --- |
+| catch | Every completion | Probes, compact checks, control structures | Swallowing return or break by accident |
+| try with on | Named completion codes | Structured handling, cleanup with finally | Handler errors replacing the original |
+| try with trap | Error code prefixes | Category-specific recovery | Taxonomy drift if codes are undocumented |
+| bgerror | Event-loop background errors | Logging and survivability decisions | Handler itself raising an error |
+| return -options | Re-raises a captured completion | Log-and-rethrow without losing diagnostics | Forgetting to re-raise at all |
+
+## Patterns that work in production Tcl
+
+Several patterns recur in mature Tcl codebases, and they are worth adopting wholesale. The first is the narrow guard: wrap exactly the operation that can fail environmentally, handle the categories you understand, and re-raise the rest with its options intact. The second is resource pairing through `finally`, so channels, locks, and temporary files are released on every path, including the paths created by `return` and `break` inside the protected region, which manual cleanup code reliably forgets. The third is translation at boundaries: a low-level subsystem raises `POSIX` errors, the layer above translates them into the application's own taxonomy with context added, and the user interface translates once more into language a human can act on. Each layer adds information; none discards the original code, which remains available at the end of the list or in the logged options.
+
+A fourth pattern is the sentinel result for expected absence. When "not found" is a normal outcome rather than a failure, returning an empty value or a dedicated marker keeps error handling for actual failures and prevents `catch` from being used as control flow. Tcl's own `dict get` raises on a missing key, which is right for configuration that must exist, while code that probes optional keys should test with `dict exists` first. Choosing consciously between "absence is an error" and "absence is a value" at each API boundary is one of the highest-leverage error-handling decisions a library author makes, because it determines whether every caller needs a handler.
+
+A fifth pattern concerns retries. Transient failures, such as a refused connection to a service that is restarting, justify bounded retries with backoff, but only when the error code says the failure is transient. Retrying on a permission error or a syntax error wastes time and can make outages worse. The error code taxonomy is what makes this discrimination possible, which closes the loop: invest in codes at the point of failure, and every layer above gets smarter. Logging follows the same logic. Log the message for humans, the code for aggregation, and the trace for diagnosis, ideally as separate fields, so that a thousand identical failures can be counted as one problem rather than read as a thousand mysteries.
+
+<Callout title='Catch narrowly, re-raise faithfully' tone="amber">
+The two habits that prevent most Tcl error-handling bugs are catching the smallest region that can actually fail and re-raising anything you do not understand with return -options, so the original code, category, and stack trace survive to whoever can act on them.
+</Callout>
+
+## Testing error paths
+
+Error handling that is not tested is a hypothesis. The `tcltest` package supports this directly: tests can declare expected results, expected error messages with matching modes, and expected return codes, so a test can assert that a procedure raises a specific category of error rather than merely that it fails somehow. Good test suites for Tcl libraries include at least one test per documented error code, because the taxonomy is part of the public API and callers will `trap` on it. If a refactor changes a code, a test should fail loudly before a downstream handler silently stops matching.
+
+Fault injection is the next level. Tcl makes it unusually easy: rename a command and replace it with a stub that raises a chosen error, point a configuration at an unwritable path, or evaluate the code under test in a child interpreter where selected commands are aliased to failing versions. Because commands are just names resolved at evaluation time, substituting a failing implementation requires no mocking framework. Event-driven code needs its background paths tested too: invoke the handler directly with bad input, and verify that `bgerror` logging fires and the application state remains consistent. The goal is not coverage for its own sake; it is confidence that when production fails, and it will, the failure lands in a handler that has executed before.
+
+## Common pitfalls
+
+The classic pitfalls are worth listing plainly. Swallowing completions with an unchecked `catch` hides bugs and breaks `return` and `break`. Matching on message text breaks across versions. Reading `::errorInfo` after calling other code reads the wrong error. Forgetting that `close` on a pipeline surfaces the child's exit status loses process failures. Raising errors with `error` inside a `finally` clause masks the original failure. Using `return -level` without documenting it makes callers' control flow unpredictable. Treating every error as retryable creates retry storms; treating none as retryable makes transient blips fatal. And logging only the message, without code or trace, guarantees that the postmortem starts from nothing.
+
+A subtler pitfall is error handling that changes timing or state in event-driven programs. A handler that calls `update` or waits with `vwait` while recovering can re-enter the event loop and process events against half-repaired state. Recovery code should be as synchronous and as small as possible: record what happened, restore invariants, and schedule any larger repair as a fresh event. Similarly, a `bgerror` handler that pops up a modal dialog in an unattended system converts a recoverable error into a hung process. The completion model gives you the information; the discipline of what to do with it, and when, is still yours.
+
+## How Tcl compares with exception-based languages
+
+Programmers arriving from Python, Java, or C++ often ask where Tcl's exception classes are. The honest answer is that Tcl chose a different point in the design space. There is no class hierarchy, no checked exceptions, and no stack unwinding that runs destructors, because there are no destructors; cleanup is explicit through `finally` or through the many Tcl idioms built on traces and channel events. In exchange, Tcl gets uniformity: control flow and failure share one mechanism, user-defined control structures are first-class, and the boundary between Tcl code and C code carries completions without translation layers. The error code list plays the role that exception types play elsewhere, with prefix matching standing in for subclass matching. It is less rigid and more convention-driven, which suits a language whose other major design commitment is that everything is a string and commands are resolved dynamically.
+
+Neither model is strictly better. Exception hierarchies give static tooling more to check and make categories discoverable through type declarations. Tcl's model gives embedding hosts and script authors a smaller, more uniform surface and makes the diagnostic record a plain value that can be stored, transmitted, and replayed. What matters is using the model you have as it was designed: in Tcl, that means codes and options, narrow catches, faithful re-raises, and a background handler that treats event-loop errors as first-class events rather than surprises.
+
+## Frequently asked questions
+
+### What is the difference between catch and try in Tcl?
+
+`catch` evaluates a script and returns the numeric completion code, optionally storing the result and options. It intercepts every completion, including return and break. `try` dispatches to handler clauses: `on` matches completion code names, `trap` matches error code prefixes, and `finally` guarantees cleanup. Use `catch` for compact probes and `try` for structured handling with cleanup or category-specific recovery. Both are built on the same completion machinery.
+
+### How do I re-raise an error without losing the stack trace?
+
+Capture the options dictionary in `catch` or in a `try` handler, then use `return -options $opts $msg`. This replays the original completion with its code, level, error code, and stack information intact. Raising a fresh error with `error $msg` discards the original diagnostics and makes the failure look like it originated in your handler.
+
+### What should go in an error code?
+
+A list whose first element is your package or subsystem name, followed by progressively more specific elements, for example a configuration category, a setting name, and a reason. Callers match prefixes with `trap`, so design the hierarchy from general to specific and treat it as public API. Keep human-readable detail in the message, not in the code.
+
+### Why did my return statement stop working inside a catch?
+
+Because `catch` intercepts all completions, including `TCL_RETURN` and `TCL_BREAK`, and turns them into its integer return value. If the caught script is supposed to return from the enclosing procedure, check the code and re-raise non-error completions with `return -options`. Alternatively, restructure so the `catch` wraps only the operation that can fail.
+
+### How are errors in event handlers reported?
+
+They become background errors, routed to the `bgerror` handler for the interpreter, because no application frame is waiting on the stack. Install a handler that logs the message, error code, and trace, decides whether the error is survivable, and never raises an error itself. The same applies to `after` callbacks, file events, and traces.
+
+### Are errorInfo and errorCode still worth using?
+
+They remain useful interactively and for compatibility with older code, but new code should capture the options dictionary from `catch` or `try` instead. The dictionary is a value that cannot be overwritten by nested evaluations, and it carries the code, level, category, and both human-readable and structured stack information in one place.
+
+## Conclusion
+
+Tcl's native error handling is a completion-code system with unusual uniformity and longevity. Every evaluation produces a code, a result, and an options dictionary; `catch` and `try` intercept those completions at different levels of structure; `error` and `return` manufacture them deliberately; error code lists give programs a stable taxonomy to branch on while messages serve the humans; `bgerror` covers the event loop where no caller exists; and the C API exposes the identical model to embedding programs. Used as designed, with narrow catches, faithful re-raises, documented error codes, tested failure paths, and a serious background handler, it supports the long-running, failure-sensitive systems Tcl is famous for. This article was prepared for ByteHandbook, the computer science and technology publication by Ayman AL Aziz, and readers who appreciate this kind of precise, practical systems explanation will find the same spirit across MeridianParagon, the free browser-based tools platform from the same maker, where everyday developer utilities run instantly without an account.
+
+## Free tools from MeridianParagon
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code before reviewing error-handling logic.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed code for APIs and configuration.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test patterns against log lines and error messages safely.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format queries so database failures are easier to trace.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes for verifying files and releases.

@@ -1,0 +1,323 @@
+import { Callout } from '@/components/Callout';
+
+## Catching failure inside a tool that has no exceptions, no try block, and almost no mercy
+
+![A stream of terminal text lines flowing through a sed processor, with malformed lines diverted into an amber error branch while valid lines continue through pattern space and hold space chambers](/images/how-sed-native-error-handling-works.jpg)
+
+Every programmer eventually writes a sed command that works perfectly on the sample file and then quietly corrupts something in production. The substitution matched more than expected. The input contained a line shape nobody anticipated. A file was missing, a delimiter appeared inside the data, a range address never closed, and sed — cheerful, ancient, and utterly unbothered — exited with status zero while producing output that was wrong. That experience teaches the central fact of this article: sed has no native error handling in the sense modern languages mean it. There is no exception type, no `try` and `catch`, no stack trace, no error object you can inspect. What sed does have is a small, sharp set of primitives — exit statuses, a substitution-success flag you can branch on, quit commands that carry a code, addresses that act as guards, a hold space that can remember what went wrong, and a surrounding shell that can be taught to notice failure — and native error handling in sed means assembling those primitives into a discipline. Done well, a sed script can validate its input line by line, divert malformed records to a separate stream, refuse to emit partial output, report exactly which line failed, and exit with a status a pipeline or CI job can act on. Done badly, it fails silently, which is the worst failure mode a text-processing tool can have.
+
+This article explains how sed native error handling works from first principles. We will start by separating the three different things people mean by "error" in a sed program — invocation errors, I/O errors, and data errors — because sed treats each one completely differently, and only the third is really yours to design. We will then examine exit codes in GNU sed and BSD sed, including the `q` and `Q` commands that let a script choose its own status. Next comes the heart of the technique: the `t` and `T` branch commands, which test whether a substitution succeeded and turn that single bit of information into validation logic, dispatch tables, and retry loops. From there we will build guard patterns with addresses and negation, use the hold space as an error accumulator, write malformed lines to a side file with the `w` command, and structure whole scripts so that failure is loud, located, and recoverable. We will cover portability traps between GNU and BSD sed, the interaction with shell options such as `pipefail` and `set -e`, testing strategies for error paths, and a complete worked example: a configuration-file normalizer that validates every line and refuses to produce output it cannot vouch for. The goal is a mental model precise enough that you can predict, for any sed script you write, exactly what happens when the input is not what you hoped.
+
+<Callout title="The one-sentence version" tone="green">
+Sed has no exceptions, so native error handling means combining its exit statuses, the substitution-success flag tested by `t` and `T`, address guards, the hold space, and side-file writes into a validation discipline — and wrapping the whole script in shell checks so that failure is loud instead of silent.
+</Callout>
+
+## Three kinds of error, three completely different mechanisms
+
+The first step is taxonomy, because most confusion about sed error handling comes from expecting one mechanism to cover all three failure classes.
+
+**Invocation errors** happen before any input is read. The script does not parse: an unterminated `s` command, an unknown command letter, a bad regular expression, a missing closing brace, an invalid option on the command line. Sed reports these on standard error with a message that usually names the script position, and exits with a nonzero status — typically 1 in GNU sed. There is nothing to handle inside the script, because the script never ran. Your only defenses are testing, linting by dry-running against empty input, and checking the exit status in the calling shell.
+
+**I/O errors** happen while sed runs. An input file does not exist or cannot be read. A `w` command targets a directory that is not writable. The output pipe closes early because a downstream command exited, and sed receives SIGPIPE. Disk fills during an in-place edit. For missing input files, GNU sed prints a diagnostic, continues with any remaining files, and exits nonzero at the end. For write failures the behavior is less tidy: errors may surface only when buffers flush at exit, which is why checking the exit status after the command — not assuming success because output appeared — matters so much.
+
+**Data errors** are the interesting class, and the one this article is about. The script is valid, the files are readable, but the content violates your assumptions: a field that should be numeric contains letters, a record is missing its delimiter, a date is in the wrong format, a required key appears twice, a line is empty where emptiness is meaningless. Sed knows nothing about your assumptions. A substitution that matches nothing is not an error to sed; it is a perfectly ordinary no-op. The entire craft of native error handling is converting "this line does not look the way I require" into something sed can act on: a branch taken or not taken, a line written to an error file, a counter incremented in the hold space, a quit with a nonzero code.
+
+| Error class | Example | Who detects it | Exit status | Your tool |
+| --- | --- | --- | --- | --- |
+| Invocation | Unterminated `s/old/new` | Sed parser | Nonzero, immediately | Testing, dry runs |
+| I/O | Missing input file | Sed runtime | Nonzero at end | Shell status checks |
+| I/O | Broken output pipe | Operating system | Signal termination | `pipefail`, SIGPIPE awareness |
+| Data | Non-numeric field | Nobody, by default | Zero — silent | `t`/`T` branching, guards |
+| Data | Duplicate required key | Nobody, by default | Zero — silent | Hold-space accumulation |
+| Data | Malformed record shape | Nobody, by default | Zero — silent | Validation substitutions, `w` side file |
+
+Read the last three rows again, because they are the whole problem. The default outcome of a data error in sed is success. Every technique that follows exists to move data errors out of the silent-zero row and into a row where something — a human, a pipeline, a monitoring system — finds out.
+
+## Exit statuses: what sed promises and what it does not
+
+When sed finishes normally, it exits with status 0. When it cannot open an input file, GNU sed exits with status 2 in many builds for file errors and 1 for script errors, though the exact mapping has varied across versions and implementations, and POSIX only guarantees zero versus nonzero. BSD sed similarly distinguishes some cases but with its own conventions. The portable rule is therefore simple and strict: treat any nonzero status as failure, never branch on the specific value unless you have verified it on every platform you deploy to, and never assume that status 0 means the output is correct — it means only that sed itself did not stumble.
+
+The script, however, can choose its own exit status. In GNU sed, the `q` command accepts an optional numeric argument: `q 3` prints the pattern space (unless `-n` suppresses it), stops processing, and exits with status 3. Its sibling `Q` does the same without printing. BSD sed also supports an exit-code argument to `q` in modern versions, though older releases and some minimal implementations do not, which makes `q N` a feature to verify rather than assume if your script must run everywhere. This single capability transforms sed from a filter that can only succeed into a validator that can say no:
+
+```bash
+# Fail loudly if any line is not a key=value pair
+sed -n '
+  /^[A-Za-z_][A-Za-z0-9_]*=/p
+  /^[A-Za-z_][A-Za-z0-9_]*=/!{ s/^/BAD LINE: /; w /dev/stderr; Q 1; }
+' config.txt
+```
+
+That sketch already contains three ideas we will develop: an address guard that recognizes good lines, negation to catch everything else, and `Q 1` to convert a data error into a process failure. It also contains a flaw — it quits at the first bad line, which may or may not be what you want. Sometimes failing fast is correct; sometimes you want to collect every error and report them all. Sed can do both, but the designs differ, and choosing consciously is part of the craft.
+
+One more exit-status subtlety deserves emphasis: in-place editing with `-i`. GNU sed writes to a temporary file and renames it over the original. If the script quits early with `Q 1`, the rename still happens with whatever output was produced before the quit, unless you structure the workflow to edit a copy and only replace the original after success. For validation-heavy work, the safe pattern is to write to a new file, check the status, and move it into place only on success — letting the shell, not sed, own the atomicity decision.
+
+<Callout title="Status zero means sed survived, not that your data did" tone="amber">
+The most dangerous sed bug is a script that exits 0 while emitting wrong output. Treat exit status as a necessary condition for success, never a sufficient one, and design validation so that bad data forces a nonzero status instead of passing through quietly.
+</Callout>
+
+## The substitution flag: sed's single bit of feedback
+
+If exit codes are how a sed script talks to the shell, the substitution flag is how a sed script talks to itself. Every time an `s` command succeeds — actually replaces something — sed sets an internal flag. The `t` command branches to a label if that flag is set, and clears it. The `T` command, a GNU extension now widely available, branches if the flag is not set. Reading a new input line also clears the flag. That is the entire feedback mechanism: one bit, set by success, consumed by branching. Astonishingly, it is enough to build validation, dispatch, and loops, because a substitution can be designed to succeed exactly when a line is well-formed.
+
+The idiom looks like this:
+
+```bash
+sed '
+  s/^\([0-9]\{4\}\)-\([0-9]\{2\}\)-\([0-9]\{2\}\)$/\1\/\2\/\3/
+  t good
+  s/^/INVALID DATE: /
+  b
+  :good
+' dates.txt
+```
+
+Here the substitution is both the transformation and the test. If the line is a well-formed ISO date, the substitution succeeds, `t good` jumps over the error marking, and the reformatted date flows on. If the line is anything else, the flag stays clear, execution falls through, and the line is branded as invalid. Notice what did not happen: sed did not raise an error for the malformed line. The script author arranged for malformation to be detectable, by making success and validity coincide. That arrangement — designing substitutions whose success means "this input was acceptable" — is the foundational move of native error handling.
+
+Several properties of the flag need to be internalized, because each one is a trap for the unwary.
+
+First, the flag is cleared by reading a new line and by a `t` or `T` command that tests it — but not by other commands. If you perform two substitutions and then test, you learn only whether at least one of them succeeded since the last test, not which. Scripts that need per-substitution verdicts must test immediately after each substitution, or use a clearing trick: a dummy `t` to a label on the next line, which consumes and clears the flag without changing control flow in any visible way.
+
+Second, a substitution that replaces text with identical text still counts as success. `s/foo/foo/` sets the flag. This is occasionally useful — it lets you test for the presence of a pattern without modifying the line — and occasionally a bug, when a normalization step "succeeds" on data that needed no change but also was not validated.
+
+Third, the `g` flag and occurrence numbers interact with success in the obvious way: the substitution succeeds if it replaced at least one occurrence. A validation substitution anchored with `^` and `$` therefore tests the whole line, which is usually what you want; an unanchored one tests only that the pattern occurs somewhere, which is a much weaker claim than most authors intend.
+
+Fourth, `T` is not in the original POSIX specification, though GNU sed, modern BSD sed, and BusyBox sed all provide it. For maximum portability, `T label` can be simulated by inverting the logic — branch over the error handling with `t` when the substitution succeeded — and many production scripts do exactly that, structuring code as "if good, skip the bad path" rather than "if bad, jump to the error path."
+
+## Branching architecture: labels, dispatch, and structured failure
+
+Labels and the `b` command turn sed into a small state machine, and error handling is where that state machine earns its keep. A well-structured validating script typically has a recognizable shape: a series of guard tests at the top, each branching to a shared error handler; a main transformation path in the middle; and labeled sections at the bottom for error reporting and cleanup. Because sed has no functions, the shared error handler is reached by branching, and returning from it is impossible in the call-and-return sense — you branch in, and you branch out to a continuation label, or you quit. Designing those flows explicitly, rather than letting execution fall through labels by accident, is what separates maintainable sed from write-only sed.
+
+A dispatch pattern illustrates the idea. Suppose a log file contains records tagged by severity, and unknown tags are data errors:
+
+```bash
+sed -n '
+  /^INFO /  { s/^INFO //;  w info.log;  b; }
+  /^WARN /  { s/^WARN //;  w warn.log;  b; }
+  /^ERROR / { s/^ERROR //; w error.log; b; }
+  # Anything reaching here matched no known tag
+  s/^/UNKNOWN TAG: /
+  w /dev/stderr
+  Q 1
+' app.log
+```
+
+Each guard consumes its case and branches to the end of the script with a bare `b`, so reaching the bottom is proof that no guard matched. The fall-through position becomes the error handler. This is the sed equivalent of a `default:` case that throws, and it is far safer than the common alternative — a chain of substitutions with no catch-all — where unknown records pass through unmodified and indistinguishable from processed ones.
+
+The same architecture supports per-field validation in structured records. Split the problem into stages: first verify the record has the right number of fields, then verify each field's shape, then transform. Each stage is a substitution designed to succeed only on valid input, followed by a `t` branch over the error path, or a `T` branch into it. Staging matters because it produces precise diagnostics: "field 3 is not numeric" is actionable, while "line invalid" sends a human back to eyeballing raw data.
+
+Loops are the third branching pattern, and they matter for error handling in a subtler way: normalization that must repeat until stable. Collapsing repeated separators, stripping nested quoting, or removing thousands separators all need "repeat while the substitution keeps succeeding":
+
+```bash
+sed ':again
+  s/\([0-9]\),\([0-9]\{3\}\)/\1\2/
+  t again'
+```
+
+The loop terminates because each successful pass strictly reduces the number of commas in numeric context, so eventually the substitution fails, the flag stays clear, and `t` falls through. Error-handling relevance: a loop whose substitution can succeed forever on adversarial input is a hang, and a hang in a pipeline is an availability error. Every `t`-loop should have an argument for termination — each iteration must make measurable progress — and that argument should be obvious from the pattern.
+
+## Address guards and negation: deciding before transforming
+
+Substitution branching tests after attempting a change. Address guards test before acting, and they are the other half of the validation toolkit. An address is a regular expression, a line number, a range, or — in GNU sed — a step expression such as `1~2` for odd lines. Appending `!` negates the address, applying the command to every line the address does not match. Guards let a script state its preconditions declaratively:
+
+```bash
+# Only transform lines that look like assignments; flag the rest
+sed '
+  /^[[:space:]]*#/b          # comments pass through untouched
+  /^[[:space:]]*$/b          # blank lines pass through untouched
+  /^[A-Za-z_][A-Za-z0-9_]*=/!{
+    s/^/ERROR: not an assignment: /
+    b
+  }
+  s/ *= */=/
+' settings.conf
+```
+
+Two habits make guards effective. The first is ordering: cheapest and most permissive pass-through cases first, strict validation next, transformation last, so that by the time a transformation runs, the line has already survived every check. The second is exhaustiveness: ask, for every line shape that could arrive, which guard catches it. If the honest answer for some shape is "none, it falls through to the transformation," that shape is an unhandled data error waiting for its moment.
+
+Range addresses deserve special caution in error handling. A range such as `/BEGIN/,/END/` starts at the first match of the first pattern and ends at the next match of the second. If the closing pattern never appears — a truncated file, a typo in a marker — the range silently extends to end of file, and every subsequent line gets the range's treatment. GNU sed's `0,/END/` form and the `\%regexp%` address syntax help with some edge cases, but the robust defense is structural: if your format has begin and end markers, validate marker pairing explicitly, perhaps in a pre-pass, rather than trusting ranges to notice a missing terminator. They will not notice. Ranges have no concept of "unterminated"; they simply continue.
+
+The `$` address, matching the last line, enables end-of-file checks: verifying that a required trailer exists, emitting a summary, or flushing accumulated error state from the hold space. Combined with negation it also supports "every line except the last must end with a comma" style validation in generated lists. Remember, though, that `$` is only known to be the last line when sed is reading a file or has buffered ahead; in a pipe, GNU sed still handles it correctly by looking ahead, at a small latency cost that matters only in interactive streaming.
+
+
+## The hold space as an error accumulator
+
+Everything so far decides a line's fate using only that line. Real validation often needs memory: count the errors and report the total, remember which keys have been seen to catch duplicates, accumulate malformed lines and print them together at the end, or suppress all normal output if any error occurred anywhere. Sed's only memory is the hold space — a second buffer, initially empty, manipulated by `h` (copy pattern to hold), `H` (append pattern to hold with a newline), `g` (copy hold to pattern), `G` (append hold to pattern), and `x` (exchange the two). Native error handling uses the hold space as an accumulator, and the patterns are worth learning precisely because they are also where sed scripts become hard to read.
+
+The error-counting pattern encodes a tally as a string of markers. Each time a bad line is found, append a marker to the hold space; at end of file, test whether the hold space is empty and choose the exit status accordingly. Because the hold space is not directly testable, the script swaps it into the pattern space at the last line and branches on its content:
+
+```bash
+sed -n '
+  /^[0-9]\+$/p
+  /^[0-9]\+$/!{
+    s/^/BAD: /
+    w /dev/stderr
+    H
+  }
+  $ {
+    x
+    /./Q 1
+  }
+' numbers.txt
+```
+
+Walk through it: valid lines print. Invalid lines are reported to standard error and appended to the hold space with `H`. On the last line, `x` exchanges pattern and hold, so the pattern space now contains every bad line (or nothing but the initial empty content if there were none). The address `/./` matches if any character is present, and `Q 1` converts "at least one error occurred" into a failing exit status. This collect-then-fail design is usually friendlier than fail-fast for batch validation, because one run surfaces every problem instead of forcing a fix-rerun-fix cycle per error. Its cost is memory: the hold space grows with every bad line, which is fine for configuration files and dangerous for unbounded streams. For large inputs, accumulate a count rather than the lines themselves, or write bad lines to a side file with `w` and keep only a marker in the hold space.
+
+Duplicate detection uses the hold space as a seen-set. Append each key to the hold space in a delimited form, and before accepting a new key, test whether it already appears there. The test requires bringing the hold space into view — typically by appending it to the pattern space with `G` and matching against the combined text with careful anchoring so that key `port` does not false-positive against key `portable`. Delimiters are the whole game: store keys wrapped in a character that cannot occur in a key, such as newline or a control character inserted via the script, and match the wrapped form. This is doable and occasionally exactly the right tool, but it is also the point where honesty is required: if your validation needs a real set, a real counter with arithmetic, or structured diagnostics, awk or a general-purpose language will serve you better than heroic sed. Native error handling has a scope, and recognizing its edge is part of using it well.
+
+The hold space also enables the all-or-nothing output pattern. Buffer transformed lines instead of printing them, and at end of file print the buffer only if no error marker is present. For small files this gives transactional behavior inside sed itself. For large files, prefer the shell-level version — write to a temporary file, check status, rename — which gets the same guarantee without holding the entire output in a buffer that sed copies on every append. Appending line by line to a growing hold space is quadratic in the size of the buffer, a performance trap that has bitten many scripts that worked beautifully on test files.
+
+## Side files, standard error, and diagnostics a human can act on
+
+An error nobody can locate is barely better than an error nobody notices. Sed offers three reporting channels: writing lines to a named file with the `w` command or the `w` flag on a substitution, writing to standard error by targeting `/dev/stderr` where the platform supports it, and printing diagnostics into the normal output stream, clearly prefixed so downstream tools can separate them. Each has a place. Side files suit batch jobs that quarantine bad records for later inspection. Standard error suits interactive and pipeline use, keeping the data stream clean. In-stream marking suits formats where the consumer already understands error records.
+
+Line numbers make diagnostics actionable, and sed can provide them: the `=` command prints the current input line number. Combining `=` output with the offending line takes a little choreography, since `=` prints immediately rather than placing the number in the pattern space. A common approach in GNU sed is to use the `F` command for the filename and `=` for the line number as separate diagnostic lines before the branded record, accepting a multi-line report format. Another approach counts lines manually in the hold space, incrementing a unary tally per line — workable for small files, painful beyond them. For serious diagnostics with filenames and line numbers, this is another honest boundary where awk's `FNR` and `FILENAME` variables simply fit the job better. Within sed, the pragmatic standard is: brand the bad line with a distinctive prefix, send it to standard error or a side file, and make the exit status nonzero. A human with the branded line can find it with a text search; a pipeline with the status can stop.
+
+One warning about `/dev/stderr` as a `w` target: it works on Linux and macOS, where it is a real path, but it is not portable to every environment sed runs in, and opening it for writing truncates nothing because it is a device, not a regular file — behavior that surprises people who expect file semantics. Similarly, the same side file named by two `w` commands is opened once and shared, while naming it in two separate sed invocations truncates it each time. Know which behavior your design assumes.
+
+## The shell around sed: pipefail, set -e, and pipeline honesty
+
+Native error handling does not end at sed's process boundary, because sed almost always runs inside a pipeline, and pipelines have their own silent-failure mode: by default, a pipeline's exit status is the status of its last command. If sed fails in the middle of `sed ... | sort | uniq > out.txt`, the shell reports the status of `uniq`, and the failure vanishes. Bash's `set -o pipefail` fixes this by returning the last nonzero status in the pipeline, and any script that relies on sed validation inside a pipeline needs it. The `PIPESTATUS` array offers finer control when a script must know exactly which stage failed.
+
+`set -e` interacts with sed validation in ways that surprise people. A validating sed that exits nonzero as part of a condition — `if sed ...; then` — does not trigger exit, which is correct and useful. The same command standing alone does trigger exit, which may be intended fail-fast behavior or an abrupt termination that skips cleanup. And a sed failure inside a command substitution assigned to a variable behaves differently again across shells. The discipline is to decide, per invocation, whether failure should abort the script, branch to recovery, or be recorded and continued past — and then write the shell code that implements that decision explicitly, rather than inheriting whatever `set -e` happens to do in that syntactic position.
+
+SIGPIPE deserves its own paragraph. When a downstream command such as `head` exits after reading enough lines, sed's next write raises SIGPIPE and sed dies with a signal status. In a `pipefail` world this can turn a perfectly normal `sed ... | head` into a reported failure. The fixes are contextual: avoid `head` on validating pipelines, consume the full stream with a tool that reads to end, or explicitly tolerate the SIGPIPE status (141 in bash convention) when truncation is intentional. What you must not do is disable `pipefail` globally to make the noise stop, because that reopens the silent-failure hole for every other stage.
+
+Temporary-file discipline completes the shell picture. The safe replacement pattern — sed writes `file.tmp`, the shell checks status, then `mv file.tmp file` — gives atomicity, preserves the original on failure, and lets you keep the failed output for debugging. Add a trap to clean up temporaries on interruption, use `mktemp` in the same directory as the target so the rename stays on one filesystem, and preserve permissions and ownership consciously, since the new file inherits the temporary's metadata, not the original's. GNU sed's `-i` handles some of this for you, but as noted earlier, it renames even when the script quits with an error code, so validation-first workflows should own the rename themselves.
+
+<Callout title="Validation is a pipeline property, not a command property" tone="blue">
+A sed script that correctly exits nonzero still fails silently if the pipeline discards its status. Pair every validating sed with `pipefail`, explicit status checks, and write-to-temp-then-rename, or the careful branching inside the script accomplishes nothing.
+</Callout>
+
+## Portability: GNU sed, BSD sed, and the features you can count on
+
+Error-handling scripts lean on exactly the sed features that vary most between implementations, so portability needs deliberate attention. The `T` command exists in GNU sed, modern BSD sed (macOS and the BSDs), and BusyBox, but not in strict POSIX or very old implementations; the `t`-with-inverted-logic simulation is the portable fallback. Exit-code arguments to `q` and the `Q` command itself are GNU extensions that BSD sed has since adopted in large part, but older macOS releases and minimal embedded seds may reject them, in which case the fallback is to print a sentinel error record and let the shell grep for it and set the status. In-place editing flags differ famously: GNU `-i` takes an optional attached suffix, BSD `-i` requires a suffix argument (possibly empty), and scripts that must run on both should avoid `-i` entirely in favor of the temporary-file pattern, which also happens to be the safer error-handling design. Extended regular expressions via `-E` are now supported by both GNU and BSD sed and are far more readable for validation patterns than basic regular expressions with escaped grouping; `-r` is the older GNU spelling. The `\+` and `\?` operators in basic expressions are GNU extensions. Case-insensitive matching with the `I` flag is GNU; BSD offers it in recent versions. Word-boundary escapes differ. The practical approach is to pick a target set, verify the features you use on each member with a tiny probe script in CI, and prefer the portable subset — `t` branching, address guards, hold space, `w` side files — for anything that must run unattended on machines you do not control.
+
+Regular expression dialect differences bite validation specifically. A pattern that accepts exactly the right lines under GNU sed may accept more, or fewer, under a different engine if it relies on extensions such as `\s`, `\w`, or interval expressions with nonstandard syntax. Character classes like `[[:digit:]]` and `[[:space:]]` are portable and locale-aware; explicit ranges like `[0-9]` are portable and locale-proof. For validation, locale-proof usually wins: you want to accept the digits your format defines, not whatever the current locale considers a digit. Anchoring discipline is portable everywhere and remains the single highest-value habit: a validation pattern without `^` and `$` is a substring search wearing a validator's clothes.
+
+
+## A complete worked example: the configuration normalizer that refuses bad input
+
+Pull the threads together in a realistic job. A deployment pipeline consumes a configuration file of `key = value` lines, with comments and blank lines allowed, keys restricted to lowercase letters, digits, and underscores, values required to be non-empty, and duplicate keys forbidden. The output must be normalized `key=value` lines sorted by key — but only if the entire input is valid; otherwise the pipeline must stop with every problem reported. Here is a sed-centered implementation with shell-owned atomicity:
+
+```bash
+#!/usr/bin/env bash
+set -o pipefail
+
+input=$1
+tmp=$(mktemp "$(dirname "$input")/.config.tmp.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+
+# Stage 1: validate and normalize. Bad lines go to stderr,
+# a marker accumulates in the hold space, exit status reports.
+sed -n '
+  /^[[:space:]]*#/b
+  /^[[:space:]]*$/b
+  s/^[[:space:]]*\([a-z][a-z0-9_]*\)[[:space:]]*=[[:space:]]*\([^[:space:]][^=]*[^[:space:]]\)[[:space:]]*$/\1=\2/
+  t emit
+  s/^/ERROR: malformed config line: /
+  w /dev/stderr
+  H
+  b
+  :emit
+  p
+  $b done
+  b
+  :done
+  x
+  /./Q 1
+' "$input" > "$tmp"
+```
+
+Wait — there is a bug in that sketch, and catching it is instructive. The end-of-file check under `$` is only reached by lines that fall through to it, but comment lines, blank lines, and bad lines all branch away with `b` before reaching the `$` block, so if the last line is a comment, the accumulated error state is never tested and the script exits zero despite earlier errors. This is the classic sed control-flow bug: every path through the script must pass the final check on the last line. The fix is to route all paths through a common ending, or to perform the last-line test in a way no branch can skip — for example, by testing `$` at the very top of the script before any branching, stashing the verdict, or restructuring so that per-line handling branches to a `:finish` label that contains the `$` test rather than branching to end-of-script. A corrected structure sends every case to `:finish`:
+
+```bash
+sed -n '
+  /^[[:space:]]*#/b finish
+  /^[[:space:]]*$/b finish
+  s/^[[:space:]]*\([a-z][a-z0-9_]*\)[[:space:]]*=[[:space:]]*\([^[:space:]][^=]*[^[:space:]]\)[[:space:]]*$/\1=\2/
+  t emit
+  s/^/ERROR: malformed config line: /
+  w /dev/stderr
+  H
+  b finish
+  :emit
+  p
+  :finish
+  $ {
+    x
+    /./Q 1
+  }
+' "$input" > "$tmp" || { echo "config validation failed" >&2; exit 1; }
+
+sort "$tmp" > "$tmp.sorted" && mv "$tmp.sorted" config.normalized
+trap - EXIT
+rm -f "$tmp"
+```
+
+Duplicate detection is deliberately left to a second stage — `sort` followed by a duplicate check on keys — because sorting makes duplicates adjacent and trivially detectable, whereas hold-space set membership in sed is quadratic and fiddly. That division of labor is itself a lesson: native sed error handling is excellent at per-line shape validation and error accumulation, and the surrounding pipeline should handle the checks other tools do better. The overall contract, though, is what matters: valid input produces normalized output and status zero; invalid input produces every diagnostic on standard error, no output file replacement, and a nonzero status the pipeline cannot ignore.
+
+Test this script the way you would test any validator: a valid file, a file with one bad line in the middle, a file whose last line is bad, a file whose last line is a comment after an earlier bad line (the bug above), an empty file, a file with only comments, values containing equals signs, values with trailing spaces, uppercase keys, and a missing input file. Each case asserts both the exit status and the output, because asserting only one is how silent corruption ships. Error paths deserve the same test coverage as success paths — arguably more, since they run rarely and therefore rot quietly.
+
+## Common failure patterns and how to avoid them
+
+A catalog of the ways sed error handling goes wrong in practice is worth more than another page of theory.
+
+**The unanchored validator.** A substitution meant to validate a whole field matches a substring instead, so `abc123xyz` passes a numeric check because it contains digits. Anchor with `^` and `$`, or with explicit delimiters on both sides when validating a field inside a record.
+
+**The stale flag.** Two substitutions run, then one `t` test, and the author believes the test describes the second substitution. It describes either. Test immediately, or clear the flag deliberately between stages.
+
+**The skipped final check.** Branches that jump to end-of-script bypass the last-line error test, as in the worked example. Route every path through a common finish label.
+
+**The trusted range.** A `/BEGIN/,/END/` range with a missing END consumes the rest of the file without complaint. Validate marker structure separately when truncation is possible.
+
+**The delimiter collision.** Using `/` as the substitution delimiter while the data contains slashes — paths, dates, fractions — produces either a parse error (the lucky outcome) or a silently wrong pattern. Choose a delimiter absent from both pattern and data, such as `|` or `#`, and remember the replacement side has its own special characters: `&` means the whole match, and backslash-digit means a capture group, so unescaped data interpolated into a replacement can corrupt output. When a script is generated from variables, escaping those variables for both sides of the substitution is mandatory, and failing to do so is an injection bug, not merely a formatting bug.
+
+**The greedy capture.** `s/.*=\(.*\)/\1/` on a line with several equals signs captures after the last one, because `.*` is greedy and sed has no non-greedy quantifier. Validation and extraction patterns must be written with greediness in mind, using negated character classes such as `[^=]*` to stop at the first delimiter.
+
+**In-place editing without a safety net.** `sed -i` on the only copy of a file, with a script that can quit midway, risks a truncated or half-transformed original. Write to a temporary, verify, rename — and keep a backup until the result is confirmed.
+
+**Assuming status zero means correctness.** Covered already, worth repeating in the catalog: it is the root failure from which the others grow.
+
+## When to stop using sed for validation
+
+Native error handling extends sed further than most people expect, but it has a boundary, and crossing it produces scripts nobody can safely modify. Reach for awk when you need arithmetic, real counters, field-aware processing with a field separator, associative arrays for duplicate detection, or formatted diagnostics with filenames and line numbers. Reach for a general-purpose language when validation involves nested structure, cross-file references, schema evolution, or error recovery sophisticated enough to need named error types. Reach for a proper parser when the format is JSON, XML, or anything with quoting and escaping rules — regular expressions cannot validate nested or escaped formats correctly, and pretending otherwise manufactures exactly the silent-corruption bugs this article exists to prevent. Sed's sweet spot is line-oriented, shape-based validation and transformation inside pipelines, and within that sweet spot its native mechanisms — branch on substitution success, guard with addresses, accumulate in the hold space, report to a side channel, exit with a chosen status — form a complete and respectable error-handling system.
+
+## Frequently asked questions
+
+### Does sed have try/catch or exception handling?
+
+No. Sed has no exceptions, no error objects, and no recovery blocks. What it has is a substitution-success flag tested by the `t` and `T` branch commands, address guards with negation, a hold space for accumulating error state, side-file writes with `w`, and quit commands that can carry an exit code in GNU and modern BSD sed. Native error handling means assembling those primitives so that malformed data forces a branch, a diagnostic, and a nonzero exit status instead of passing through silently.
+
+### How do I make a sed script exit with a nonzero status when it finds bad input?
+
+In GNU sed and modern BSD sed, use `Q 1` to quit immediately with status 1 without printing, or `q 1` to print the pattern space first. For collect-all-errors behavior, append a marker to the hold space for each bad line, then on the last line swap the hold space into the pattern space with `x` and run `/./Q 1` so any accumulated marker becomes a failing status. Make sure every control-flow path reaches that last-line check, and pair the script with `set -o pipefail` in the calling shell so the status survives pipelines.
+
+### What is the difference between the `t` and `T` commands?
+
+Both test the substitution-success flag, which is set whenever an `s` command replaces something and cleared by reading a new line or by a `t`/`T` test. `t label` branches if the flag is set — a substitution has succeeded since the last test. `T label` branches if the flag is clear — no substitution has succeeded. `T` is a GNU extension now present in modern BSD and BusyBox sed; for strict portability, invert the logic and use `t` to skip over the error path when the substitution succeeded.
+
+### Why does my validating sed script exit 0 even though it printed errors?
+
+Usually one of three reasons. The script printed diagnostics but never converted them into an exit status with `Q` or a hold-space check. The last-line check was skipped because some branch jumped to end-of-script on the final line, bypassing the test. Or the script ran inside a pipeline without `pipefail`, so the shell reported the last command's status instead of sed's. Fix the specific cause, and add a test case whose last line exercises each branch path.
+
+### How do I report which lines were invalid?
+
+Brand each bad line with a distinctive prefix and write it to standard error with `w /dev/stderr` or to a quarantine file with the `w` command, while accumulating a marker in the hold space so the final exit status reflects the failures. The `=` command prints the current line number as a separate diagnostic line. If you need precise filename-and-line-number diagnostics as a routine matter, awk's `FILENAME` and `FNR` variables fit that job better than sed.
+
+### Is it safe to validate with `sed -i` in-place editing?
+
+Only with care. GNU sed writes a temporary file and renames it over the original, and that rename still happens if your script quits early with an error code, potentially leaving a partially transformed file. The safer pattern is to write output to a temporary file in the same directory, check sed's exit status, and rename only on success, preserving the original untouched on any failure. This also avoids the GNU-versus-BSD differences in `-i` argument handling.
+
+## Conclusion
+
+Sed native error handling works not because sed secretly has exceptions, but because its few primitives compose into a real discipline: design substitutions whose success means the input was valid, branch on that success with `t` and `T`, guard transformations with addresses and negation so unrecognized shapes fall into a catch-all error path, accumulate failures in the hold space, report branded diagnostics to standard error or a side file, convert accumulated errors into a nonzero exit status with `Q`, and wrap the whole script in shell checks — `pipefail`, explicit status tests, temporary-file-then-rename — so failure cannot be discarded by the pipeline. Respect the portability differences between GNU and BSD sed, anchor every validation pattern, route every branch through the final error check, and test the error paths as seriously as the success path, including the treacherous case where the last line takes an unusual branch. Know the boundary, too: arithmetic, sets, nested formats, and rich diagnostics belong to awk or a general-purpose language, and forcing them into sed creates the very silent failures you were trying to eliminate. Within its line-oriented sweet spot, though, a carefully written sed validator is fast, dependency-free, and honest about failure — which is all error handling ever promised to be. This article was written for ByteHandbook by Ayman AL Aziz, and readers who enjoy this kind of practical, first-principles treatment of everyday tools will find more free utilities and resources from MeridianParagon below.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon are handy companions when you are writing, testing, and debugging sed scripts and the text pipelines around them:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy code snippets so scripts and embedded examples stay readable.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON samples into typed code models for the data your pipelines produce.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test the regular expressions behind your sed validation patterns before they reach production.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL cleanly when sed-generated statements need a readable final shape.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes to verify files before and after transformation.

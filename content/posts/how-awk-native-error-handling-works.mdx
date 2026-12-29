@@ -1,0 +1,278 @@
+import { Callout } from '@/components/Callout';
+
+## A language with no try, no catch, and very strong opinions
+
+Every programmer who arrives at Awk from Python, Java, JavaScript, or Go eventually asks the same question, usually at the worst possible moment, in the middle of a pipeline that has just died on the four-millionth line of a log file: where is the exception handling? There is no `try`. There is no `catch`. There is no `throw`, no stack unwinding, no error object with a tidy type hierarchy, and no way to wrap a risky block of code and promise to recover if something inside it goes wrong. And yet Awk programs have been processing payroll files, telephone billing records, web server logs, and scientific data since 1977, in production, unattended, often as the load-bearing step in a shell pipeline that other tools depend on. They survive because Awk does have native error handling. It is just built from completely different materials than the exception systems most programmers learn first: return values, a special error variable, fatal-versus-nonfatal distinctions, the `END` rule, exit codes, and a deliberate philosophy of validating data as it streams past rather than rescuing computation after it has already gone wrong.
+
+This article explains how that native error handling actually works, in the portable POSIX Awk language and in the implementations people really run, above all GNU Awk (`gawk`), with notes on `mawk` and the traditional Awk found on BSD and macOS systems. We will look at which errors are fatal and terminate the program immediately, which ones merely set a variable and let you decide, how `getline` reports failure through its return value, how GNU Awk's `ERRNO` variable and `PROCINFO` array turn otherwise fatal output errors into recoverable ones, how `BEGINFILE` and `nextfile` let a program skip unreadable input files instead of dying on them, what `close()` and `system()` return and why ignoring those values is the most common Awk reliability bug, and how exit codes and the `END` rule let a script report failure honestly to the shell that launched it. Along the way we will build the defensive patterns experienced Awk programmers use instead of exceptions: guarding divisions, validating fields before trusting them, counting bad records instead of crashing on the first one, and separating diagnostics from data so downstream tools never mistake an error message for a result.
+
+![Illustration of a dark terminal with glowing text lines, amber warning markers and red error flags being caught by a safety net, with status badges and a branching flowchart](/images/how-awk-native-error-handling-works.jpg)
+
+## Why Awk was designed this way
+
+Awk was created at Bell Laboratories by Alfred Aho, Peter Weinberger, and Brian Kernighan, and its name is simply their initials. The language was designed for a specific shape of problem: a stream of text records, usually lines, each split into fields, processed by a set of pattern-action rules. For each record, Awk tests the patterns; where a pattern matches, it runs the corresponding action. `BEGIN` rules run before any input is read, `END` rules run after all input is consumed, and in between the program is essentially a filter with memory, accumulating totals, building associative arrays, and emitting transformed output.
+
+That shape explains the error philosophy. In a stream processor, most things that can go wrong are properties of the data, not of the computation. A field that should be numeric contains the word `unknown`. A record has three fields where the format promises seven. A timestamp is malformed, a total is negative, a key repeats when it should be unique. None of these are exceptional in the sense a file-not-found error is exceptional in a desktop application; in real-world text data they are Tuesday. A language built for this work therefore treats bad data as something the program inspects and classifies record by record, using ordinary conditionals, rather than as a control-flow event that tears through the call stack. The pattern-action structure itself is the first error-handling mechanism: you write a rule that matches malformed records, counts them, logs them, and skips them with `next`, and a rule that matches well-formed records and does the real work. The program never has to "recover" because it never assumed the input was clean in the first place.
+
+<Callout title='The one-sentence version' tone="green">
+Awk has no exceptions; instead, data problems are handled by pattern rules and validation, I/O problems are reported through return values and GNU Awk's ERRNO variable, truly unrecoverable problems are fatal and exit nonzero, and the END rule plus explicit exit codes let the program summarize and report its own health to the shell.
+</Callout>
+
+## The taxonomy: four kinds of failure
+
+It helps to sort every Awk failure into one of four buckets, because each bucket has a different native mechanism, and confusing them is the source of most surprises.
+
+The first bucket is syntax and startup errors: a malformed program, an unknown option, an unreadable program file given with `-f`. These are detected before any input is processed, reported with a line number, and cause an immediate nonzero exit. There is nothing to handle at runtime because the program never starts; the fix is in the source. GNU Awk's `--lint` option extends this bucket usefully, warning about things that are legal but suspicious, such as references to uninitialized variables, which in Awk silently evaluate to zero or the empty string depending on context. A large class of Awk bugs, the misspelled variable that quietly becomes zero instead of raising a name error, lives here, and `--lint` during development is the native tool for catching it.
+
+The second bucket is fatal runtime errors: conditions Awk judges unrecoverable, which terminate the program on the spot. Division by zero in GNU Awk is the classic example, along with an input file that cannot be opened, an output redirection to a path in a nonexistent directory, or a regular expression that fails to compile at runtime. The program prints a diagnostic identifying the source line and, for input errors, the file and record number, and exits with a nonzero status, typically 2 in GNU Awk for fatal errors. Notably, when a fatal error occurs, `END` rules do not run. That detail matters enormously for programs that rely on `END` to print summaries or flush state, and it is one of the strongest arguments for preventing fatal errors by validation rather than hoping to clean up after them.
+
+The third bucket is reported, recoverable errors: operations that can fail in expected ways and therefore return a status you are meant to check. `getline` returns 1 on success, 0 at end of file, and -1 on error. `close()` returns 0 on success and -1 or the command's exit status on failure. `system()` returns the exit status of the command it ran. In GNU Awk, these operations also set the special variable `ERRNO` to a human-readable description of what went wrong, and a few mechanisms, `PROCINFO` nonfatal flags and the `BEGINFILE` rule, exist specifically to demote certain fatal errors into this recoverable bucket. This is the closest Awk comes to catchable exceptions, and it is entirely manual: if you do not check the return value, the failure passes silently, which is either a feature or a footgun depending on how disciplined the programmer is.
+
+The fourth bucket is data errors: records that violate your expectations about format, range, or consistency. Awk provides no automatic detection here at all, by design. A non-numeric field used in arithmetic quietly contributes its numeric prefix, or zero if it has none, so the string `12abc` adds as 12 and `abc` adds as 0. An uninitialized variable is 0 or empty. A missing field is the empty string. Nothing complains. The native handling for this bucket is the validation pattern described above, and the rest of this article will return to it repeatedly, because in practice it is where production Awk programs succeed or fail.
+
+| Failure bucket | Examples | Native mechanism | Program continues? |
+| --- | --- | --- | --- |
+| Syntax / startup | Malformed program, bad option | Diagnostic with line number, nonzero exit; `--lint` warnings | No, never starts |
+| Fatal runtime | Division by zero (gawk), unopenable input file, bad output path | Diagnostic to stderr, exit status 2 in gawk | No, and END rules do not run |
+| Reported / recoverable | `getline` failure, `close()` failure, `system()` nonzero | Return values, `ERRNO`, `PROCINFO` NONFATAL, `BEGINFILE` + `nextfile` | Yes, if you check |
+| Data errors | Non-numeric field, wrong field count, out-of-range value | Pattern rules, validation, counters, `next` | Yes, by your design |
+
+## Fatal errors in detail
+
+Fatal errors deserve a closer look because their exact set varies between implementations, and portable programs must assume the strictest behavior. Division by zero is the famous divergence. In GNU Awk, evaluating `1/0` is a fatal error: the program prints a message such as `fatal: division by zero attempted`, identifies the input file and record number when the error occurs while processing input, and exits immediately with status 2. In `mawk`, the same expression produces infinity and the program carries on, following IEEE floating-point conventions. Neither behavior is wrong; they reflect different judgments about whether a zero divisor signals a bug that should stop the line or a value that should propagate. But a program developed under `mawk` that casually divides by a count that is occasionally zero will die in production under `gawk`, and a program developed under `gawk` that relies on the fatal error to catch bad data will silently emit infinities under `mawk`. The portable, professional response is to never let the question arise: guard every division whose denominator comes from data.
+
+```awk
+{
+    if ($2 == 0) {
+        bad++
+        print "zero denominator at record " NR ": " $0 > "/dev/stderr"
+        next
+    }
+    total += $1 / $2
+}
+```
+
+The modulo operator has the same issue in GNU Awk, since `x % 0` is also fatal, and it is guarded the same way. Other arithmetic domain errors are softer: in GNU Awk, `sqrt(-1)` and `log(-1)` print warnings to standard error and return NaN, `log(0)` returns negative infinity, and `exp()` of a huge argument returns positive infinity with a warning, but execution continues. That asymmetry, division fatal but square root merely warned, surprises people, and it reinforces the general rule: validate numeric inputs into the domain your mathematics expects, rather than memorizing which operations are fatal in which implementation.
+
+Unopenable input files are the other everyday fatal error. If a file named on the command line cannot be opened, traditional Awk and GNU Awk print a fatal diagnostic and stop, without running `END` rules, even if earlier files were processed successfully and their output already emitted. For a one-file report that is acceptable; for a job that processes two hundred daily log files, where one missing file should be noted and skipped rather than aborting the whole run and discarding the summary, it is not. GNU Awk provides the escape hatch described in the next sections: the `BEGINFILE` rule, where `ERRNO` is set before the fatal error is raised, giving the program a chance to skip the file with `nextfile`. Without that pattern, the native behavior is all-or-nothing, and shell-level workarounds such as pre-checking readability with `test -r` are the portable alternative.
+
+## getline: the return value is the exception
+
+The `getline` function is Awk's manual input mechanism, used to read from a file or pipe inside an action rather than through the main pattern-action loop, and it is the clearest example of native, return-value-based error handling in the language. Every form of `getline` returns a status: 1 if a record was read successfully, 0 if the input is exhausted, and -1 if an error occurred, such as the file not existing. In GNU Awk, the -1 case also sets `ERRNO` to the operating system's description of the failure, so the program can report precisely what happened instead of guessing.
+
+```awk
+BEGIN {
+    file = "config.txt"
+    status = (getline line < file)
+    if (status == -1) {
+        print "cannot read " file ": " ERRNO > "/dev/stderr"
+        exit 1
+    } else if (status == 0) {
+        print file " is empty" > "/dev/stderr"
+        exit 1
+    }
+    print "first line: " line
+}
+```
+
+Three details in that short program carry most of the practical weight. First, the parentheses around `getline line < file` are not decoration. Without them, Awk's grammar can parse the comparison and redirection in ways that produce baffling behavior, and the parenthesized form is the idiom every experienced Awk programmer writes automatically. Second, the three return values are genuinely distinct situations that deserve distinct responses: a missing configuration file and an empty configuration file are different operational problems, and collapsing them into "not 1" throws away diagnostic information the language went to the trouble of providing. Third, `ERRNO` must be read immediately, before any other operation that might overwrite it, because it is a single global variable, not an error object attached to the failure. Code that checks the status, does some other I/O, and then consults `ERRNO` is reading whatever the most recent operation left behind.
+
+The loop form of `getline` shows the same discipline at larger scale. Reading an entire auxiliary file, a lookup table, a list of excluded keys, a mapping from codes to names, is one of the most common Awk tasks, and the robust version distinguishes a clean end of file from an error partway through:
+
+```awk
+BEGIN {
+    while ((status = (getline line < "lookup.txt")) > 0) {
+        split(line, parts, "\t")
+        name[parts[1]] = parts[2]
+    }
+    if (status == -1) {
+        print "error reading lookup.txt: " ERRNO > "/dev/stderr"
+        exit 1
+    }
+}
+```
+
+The naive version of this loop, `while ((getline line < "lookup.txt") > 0)`, behaves identically on the happy path and silently treats a missing or unreadable lookup file as an empty one, which usually means every lookup misses, every record is classified as unknown, and the program produces a full, confident, completely wrong report with a success exit code. That failure mode, silent wrong output, is the worst outcome a data pipeline can produce, far worse than a crash, because nothing downstream knows to distrust the result. Checking for -1 converts it into a loud, immediate, diagnosable failure. This is the central lesson of Awk's native error handling, and it generalizes to every mechanism in this article: the language reports; the programmer must listen.
+
+## ERRNO: GNU Awk's error message variable
+
+`ERRNO` is a GNU Awk extension, not part of POSIX Awk, and understanding its exact contract prevents both over-reliance and underuse. GNU Awk sets `ERRNO` when certain operations fail: `getline` from a file or pipe that cannot be opened or read, `close()` failures, output redirections that have been marked nonfatal, input files that cannot be opened as seen from `BEGINFILE`, and a handful of other system-level operations such as reading a directory. The value is the operating system's error description, the same text the C library's `strerror` produces, so it reads like `No such file or directory` or `Permission denied`, suitable for direct inclusion in a diagnostic message.
+
+Equally important is what `ERRNO` is not. It is not set by data problems, arithmetic warnings, or pattern mismatches, because those are not system errors. It is not cleared automatically by successful operations in a way portable code should depend on; the reliable pattern is to check an operation's return value first and consult `ERRNO` only when that value reports failure, or, in `BEGINFILE`, to test whether `ERRNO` is non-empty as the documented signal that the file could not be opened. And because it is a GNU extension, a program that must run under `mawk` or a traditional Awk cannot use it at all; such programs report the filename and the fact of failure, and let the shell or the user investigate the cause. In practice, most production Awk on Linux is GNU Awk, and using `ERRNO` where available, while keeping the surrounding logic portable, is a reasonable engineering trade. The one unforgivable approach is assuming `ERRNO` exists and is meaningful in an environment where it silently evaluates to the empty string, producing diagnostics like `cannot read config.txt: ` with a dangling colon and no information. If the message matters, know your interpreter.
+
+<Callout title='Check the status, then read ERRNO immediately' tone="amber">
+ERRNO is a single global variable describing the most recent system-level failure. Always branch on the operation's return value first, and copy ERRNO into your own variable or print it before doing any other I/O, or a later operation will overwrite the explanation you needed.
+</Callout>
+
+## BEGINFILE, ENDFILE, and skipping unreadable input
+
+GNU Awk's `BEGINFILE` and `ENDFILE` rules run at the start and end of each input file, and together they provide the native answer to the all-or-nothing input problem described earlier. When Awk is about to process a file it cannot open, it still enters `BEGINFILE` for that file, with `FILENAME` set to the file's name and `ERRNO` set to the reason the open failed. The program can then log the problem, count it, and execute `nextfile` to skip to the next input file, converting a fatal error into a managed, reported skip. Without the `nextfile`, the fatal error proceeds as usual after `BEGINFILE` finishes.
+
+```awk
+BEGINFILE {
+    if (ERRNO != "") {
+        print "skipping " FILENAME ": " ERRNO > "/dev/stderr"
+        skipped++
+        nextfile
+    }
+}
+{ total += $1 }
+END {
+    print "total:", total
+    if (skipped > 0) {
+        print skipped " file(s) skipped" > "/dev/stderr"
+        exit 1
+    }
+}
+```
+
+Notice what this pattern achieves as a whole. The run completes over every readable file. The summary in `END` still prints, because no fatal error occurred. The operator learns exactly which file was skipped and why. And the exit status is nonzero, so a calling script, a cron job, or a pipeline with `set -o pipefail` knows the result is partial and can decide whether partial is acceptable. That combination, complete the work, report the damage, signal honestly, is the Awk-native equivalent of a well-designed exception handler with a finally block, assembled from three small mechanisms that each do one thing.
+
+## PROCINFO and making output errors nonfatal
+
+Output redirection is fatal by default in GNU Awk, for the sound reason that silently losing output is dangerous. But there are programs where a failed output file should be reported and skipped rather than killing the run: a report generator writing one file per region, where one region's directory has not been provisioned yet; a log splitter writing per-host files, where one host name from corrupted data forms an invalid path. GNU Awk's mechanism for this is the `PROCINFO` array. Setting `PROCINFO[filename, "NONFATAL"] = 1` before the first output to that filename demotes open and write errors for that redirection from fatal to reported: the `print` statement completes without terminating the program, `ERRNO` describes the failure, and the program decides what to do next.
+
+```awk
+{
+    file = "out/" $1 ".txt"
+    if (!(file in seen)) {
+        PROCINFO[file, "NONFATAL"] = 1
+        seen[file] = 1
+    }
+    print $0 > file
+    if (ERRNO != "") {
+        print "cannot write " file ": " ERRNO > "/dev/stderr"
+        write_errors++
+        ERRNO = ""
+    }
+}
+```
+
+Two subtleties govern this pattern. The flag must be set before the redirection is first attempted, because it changes how that attempt's failure is handled; setting it afterward is locking the door after the program has already died. And because a failed `print` under NONFATAL does not stop execution, the program takes on the obligation to notice, which is why the example checks `ERRNO` after printing and clears it afterward, so a stale value from one file is not mistaken for a fresh failure on the next. Used carelessly, NONFATAL manufactures exactly the silent-data-loss scenario the fatal default exists to prevent. Used with counting, reporting, and a nonzero exit status when writes were lost, it is a precise tool for partial-failure tolerance. The same `PROCINFO` mechanism applies to `getline` input redirections, where it is less critical because `getline` already reports failure through its return value, and to two-way pipes in GNU Awk's coprocess feature.
+
+## close() and system(): the most ignored return values in Awk
+
+`close()` ends a redirection: an output file, an input file, a pipe to a command, or a pipe from a command. For a plain output file, `close()` returns 0 on success and -1 on failure, with `ERRNO` set in GNU Awk. The failure case is not exotic. Buffered output means the final write often happens at close time, so a filesystem that filled up during the run, an NFS mount that went away, or a quota that was exceeded frequently announces itself exactly at `close()`, after every `print` appeared to succeed. A program that does not check `close()` on its output files can exit 0 having written a truncated file, and the truncation will be discovered by whoever reads the file, in a different program, at a worse time.
+
+For pipes, `close()` carries even more information: when closing a pipe to or from a command, it returns the command's exit status. This is the only way to learn whether a command whose output you consumed through `getline`, or whose input you fed through `print ... | command`, actually succeeded. A compression command that died halfway, a `sort` that ran out of temporary space, a lookup command that could not reach its database and printed nothing: all of these present as ordinary end-of-file or successful prints until `close()` reveals the nonzero status. The robust pattern treats that status as a first-class result:
+
+```awk
+BEGIN {
+    cmd = "sort -u names.txt"
+    while ((status = (cmd | getline name)) > 0) {
+        count++
+    }
+    if (status == -1) {
+        print "error reading from sort: " ERRNO > "/dev/stderr"
+        exit 1
+    }
+    if (close(cmd) != 0) {
+        print "sort command failed" > "/dev/stderr"
+        exit 1
+    }
+    print count " unique names"
+}
+```
+
+The string passed to `close()` must match the command string used in the redirection exactly, character for character, because Awk identifies redirections by their string value. Building the command in a variable, as above, guarantees the match and is the standard idiom. The same exact-string rule applies to filenames, which is another reason to keep redirection targets in variables rather than recomputing them.
+
+`system()` runs a command, waits for it, and returns its exit status, with the caveat that the exact encoding of that status has historically varied: POSIX-oriented implementations return the command's exit code directly, while some older ones return the raw wait status, in which the exit code occupies the high byte. GNU Awk returns the exit code itself, so `system("exit 3")` evaluates to 3. Portable code therefore tests the result for zero versus nonzero rather than comparing against specific codes, unless the implementation is known. What portable code must never do is ignore the result when the command's success matters: a `system()` call that creates a directory, moves a file into place, or notifies another system, whose failure goes unchecked, leaves the Awk program reporting success for a workflow that did not happen. And a design note belongs here too: heavy use of `system()` inside a per-record rule is usually a sign the job belongs in the shell with Awk as one stage, both for performance and because the shell's error handling, `set -e`, traps, and conditionals, is richer than anything Awk offers for orchestrating external commands.
+
+## exit, END, and telling the truth to the shell
+
+The `exit` statement is Awk's way of ending input processing deliberately, and its interaction with `END` rules is the closest the language comes to a finally block. Executing `exit` in a `BEGIN` rule or a main rule stops reading input and runs the `END` rules; executing `exit` inside an `END` rule stops any remaining `END` rules. The optional argument becomes the program's exit status, and if `exit` is called again in `END`, the later value wins. That last detail enables a clean pattern: main rules record problems in variables and call plain `exit` to stop early if continuing is pointless, and the `END` rule prints the summary, examines the recorded state, and issues the final `exit` with the honest status.
+
+```awk
+{
+    if (NF != 3) { bad++; next }
+    total += $3
+}
+END {
+    print "total:", total
+    if (bad > 0) {
+        print bad " malformed record(s) skipped" > "/dev/stderr"
+        exit 1
+    }
+}
+```
+
+Recall the asymmetry from earlier: `exit` runs `END`, but a fatal error does not. Every defensive pattern in this article can be read as an attempt to stay on the `exit` side of that line, converting would-be fatal errors into managed conditions so the summary, the counts, and the chosen exit status survive. A program whose `END` rule prints the only copy of its results, a grand total, a set of aggregates, is one division by zero away from printing nothing at all, which is why guarding arithmetic is not pedantry but output preservation.
+
+Choosing exit statuses is a small act of interface design. Zero means the output can be trusted completely. One is the conventional generic failure. Some programs distinguish usage errors, data errors, and partial success with different nonzero values, which calling scripts can branch on. What matters is consistency and documentation: a pipeline stage whose exit status is always zero, because nobody wired the error counters into `END`, forces every caller to parse its output to detect failure, which is to say, guarantees failure will go undetected. In shell pipelines specifically, remember that a pipeline's status is normally the last command's status, so an Awk failure in the middle is masked unless the shell's `pipefail` option is set. Awk can only tell the truth; the pipeline has to be configured to listen.
+
+## Data validation: where most Awk error handling really lives
+
+Return to the fourth bucket, data errors, because it consumes most of the error-handling effort in real Awk programs and rewards it most. Awk's permissive conversions, non-numeric strings becoming zero, missing fields becoming empty, uninitialized variables becoming whichever of zero or empty the context wants, mean the language will happily compute nonsense from garbage input without a whisper. The native countermeasure is explicit validation at the boundary, before values enter accumulators, arrays, or output.
+
+Field-count validation is the first line. If the format promises a fixed number of fields, a rule that checks `NF` and diverts malformed records to a counter and a diagnostic catches truncated lines, delimiter changes, and embedded separators early, while the offending record is still available to quote. Numeric validation is the second line, and it requires a regular expression, because arithmetic alone cannot distinguish a genuine zero from a non-numeric field coerced to zero:
+
+```awk
+function is_number(s) {
+    return s ~ /^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$/
+}
+{
+    if (!is_number($3)) {
+        bad++
+        if (bad <= 10)
+            print FILENAME ":" FNR ": bad amount: " $0 > "/dev/stderr"
+        next
+    }
+    total += $3
+}
+```
+
+Several production habits are packed into that fragment. The validation function is defined once and reused, rather than copy-pasted with drift. The diagnostic includes `FILENAME` and `FNR`, so the bad record can be found in seconds. Diagnostics are capped, here at ten examples, because a systematically broken input file with ten million bad records should produce a summary and a sample, not ten million lines of stderr that bury the signal and slow the run. And the bad records are counted, so the `END` rule can report the scale of the problem and set the exit status accordingly. Whether bad records should be skipped, cause immediate failure, or be tolerated up to a threshold is a policy decision that belongs to the application; the native mechanisms, counters, `next`, `exit`, and `END`, support any of those policies cleanly once the validation exists.
+
+Range and consistency validation form the third line: amounts that must be positive, dates that must parse and fall in a plausible window, keys that must not repeat, category codes that must belong to a known set, totals that must reconcile with the sum of their parts. Associative arrays make set-membership and duplicate detection trivial, which is one reason Awk remains competitive for data-quality checks decades after its invention. A particularly valuable pattern is the reconciliation assertion in `END`: records read equals records processed plus records rejected; the sum of per-category totals equals the grand total; every key in the lookup table was used at least once, or the unused ones are listed. These assertions convert silent logic errors, the off-by-one pattern, the rule that never fires because of a typo in a string comparison, into loud failures at the end of the run, while the evidence is still in memory.
+
+<Callout title='Silent wrong output is the worst failure' tone="amber">
+A crashed Awk program is annoying; an Awk program that exits 0 with wrong numbers is dangerous, because downstream stages and humans trust it. Native error handling in Awk is mostly the discipline of converting silent wrongness, unchecked getline, unchecked close, unvalidated fields, into loud, counted, honestly signaled failure.
+</Callout>
+
+## Diagnostics, stderr, and not corrupting the data stream
+
+Error messages in Awk go to standard error by redirecting print output to the special filename `/dev/stderr`, which GNU Awk, `mawk`, and modern BSD Awks support; the portable fallback in very old environments was piping to `cat 1>&2`, now rarely needed. The rule is absolute: diagnostics never go to standard output. Standard output is data, consumed by the next pipeline stage or written to a file that other programs will parse, and a single diagnostic line mixed into it can corrupt a downstream parse or, worse, be silently absorbed as a data record with a zero value. Programs that print warnings to stdout because it was convenient during interactive development are a recurring source of production incidents when the script is later wired into a pipeline.
+
+## Portability across gawk, mawk, and traditional Awk
+
+A realistic survey of native error handling has to end with the implementation landscape, because the mechanisms divide into a portable core and GNU extensions. The portable core, available everywhere, includes pattern-based validation, `getline` return values, `close()` and `system()` return values, `exit` with a status, `END` summaries, field and numeric validation with regular expressions, and diagnostics to `/dev/stderr` on any modern system. A program built only from these runs under GNU Awk, `mawk`, BusyBox Awk, and the Awk shipped with macOS and the BSDs, and for many jobs that portability is worth more than any extension.
+
+The GNU extensions add precision and recoverability: `ERRNO` for system error descriptions, `BEGINFILE` and `ENDFILE` with `nextfile` for skipping unreadable inputs, `PROCINFO` NONFATAL for tolerating output failures, `--lint` for catching uninitialized variables and other suspicious constructs during development, and `fflush()` for controlling output buffering. The pragmatic approach used by many teams is to write to the portable core by default, adopt GNU extensions where they solve a real problem, and make the interpreter choice explicit, invoking `gawk` by name in scripts that depend on its behavior rather than assuming `awk` points to it. The division-by-zero divergence is the standing reminder of why: identical source, different interpreter, one run dies loudly and the other emits infinity, and only explicitness about the environment keeps that from being a surprise.
+
+## Frequently asked questions
+
+### Does Awk have try-catch or exceptions?
+
+No. Neither POSIX Awk nor GNU Awk provides try-catch, throw, or any exception mechanism. Error handling is built from return values such as those of `getline`, `close()`, and `system()`, the GNU Awk `ERRNO` variable, pattern rules that validate and divert bad records, fatal errors for unrecoverable conditions, and the `END` rule combined with explicit exit codes for summary and reporting.
+
+### What happens when Awk hits a fatal error? Do END rules run?
+
+The program prints a diagnostic to standard error and exits immediately with a nonzero status, 2 in GNU Awk. `END` rules do not run after a fatal error, unlike after an explicit `exit`, which does run them. This is why defensive patterns aim to prevent fatal errors, by guarding divisions and validating data, or to demote them into managed conditions using `BEGINFILE` with `nextfile` or `PROCINFO` NONFATAL, so summaries and exit statuses survive.
+
+### How do I skip input files that cannot be opened instead of dying?
+
+In GNU Awk, use a `BEGINFILE` rule: if `ERRNO` is non-empty, the file could not be opened, so log the filename and `ERRNO` to standard error, count the skip, and execute `nextfile` to move on. Report the count in `END` and exit nonzero so callers know the result is partial. Portable Awk has no equivalent; filter the file list in the shell or read files through `getline` and check for its -1 return value.
+
+### Why did my program produce wrong output instead of an error?
+
+Almost always because a reported failure went unchecked or data went unvalidated. Common causes are ignoring `getline` returning -1 and treating a missing lookup file as empty, ignoring `close()` on a pipe and missing a failed command, letting non-numeric fields coerce silently to zero, and referencing a misspelled variable that evaluates to zero or empty. Checking return values, validating fields with regular expressions, reconciling counts in `END`, and developing with GNU Awk's `--lint` option address each of these.
+
+### Is division by zero fatal in Awk?
+
+In GNU Awk, yes: division or modulo by zero is a fatal error that terminates the program without running `END` rules. In `mawk`, the same expression yields infinity and execution continues. Because behavior differs by implementation, portable and production code should always guard denominators that come from data and handle the zero case explicitly, counting or reporting it according to the application's policy.
+
+### How should an Awk program report failure to a shell pipeline?
+
+Write diagnostics to `/dev/stderr`, never to standard output, so the data stream stays clean; count errors as they occur; summarize them in the `END` rule; and exit with a nonzero status when anything was skipped, rejected, or incomplete. The calling pipeline should use `pipefail` where available so a failure in a middle stage is not masked by the last stage's success.
+
+## Conclusion
+
+Awk's native error handling is not a missing feature waiting to be apologized for; it is a coherent design matched to stream processing and Unix pipelines. Data problems are expected and handled by pattern rules, validation functions, counters, and `next`. I/O problems are reported through the return values of `getline`, `close()`, and `system()`, explained by GNU Awk's `ERRNO`, and, where partial failure is acceptable, demoted from fatal to managed by `BEGINFILE` with `nextfile` and by `PROCINFO` NONFATAL. Truly unrecoverable conditions are fatal, loudly and immediately, with a nonzero exit status. And the `END` rule, reached by disciplined use of `exit` rather than by dying, is where the program reconciles its counts, summarizes the damage, and tells the shell the truth. Programmers who internalize that model stop asking where the exceptions are and start writing Awk that fails loudly, counts honestly, and never emits confident wrong numbers. This article was prepared for ByteHandbook, the computer science and technology publication by Ayman AL Aziz, and readers who enjoy this kind of practical, tool-level depth will find the same spirit across MeridianParagon, the free browser-based tools platform from the same maker, where everyday developer utilities run instantly without an account.
+
+## Free tools from MeridianParagon
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code for reading and sharing.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON samples into typed code for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text before shipping them.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries into a clean, readable layout.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes for text and data verification.

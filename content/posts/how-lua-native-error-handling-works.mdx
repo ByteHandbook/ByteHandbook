@@ -1,0 +1,276 @@
+import { Callout } from '@/components/Callout';
+
+## A small language with a very deliberate answer to failure
+
+Lua does not have exceptions in the sense that Java, C++, or Python programmers usually mean the word. There is no `try` block, no `catch` clause, no checked exception hierarchy, and no language-level `finally`. What Lua has instead is smaller, older, and in many ways more honest: an error is a value thrown through the call stack until something catches it, and the catching mechanism is an ordinary function call. The two primitives at the center of the design are `error`, which raises, and `pcall` — protected call — which catches. Everything else, from `assert` to `xpcall` to the C API's `lua_pcall`, is built on top of that pair.
+
+This minimalism is not an accident or an omission. Lua was designed to be embedded inside host applications — games, editors, network appliances, configuration systems, modding environments — where the host, not the script, owns the process. A scripting language embedded in a larger program needs a failure model with two properties that pull in opposite directions. Inside the script, errors must be catchable and recoverable, because a mod, a plugin, or a user configuration file should not be able to take down the whole application over a typo. At the boundary between script and host, errors must be impossible to ignore silently, because the host needs to know that the script failed, why it failed, and what state it may have left behind. Lua's native error handling is engineered precisely for that tension, and understanding it means understanding both halves: the Lua-level mechanisms programmers write every day, and the C-level machinery underneath that makes embedding safe.
+
+This article explains how Lua's native error handling works end to end: what an error actually is in Lua (any value, not just a string), how `error` and its level argument shape messages, how `pcall` and `xpcall` turn failure into return values, how message handlers and tracebacks are produced, what happens in coroutines, how errors cross the C boundary through `lua_pcall`, `luaL_error`, and the panic function, and how experienced Lua programmers structure cleanup, validation, and recovery without the `try`/`finally` scaffolding other languages provide. Along the way it covers the traps that bite newcomers — losing the stack trace by catching too early, stringifying structured errors, forgetting that `pcall` catches only the call you give it — and the patterns that production Lua codebases, from game engines to Redis scripts to Neovim plugins, rely on every day.
+
+![Lua error handling illustration with a protective net catching a failing code panel](/images/how-lua-native-error-handling-works.jpg)
+
+## Errors are values, not a class hierarchy
+
+The first thing to internalize is that in Lua, an error object can be any value: a string, a number, a table, a boolean, even `nil` in edge cases through the C API. When you call `error("file not found")`, you are throwing the string. When you call `error({code = 404, path = path})`, you are throwing a table, and whoever catches it receives that exact table, with its fields intact. There is no requirement to inherit from an `Error` base class, because there is no base class. There is no stack trace attached automatically to the value, because the value is just a value.
+
+This design has real consequences. On the positive side, structured errors are trivially easy and cost nothing to define. A library can throw tables carrying a machine-readable code, a human-readable message, the offending input, and a suggested remedy, and callers can branch on the code without parsing strings. On the negative side, nothing enforces consistency. One library throws strings, another throws tables with a `message` field, a third throws tables with a `msg` field, and a fourth returns `nil, "error text"` instead of throwing at all — which, as we will see, is actually the idiomatic Lua convention for expected failures. The language gives you a mechanism, not a policy, and every serious Lua codebase ends up defining its own error policy on top of it.
+
+It also means the runtime itself throws strings. Division by zero in Lua does not throw at all — it produces infinity or NaN following IEEE 754 rules for floats, and integer division by zero is one of the few arithmetic errors that does raise. Indexing `nil`, calling a non-function, arithmetic on a string that cannot be coerced, exceeding the stack, running out of memory: these runtime errors are raised as strings with messages written by the interpreter, typically prefixed with source location information such as `main.lua:12: attempt to index a nil value (local 'config')`. That location prefix is added by the same machinery that `error` uses, which brings us to the level argument.
+
+## Raising errors with `error` and the level argument
+
+The built-in `error(message [, level])` function never returns. It unwinds the stack to the nearest enclosing protected call, or, if there is none, to the host. The optional `level` argument controls where the position information in the message points, and it exists because the most useful location for an error is often not where `error` was called, but where the bad input came from.
+
+Level 1, the default, points at the function calling `error` — the position of the `error` call itself. Level 2 points at the caller of that function. Level 0 suppresses position information entirely. The canonical use is inside library validation helpers:
+
+```lua
+local function expect_number(value, name)
+  if type(value) ~= "number" then
+    -- level 2: blame the caller of expect_number, not this helper
+    error(("bad argument '%s' (number expected, got %s)")
+      :format(name, type(value)), 2)
+  end
+  return value
+end
+
+local function set_volume(v)
+  expect_number(v, "volume")
+  -- ...
+end
+
+set_volume("loud")
+-- error message points at the set_volume("loud") line,
+-- which is where the programmer needs to look
+```
+
+Without level 2, every validation error would point inside the helper, forcing the reader to walk the stack mentally. With it, the message lands exactly on the line that supplied the bad value. This is the same convention the standard library uses: when `string.format` receives a bad argument, the error points at your call site, not inside the C implementation. Note also that position information is only prepended when the message is a string. If you throw a table, Lua leaves it untouched — another reason structured errors need to carry their own context if you want it.
+
+`assert` is the companion primitive. `assert(v, message)` returns all its arguments if `v` is truthy, and raises an error otherwise, using the second argument as the message or a default `"assertion failed!"`. Because it returns its arguments, it composes beautifully with Lua's `nil, err` convention:
+
+```lua
+local file = assert(io.open(path, "r"))
+local line = assert(file:read("*l"))
+```
+
+Here `io.open` returns either a file handle or `nil` plus an error message and an error code. Wrapping it in `assert` converts the soft failure into a hard error carrying the operating system's message, in one expression, with no temporary variables. This idiom — functions returning `nil, message` for expected failures, callers promoting them with `assert` when failure is not acceptable — is the beating heart of Lua error style, and it deserves its own discussion below. One caution: `assert` is not a debug-only facility that disappears in production builds, as in C. It always runs, which makes it safe for real validation, but it also means the message argument is always evaluated; `assert(x, expensive_message())` pays the cost even when `x` is fine. For hot paths, guard the construction or use a plain `if`.
+
+<Callout title='The two failure channels' tone="green">
+Lua code communicates failure through two channels. Expected, recoverable failures — file not found, invalid user input, a key missing from a cache — are returned as `nil` plus a message, so the caller decides what to do. Programming errors and unrecoverable conditions are raised with `error`, unwinding to the nearest protected call. Mixing the channels up, by throwing for routine cases or returning `nil` for bugs, is the single most common source of brittle Lua code.
+</Callout>
+
+## Catching errors with `pcall`: failure as a return value
+
+`pcall(f, arg1, ...)` calls function `f` with the given arguments in protected mode. If the call succeeds, `pcall` returns `true` followed by all of `f`'s return values. If the call raises an error — from `error`, from a runtime fault, from a C function calling `lua_error` — `pcall` catches it and returns `false` followed by the error object. The stack unwinds to the `pcall`, local variables in the unwound frames are gone, and execution continues on the next line as if the call had simply returned a status flag.
+
+```lua
+local ok, result = pcall(function()
+  return parse_config(read_file("settings.lua"))
+end)
+
+if not ok then
+  log("configuration failed to load: " .. tostring(result))
+  result = default_config()
+end
+```
+
+Several details matter here. First, `pcall` takes a function and arguments, not a block. There is no syntax for protecting a region of code; you protect a call, and if the region is larger than one call you wrap it in an anonymous function, as above. This feels awkward to programmers arriving from `try` blocks, but it has a clarifying effect: the boundary of protection is always explicit and always a function boundary, which is also the boundary across which local state is discarded.
+
+Second, the error object comes back exactly as thrown. If the inner code threw a table, `result` is that table. If it threw a string with position information, `result` is that string. `pcall` does not add a traceback. By the time `pcall` returns, the stack that produced the error no longer exists, so if you want a traceback you must capture it during unwinding — which is what `xpcall` and its message handler are for.
+
+Third, `pcall` catches errors, not all forms of abnormal exit. It does not catch a `os.exit`, it does not catch the host killing the process, and in some embedded environments with instruction-count hooks or memory limits, certain resource-exhaustion errors are deliberately uncatchable or re-raised so that scripts cannot swallow the host's attempt to stop them. A well-designed host treats `pcall` as protection against script bugs, not as a guarantee that script code can intercept every termination.
+
+Finally, note what `pcall` costs and what it does not. In the PUC-Rio implementation, a protected call sets up an error recovery point — historically a `setjmp` buffer, in modern versions an internal structure linked into the thread's error handling chain. The setup cost is small but nonzero, so wrapping every tiny call in `pcall` in a hot loop is wasteful; the idiomatic approach is to place protection at meaningful boundaries — per plugin, per request, per mod callback, per user script invocation — rather than around every operation.
+
+## `xpcall` and message handlers: capturing the traceback before it vanishes
+
+`xpcall(f, msgh, arg1, ...)` extends `pcall` with a message handler: a function that runs while the failing stack is still intact, before unwinding completes, and whose return value becomes the error object that `xpcall` returns. This is the hook that makes tracebacks possible. The standard library provides `debug.traceback`, which inspects the current stack and formats it as a string, and the overwhelmingly common pattern is:
+
+```lua
+local function handler(err)
+  return debug.traceback(tostring(err), 2)
+end
+
+local ok, err = xpcall(run_plugin, handler, plugin)
+if not ok then
+  log(err)  -- now includes the full stack trace
+end
+```
+
+The handler receives the original error object and returns a replacement. It can enrich a table error with a traceback field, log diagnostics, snapshot relevant state, or translate internal errors into user-facing messages. Two rules govern handlers. They must not themselves raise errors — if the handler errors, Lua gives up on producing a meaningful object and returns a generic failure, because there is no second handler to catch the handler. And they run in a delicate moment, with the stack mid-unwind, so they should be simple, allocation-light where possible, and free of side effects that assume normal execution.
+
+The level argument to `debug.traceback` skips frames belonging to the handler machinery itself, so the trace starts at the code that actually failed. Getting this number right is a small rite of passage; off-by-one tracebacks that start inside the handler are a familiar sight in Lua logs.
+
+It is worth contrasting `pcall` and `xpcall` as a design choice rather than a hierarchy. `pcall` is right when the error is expected and the object itself carries everything you need — probing whether a module exists, attempting an optional operation, testing user input. `xpcall` with a traceback handler is right at system boundaries, where an unexpected failure needs maximum diagnostic context: the top level of a script runner, a plugin dispatcher, a game loop callback. Using plain `pcall` at a system boundary and logging only the message is how teams end up with production logs that say `attempt to index a nil value` and nothing else, with no way to find the offending line.
+
+| Mechanism | Raises or catches | Error object | Traceback | Typical use |
+|---|---|---|---|---|
+| `error(msg, level)` | Raises | Any value; strings get position prefix | No | Validation, unrecoverable conditions |
+| `assert(v, msg)` | Raises if `v` falsy | Message or default | No | Promoting `nil, err` to a hard failure |
+| `pcall(f, ...)` | Catches | Exactly what was thrown | No | Expected failures, probing, optional calls |
+| `xpcall(f, msgh, ...)` | Catches with handler | Handler's return value | Yes, via handler | System boundaries, plugin dispatch |
+| `nil, err` return | Neither | Message by convention | No | Expected, recoverable failures |
+| `lua_pcall` (C API) | Catches | On the Lua stack | Via message handler index | Host invoking scripts safely |
+
+
+## The `nil, err` convention and where the boundary sits
+
+Newcomers often ask why Lua has both return-code errors and thrown errors, and which one they should use. The answer the standard library models is consistent: functions that fail for reasons outside the program's control return `nil` plus a message (and often a numeric code), while functions that fail because the program is wrong raise. `io.open` on a missing file returns `nil, "No such file or directory", 2`. `io.open` with a number where a filename belongs raises a bad-argument error, because that is a bug in the caller, not a condition of the world. `string.find` with a malformed pattern raises; `string.find` with a pattern that simply does not match returns `nil` with no message at all, because not matching is a normal outcome, not a failure.
+
+The reasoning is about who can do something about the failure. If the immediate caller plausibly wants to react — try another path, prompt the user again, fall back to a default — returning the failure keeps that decision local, explicit, and cheap. If no caller along the chain can meaningfully react, and the only sensible response is to abort the operation and report, raising avoids threading error checks through every intermediate function, any one of which might forget and let a `nil` flow downstream to explode somewhere confusing. The failure mode of return codes is ignored errors; the failure mode of exceptions is invisible control flow. Lua lets each API choose per failure type, and mature Lua style is largely the discipline of choosing well.
+
+A practical rule that works in most codebases: validate arguments with `error` at level 2, report environmental failures with `nil, err`, and let genuinely unexpected conditions — corrupted invariants, impossible states — raise with a descriptive message. Document which channel each public function uses. The worst APIs are the ones that sometimes return `nil, err` and sometimes throw for the same class of problem, forcing callers to both check returns and wrap in `pcall`.
+
+There is also a subtle interaction between the channels: a function that returns `nil, err` can be promoted to throwing with `assert`, as shown earlier, but a throwing function can only be demoted to returning by wrapping it in `pcall` and reshaping the result. That asymmetry is an argument for returning at library boundaries and letting applications decide to assert — the flexible direction is the one the library should offer.
+
+## Coroutines: errors that stop at the resume boundary
+
+Coroutines complicate the picture in an instructive way. An error raised inside a coroutine does not propagate into the code that resumed it as a thrown error. Instead, `coroutine.resume` catches it and returns `false` plus the error object, exactly like `pcall`. The coroutine itself becomes dead; it cannot be resumed again. This is deliberate: a coroutine is an independent thread of execution with its own stack, and letting an error tear through the resumer's stack would conflate two separate control flows.
+
+```lua
+local co = coroutine.create(function()
+  local data = fetch_step_one()
+  coroutine.yield(data)
+  error("step two exploded")
+end)
+
+print(coroutine.resume(co))  -- true, <data>
+print(coroutine.resume(co))  -- false, "...: step two exploded"
+print(coroutine.status(co))  -- dead
+```
+
+The practical consequence is that coroutine-based systems — schedulers, async frameworks, game entity scripts — get error isolation almost for free: one entity's coroutine dying does not take down the scheduler, provided the scheduler checks `resume`'s return values. The corresponding trap is forgetting to check. An unchecked `resume` swallows errors completely, producing the eerie symptom of an entity that simply stops behaving, with nothing in the log. Frameworks built on coroutines therefore almost always wrap `resume` in a helper that logs or re-raises failures. Note also that `coroutine.wrap` behaves differently: it re-raises errors in the caller, which is convenient for iterators but removes the isolation. Choosing between `create`/`resume` and `wrap` is, among other things, choosing an error propagation policy.
+
+Yielding across a protected call deserves a mention because it historically was impossible in PUC Lua: `pcall` was implemented with C stack frames that could not be suspended, so yielding inside a `pcall` raised an error about yielding across a C-call boundary. Lua 5.2 and later, and LuaJIT in its own way, made protected calls yieldable, so modern code can yield inside `pcall` and `xpcall` freely. Code that must run on very old embedded interpreters still sometimes structures itself around the old restriction, which is worth knowing when reading legacy game scripting code.
+
+## Metamethods, userdata, and errors from the machinery
+
+Errors also arise from Lua's metamethod system, and their behavior follows the same rules with a few twists. If an `__index` metamethod raises, the indexing operation raises. If a `__tostring` metamethod raises while an error message is being formatted, the formatting falls back to a placeholder rather than recursing into chaos — the runtime is careful here because error reporting must not itself become a source of cascading failure. Comparison metamethods, arithmetic metamethods, and `__call` all propagate errors from their implementations unchanged.
+
+The `__close` metamethod, introduced with to-be-closed variables in Lua 5.4, is Lua's answer to deterministic cleanup, and it interacts with errors in a way worth understanding precisely:
+
+```lua
+local function process(path)
+  local file <close> = assert(io.open(path, "r"))
+  -- file:close() is called automatically when the scope exits,
+  -- whether by return, by break, or by an error unwinding through
+  return parse(file:read("a"))
+end
+```
+
+A variable declared with the `<close>` attribute has its `__close` metamethod invoked when it goes out of scope for any reason, including error unwinding. File handles from `io.open` support this directly. If `__close` itself raises while an error is already unwinding, the new error replaces the original in some paths and is reported in a way that can obscure the root cause, so close handlers should be defensive and avoid raising. Before 5.4, Lua had no equivalent, and cleanup on error paths required explicit `pcall` wrapping:
+
+```lua
+local file = assert(io.open(path, "r"))
+local ok, result = pcall(parse, file:read("a"))
+file:close()
+if not ok then error(result, 0) end
+return result
+```
+
+This pattern — protect the operation, perform cleanup unconditionally, then re-raise with `error(result, 0)` so no new position prefix is added — is the Lua equivalent of `try`/`finally`, and it appears throughout pre-5.4 codebases. Note the level 0 on re-raise: without it, the message would gain a second, misleading location prefix pointing at the re-raise site. Re-raising structured table errors preserves them exactly, which is another quiet advantage of throwing tables.
+
+Garbage collection finalizers, the `__gc` metamethod on userdata and (from 5.2) tables, run at unpredictable times and their errors are handled specially: an error in a finalizer during collection does not crash the program but is reported through the warning system or swallowed depending on version and context, because there is no meaningful stack to unwind into. The lesson is that finalizers are for releasing resources, not for logic that can fail in ways anyone can act on.
+
+<Callout title='Re-raise without lying about location' tone="green">
+When you catch an error only to clean up and pass it on, re-raise with `error(err, 0)`. The zero level prevents Lua from prepending your re-raise site to a string message that already carries the true origin. Skipping this is how log messages accumulate prefixes like `a.lua:10: b.lua:22: c.lua:5: attempt to index...` and send readers hunting through the wrong files.
+</Callout>
+
+## Across the C boundary: `lua_pcall`, `lua_error`, and panic
+
+Everything so far has a mirror image in the C API, because embedding is Lua's reason to exist. A host program creates a Lua state, loads a script, and invokes it. If the host called the script with the unprotected `lua_call`, a script error would unwind through the host's C stack using `longjmp` (or a C++ exception, when Lua is compiled as C++), potentially skipping host cleanup and corrupting host invariants. Instead, hosts call `lua_pcall`, the C equivalent of `pcall`: it returns a status code — `LUA_OK` on success, `LUA_ERRRUN` for a runtime error, `LUA_ERRMEM` for allocation failure, `LUA_ERRERR` for an error inside the message handler — and leaves the error object on the Lua stack for the host to inspect and report.
+
+The message handler in C is identified by its stack index, passed as the last argument to `lua_pcall`. Hosts typically push a handler function — often one that calls `debug.traceback` — before pushing the function and arguments, remember its index, and pass that index along. This is exactly the `xpcall` pattern, one level down, and it is how game engines produce Lua tracebacks in crash logs even though the error was caught by C code.
+
+In the other direction, C functions exposed to Lua raise errors with `lua_error`, which throws whatever value is on top of the stack, or with convenience wrappers: `luaL_error` formats a message with position information, `luaL_argerror` and `luaL_typeerror` produce the standard bad-argument messages, and `luaL_check*` functions validate arguments and raise automatically. A C function that raises never returns to its caller in the normal way; control jumps to the nearest protected call, which might be a `pcall` in Lua code or a `lua_pcall` in the host. This uniformity is elegant and dangerous in equal measure: elegant because Lua and C code share one error channel, dangerous because C code holding resources — locks, buffers, open handles — must arrange cleanup knowing that any Lua API call might not return. Experienced embedders keep C functions small, validate before acquiring resources, and use the same protect-cleanup-rethrow pattern in C that Lua programmers use in Lua.
+
+What if an error escapes every protected call and reaches the top with nowhere to go? Then Lua invokes the panic function, set with `lua_atpanic`. The default panic prints the error and aborts the process. A host can install its own panic handler to log diagnostics and shut down gracefully, but it cannot resume execution — by the time panic runs, the Lua state is considered unusable. Panic is the last line of defense, and a host that sees it has a bug: some call that should have been protected was not. This is why embedding guides are emphatic that every entry into Lua from the host goes through `lua_pcall` or an equivalent, with no exceptions for code that "cannot fail." Code that cannot fail has a way of failing after the next update.
+
+Memory errors deserve a special note. When allocation fails, Lua raises a memory error, and catching it with `pcall` and continuing is possible in principle but treacherous in practice, because the operation that failed may have left structures in intermediate states and the next allocation may fail too. Many hosts treat `LUA_ERRMEM` as fatal for the script or the state. Similarly, stack overflow — from unbounded recursion — raises a catchable error (`stack overflow`) in Lua code, which is a genuine mercy compared with languages where it crashes the process, and it lets hosts report runaway scripts instead of dying with them.
+
+## Structured errors and building a policy for a codebase
+
+Because the mechanism imposes no policy, a codebase must supply one, and the decisions are worth making explicitly. A workable policy for a medium or large Lua project usually answers five questions. Which failures return `nil, err` and which raise? What shape do raised errors take — strings, or tables with agreed fields such as `code`, `message`, and `cause`? Where are the protected boundaries — which calls get `xpcall` with traceback handlers, and what happens to the captured error? How are errors logged, and what context (script name, entity id, request id) is attached at the boundary? And how do errors presented to end users differ from errors logged for developers?
+
+Structured table errors with a `__tostring` metamethod give the best of both worlds: machine-readable fields for code, readable rendering for logs.
+
+```lua
+local Error = {}
+Error.__index = Error
+function Error:__tostring()
+  return ("%s: %s"):format(self.code, self.message)
+end
+
+local function fail(code, message, cause)
+  error(setmetatable(
+    {code = code, message = message, cause = cause}, Error), 0)
+end
+
+local ok, err = pcall(load_level, "boss_arena")
+if not ok then
+  if type(err) == "table" and err.code == "LEVEL_NOT_FOUND" then
+    load_level("fallback_arena")
+  else
+    log(tostring(err))
+    raise_to_host(err)
+  end
+end
+```
+
+The `cause` field enables error chaining: a low-level failure is caught, wrapped with higher-level context, and re-raised, preserving the original for diagnosis. Lua has no built-in chaining, so the convention is yours to define, but even a simple `cause` field transforms debugging of layered systems. One warning: error tables that capture large structures — the whole request, the whole world state — keep that memory alive as long as the error is stored, and errors stored in logs or queues can quietly retain surprising amounts of data. Capture identifiers and summaries, not object graphs.
+
+Testing error paths is where policies prove themselves. Because `pcall` returns the error object, tests can assert on codes and messages directly, and test frameworks for Lua routinely provide helpers that run a function under `pcall` and check that it failed in the expected way. The discipline that matters is testing the failure modes at all: the missing file, the malformed config, the plugin that raises on load. Error handling code that has never executed is a hypothesis, and it tends to fail precisely when it is finally needed, during an incident, in front of users.
+
+## Performance, sandboxes, and other practical edges
+
+Error handling interacts with performance in two places. The first is the cost of protection itself: `pcall` setup is cheap but not free, and in LuaJIT, calls that cannot be compiled or that cross certain boundaries can affect trace compilation. The practical guidance is unchanged across implementations — protect at boundaries, not around every operation, and do not use errors for ordinary control flow in hot loops. Throwing and catching an error involves unwinding, message formatting, and often string allocation; using it to signal "key not in table" a million times a second is a self-inflicted wound. Return codes exist for exactly that case.
+
+The second interaction is subtler: error messages built eagerly with string formatting cost time even when nothing fails, if the formatting happens before the check. The idiom `if not ok then error(("..."):format(...)) end` pays only on failure, while passing a preformatted message into a helper pays always. In validation-heavy code this adds up, and it is one reason the standard library's argument checkers format lazily inside the failure path.
+
+Sandboxing is the other practical edge. Hosts that run untrusted Lua — user mods, shared scripts, evaluation endpoints — combine error handling with resource limits: instruction-count hooks via `debug.sethook`, memory caps through a custom allocator, and restricted environments without `os` or `io`. Errors are the reporting channel for every one of these limits. The hook raises when the budget is exhausted; the allocator fails and Lua raises a memory error; the restricted environment makes forbidden operations raise indexing errors on `nil`. In each case `lua_pcall` at the boundary converts the violation into a status the host can act on. Designing a sandbox is largely designing which errors untrusted code can trigger and ensuring none of them can escape the boundary or leave the state corrupted — including the meta-case where the script catches the limit error with `pcall` and keeps running, which hosts counter by making limit errors uncatchable or by checking a flag after the protected call returns.
+
+## Common traps, collected
+
+A short catalogue of the mistakes that recur in real Lua codebases, each with its fix. Catching too early with `pcall` and logging only the message destroys the traceback; catch at boundaries with `xpcall` and a handler instead. Checking `if not ok` but forgetting that success returns `true` plus values leads to off-by-one result handling; name the variables `ok, result` and treat them as a pair. Assuming errors are always strings breaks when a library throws tables; use `tostring` for display and type checks for branching. Re-raising without level 0 corrupts location prefixes. Swallowing errors in an empty `if not ok then end` branch — sometimes dressed up as a comment saying the failure is expected — converts diagnosable bugs into silent misbehavior; if a failure is truly expected, say why in the comment and consider whether the API should return `nil` instead. Finally, wrapping code in `pcall` to "make it robust" without deciding what recovery means just moves the failure downstream; protection without a recovery plan is postponement, not handling.
+
+There is a deeper version of that last trap worth naming: using `pcall` around an operation whose partial completion leaves inconsistent state, then continuing as if nothing happened. If a function updates three tables and raises after the second, catching the error does not roll anything back. Lua has no transactions and no automatic rollback. Recovery code must either make operations atomic by construction — build the new state fully, then swap it in — or explicitly undo partial work in the handler. The language gives you the jump; the invariants are your responsibility.
+
+## Frequently asked questions
+
+### Does Lua have try/catch?
+
+Not as syntax. The equivalent is `pcall` or `xpcall` around a function call: the protected function is the try block, and the code after the call, branching on the returned status, is the catch block. If the protected region is more than one call, wrap it in an anonymous function. The absence of dedicated syntax is consistent with Lua's small-language philosophy, and in practice the function-boundary rule makes protection scopes explicit.
+
+### What is the difference between `pcall` and `xpcall`?
+
+`pcall(f, ...)` catches errors and returns `false` plus the error object exactly as thrown. `xpcall(f, handler, ...)` additionally runs a message handler while the failing stack still exists, and returns whatever the handler returns. The handler is how you capture a traceback with `debug.traceback`, enrich structured errors, or translate messages before the stack unwinds. Use `pcall` for expected failures and `xpcall` at system boundaries where diagnostics matter.
+
+### Should my functions return `nil, err` or raise with `error`?
+
+Return `nil, err` for expected, environmental failures the immediate caller might handle — missing files, invalid user input, unavailable resources. Raise for programming errors, violated invariants, and conditions no caller can meaningfully fix. This mirrors the standard library, where `io.open` returns `nil` plus a message for a missing file but raises for a wrongly typed argument. Whichever you choose, be consistent per failure type and document it.
+
+### Can I throw a table instead of a string?
+
+Yes, and for anything beyond a small script it is usually better. Tables carry machine-readable codes, context, and a `cause` for chaining, and callers can branch on fields instead of parsing message text. Add a `__tostring` metamethod so logs stay readable. Remember that position information is only auto-prepended to string messages, so table errors should capture any location context you need themselves, or be enriched by an `xpcall` handler.
+
+### How do I get a stack traceback when an error occurs?
+
+Use `xpcall` with a handler that calls `debug.traceback`, or, from a host program, pass a traceback handler's stack index to `lua_pcall`. Plain `pcall` cannot provide one, because by the time it returns the failing stack has already unwound. If your logs show bare messages with no trace, the fix is almost always to move protection to a boundary and add the handler there.
+
+### What happens if an error escapes all protected calls?
+
+In Lua code, it propagates to the host. In a host program, if it escapes `lua_pcall` discipline entirely — because some entry point used unprotected `lua_call` — Lua invokes the panic function set by `lua_atpanic`, whose default behavior prints the error and aborts. Panic means a host bug: some call into Lua was not protected. Every host entry point should use `lua_pcall` so script errors become status codes, never process aborts.
+
+## Conclusion
+
+Lua's native error handling is a study in how much can be built from how little. One raising primitive that throws any value, one catching primitive that turns failure into return values, a handler hook that runs before the stack vanishes, and a convention — return `nil, err` for the expected, raise for the exceptional — that the standard library models and good codebases formalize. The same channel runs through coroutines, metamethods, and the C API, so a host embedding Lua and a script running inside it share one coherent story about failure: scripts can be protected, boundaries can be enforced, tracebacks can be captured, and nothing a script does needs to take the host down with it. Mastering the details — error levels, re-raising without corrupting locations, cleanup with to-be-closed variables or protect-and-rethrow, structured error tables with causes, and protection placed at boundaries with a real recovery plan — is most of what separates Lua code that merely works from Lua code that fails gracefully in production.
+
+That same respect for small, sharp tools doing one job well is what Ayman AL Aziz builds into the MeridianParagon brand: focused utilities that handle their task cleanly in the browser, without accounts or clutter, so the everyday work around programming — formatting code, testing patterns, hashing, converting data — stays as frictionless as a well-placed `pcall`.
+
+## Free tools from MeridianParagon
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code so error-prone sections are easier to read and review.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed code structures for safer data handling.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions interactively before they ship in validation logic.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries for readability when debugging data-layer failures.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes for integrity checks and fingerprinting inputs.

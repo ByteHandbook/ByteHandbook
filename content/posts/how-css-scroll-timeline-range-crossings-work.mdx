@@ -1,0 +1,187 @@
+import { Callout } from '@/components/Callout';
+
+## The range that refuses to be capped
+
+Scroll-driven animations let CSS bind an animation's progress to scroll position instead of to a clock. With a view timeline, progress describes a subject element's journey through its scrollport — the visible window of its nearest scroll container — and the `animation-range` property selects which slice of that journey the keyframes occupy. The slice can be named geometrically: `entry` for the phase while the element is coming into view, `contain` for the phase while it is fully visible or fully covering the scrollport, `exit` for the phase while it leaves, and `cover` for the whole traversal from first pixel to last.
+
+Then there are the two names most developers meet last and understand least: `entry-crossing` and `exit-crossing`. They look like minor variants of `entry` and `exit`, and for the majority of everyday elements they behave identically to them, which is exactly why they cause confusion. The difference only appears when the subject is larger than the scrollport — a tall image, a long-form section, a full-bleed panel whose height exceeds the viewport on a short landscape screen — and in that situation the difference is not minor at all. It is the difference between an effect that completes when the element first fills the screen and an effect that continues until the element has finished crossing the edge it entered through, which for a very tall element can be thousands of pixels of scrolling later.
+
+This article explains how scroll timeline range crossings work from first principles. It defines both crossing ranges precisely, derives how their lengths relate to the phase ranges, works the arithmetic for elements smaller than, equal to, and larger than the scrollport, and then turns to practice: choosing between `entry` and `entry-crossing` for real effects, refining crossings with offsets, combining range endpoints from different names, adjusting the effective scrollport with insets, debugging range behavior in browser tools, respecting reduced-motion preferences, and shipping a fallback that stays correct where scroll-driven animations are not supported. The goal is a mental model sturdy enough that the behavior of a crossing range never surprises you again, whatever size the content turns out to be.
+
+![Editorial illustration of a browser viewport with a glowing card crossing its bottom and top edges, translucent timeline bands marking the entry-crossing and exit-crossing ranges](/images/how-css-scroll-timeline-range-crossings-work.jpg)
+
+## View timelines in one model
+
+A view progress timeline is attached to a subject element, either anonymously with `view()` on the animated element itself or by name, so that one element's journey can drive another element's animation. The timeline's progress is derived from the subject's position relative to the scrollport along the scroll axis. By default the timeline spans the complete traversal: progress is 0 percent when the subject's start edge first touches the scrollport's end edge — in a typical vertical page, the moment the top of the element reaches the bottom of the viewport and its first pixel is about to appear — and 100 percent when the subject's end edge leaves past the scrollport's start edge, the moment its last pixel disappears above the top of the viewport.
+
+An animation attached to this timeline does not have to use the whole traversal. The `animation-range` property, and its longhands `animation-range-start` and `animation-range-end`, select a sub-interval. Within that interval, timeline progress is rescaled so the interval's start maps to the animation's 0 percent keyframe and its end maps to the 100 percent keyframe. Before the interval, the animation is in its before phase; after it, in its after phase; the fill mode determines whether the nearest keyframe continues to apply in those phases. Named ranges are predefined intervals anchored to geometric events, and because the browser recomputes them from live layout, they stay correct through resizes, font swaps, and responsive breakpoint changes that would silently invalidate hand-computed percentages.
+
+Four names describe phases of the whole element. `cover` is the entire traversal. `entry` runs from first contact until the subject has completely entered — fully inside the scrollport if it fits, or filling the scrollport if it is larger than the scrollport. `contain` is the middle phase in which the subject is as fully visible as it can possibly be: fully inside for a small element, fully covering for a large one. `exit` runs from the moment the subject begins to leave — or stops fully covering, for a large element — until it is completely gone. Entry, contain, and exit partition cover without gaps or overlaps, in that order, for every element size. That tidy partition is what makes the phase ranges so pleasant to reason about, and it is also what the crossing ranges deliberately break.
+
+<Callout title="The one-sentence version" tone="green">
+`entry-crossing` is the interval during which the subject crosses the scrollport's entry edge — from its start edge arriving at that edge until its end edge passes the same edge — so its length always equals the subject's own size, uncapped by the scrollport, and `exit-crossing` is the mirror image at the exit edge.
+</Callout>
+
+## Defining the two crossings precisely
+
+Every traversal involves four edge events, and all six named ranges are intervals between pairs of them. As the user scrolls down and the subject moves up through the scrollport, the events occur in this order. First, the subject's start edge reaches the scrollport's end edge: the top of the element touches the bottom of the viewport. Second and third, in an order that depends on relative size, come two events: the subject's end edge reaches the scrollport's end edge, meaning the bottom of the element has entered at the bottom of the viewport, and the subject's start edge reaches the scrollport's start edge, meaning the top of the element has arrived at the top of the viewport. Fourth, the subject's end edge passes the scrollport's start edge and the element is gone.
+
+If the subject is smaller than the scrollport, the end edge enters before the start edge reaches the top: the element becomes fully inside, travels across the screen, and only later begins to leave. If the subject is larger, the start edge reaches the top before the end edge enters: the element fills the screen while its lower portion is still below the fold, and there is a long period during which it covers the scrollport completely. The phase ranges are defined to handle both orders gracefully — entry ends at whichever of the middle events comes first, contain spans between them, exit begins at whichever comes second — which is why entry and exit are capped at the scrollport's size for large elements. The moment a tall element fills the screen, entry is declared over, even though most of the element has not yet crossed the entry edge.
+
+The crossing ranges ignore that cap and follow a single scrollport edge instead. `entry-crossing` begins at the first event, when the start edge reaches the scrollport's end edge, and ends when the end edge crosses that same scrollport end edge — when the last pixel of the subject has entered through the bottom of the viewport. The scroll distance between those events is exactly the subject's size along the scroll axis, whether the subject is a 120-pixel chip or a 4,000-pixel article section. `exit-crossing` begins when the start edge crosses the scrollport's start edge — the first pixel leaves through the top — and ends at the final event, when the end edge passes that same edge and the subject has completely crossed out. Its length is likewise exactly the subject's size.
+
+| Range | Anchored to | Starts when | Ends when | Scroll length |
+| --- | --- | --- | --- | --- |
+| `cover` | Whole traversal | Start edge at scrollport end edge | End edge past scrollport start edge | Subject plus scrollport size |
+| `entry` | Entering phase | Start edge at scrollport end edge | Fully inside, or filling scrollport | Smaller of subject and scrollport |
+| `entry-crossing` | Entry edge | Start edge at scrollport end edge | End edge crosses scrollport end edge | Exactly the subject size |
+| `contain` | Middle phase | Fully inside or fully covering | Begins leaving or stops covering | Difference of the two sizes |
+| `exit` | Leaving phase | Begins leaving or stops covering | End edge past scrollport start edge | Smaller of subject and scrollport |
+| `exit-crossing` | Exit edge | Start edge crosses scrollport start edge | End edge past scrollport start edge | Exactly the subject size |
+
+Two consequences follow immediately. First, for any subject that fits inside the scrollport, `entry-crossing` is identical to `entry` and `exit-crossing` is identical to `exit`, because the end edge entering at the bottom is precisely the moment the subject becomes fully inside. Swapping one for the other on small elements changes nothing, which is why so many demos never reveal the distinction. Second, for a subject larger than the scrollport, each crossing range is longer than its sibling phase and overlaps contain: entry-crossing spans all of entry plus all of contain, ending exactly where exit begins, and exit-crossing spans all of contain plus all of exit, beginning exactly where entry ends. The crossings are, in effect, the uncapped versions of entry and exit — the ranges you get when you define entering and leaving by edge crossing rather than by visibility phase.
+
+## The arithmetic, worked three ways
+
+Numbers make this concrete. Take a scrollport 900 pixels tall and measure scroll distance from the moment each subject's start edge touches the bottom of the scrollport. Consider three subjects: a 300-pixel card, a 900-pixel panel that exactly matches the scrollport, and a 2,700-pixel long-form section three times the scrollport height.
+
+For the 300-pixel card, cover spans 1,200 pixels of scrolling. Entry runs from 0 to 300, contain from 300 to 900 while the card travels fully visible, and exit from 900 to 1,200. Entry-crossing also runs from 0 to 300, because the card's bottom edge enters at the bottom of the viewport at exactly the moment the card becomes fully inside. Exit-crossing runs from 900 to 1,200, identical to exit. Every range behaves the way intuition suggests, and an author could use any of the entry-flavored names interchangeably.
+
+For the 900-pixel panel, cover spans 1,800 pixels. Entry and entry-crossing both run from 0 to 900, ending at the single instant when the panel perfectly fills the scrollport, its bottom edge at the bottom and its top edge at the top simultaneously. Contain collapses to that instant — it has zero length. Exit and exit-crossing both run from 900 to 1,800. This boundary case is a treacherous test fixture: a design system whose scroll effects are only ever previewed on full-viewport panels will appear to work with any range choice, and the first real content that is shorter or taller than the screen will expose choices that were never actually made.
+
+For the 2,700-pixel section, cover spans 3,600 pixels, and the families diverge dramatically. Entry runs from 0 to 900, ending when the section's top edge reaches the top of the viewport and the section fills the screen — even though 1,800 pixels of the section are still below the fold. Contain runs from 900 to 2,700, the long interval during which the section covers the scrollport and its interior scrolls past. Exit runs from 2,700 to 3,600, beginning when the section's bottom edge enters at the bottom and it stops fully covering. Entry-crossing, by contrast, runs from 0 all the way to 2,700: it does not end until the section's bottom edge crosses the bottom of the viewport, which is the same moment exit begins. Exit-crossing runs from 900 to 3,600, beginning when the section's top edge crosses the top of the viewport — the moment entry ends — and continuing through contain and exit until the section is gone.
+
+Now imagine a reveal effect, a fade-and-rise, attached to each choice on that tall section. With `entry`, the reveal completes after 900 pixels of scrolling, at the moment the section fills the screen; a reader who keeps scrolling sees settled content. With `entry-crossing`, the same keyframes are stretched across 2,700 pixels, so at the moment the section fills the screen the reveal is only one third complete, and the content keeps fading and rising for two more screenfuls. Neither is inherently wrong. If the design intent is "settle as it arrives," entry is correct and entry-crossing is a bug that looks like mysteriously sluggish motion. If the intent is "a slow transformation tied to the section's own length, completing only when its end has entered," entry-crossing is the precise expression and entry would finish far too early. The ranges encode different intentions, and the author's job is to know which intention the design actually has.
+
+## Choosing between entry and entry-crossing in real designs
+
+The decision rule is to phrase the design requirement out loud and listen to which noun it uses. Requirements phrased in terms of visibility — "fade in as it comes into view," "finish revealing once it is on screen," "shrink away as it leaves" — are phase requirements, and they map to `entry`, `contain`, and `exit`. Requirements phrased in terms of the element's own extent — "progress through this section," "transform over the length of this image," "complete when the whole component has passed the fold" — are crossing requirements. The tell is whether the effect should care how much of the element exists beyond the screen. A reveal does not care; it cares about arrival. A reading-progress treatment does care; it is measuring the element itself.
+
+Tall imagery is the classic crossing use case. Consider a portrait photograph displayed at a height well beyond the viewport, with a slow scale or a focal-point pan that should play out as the image crosses into view. With `entry`, the effect completes the moment the image fills the screen, and the remaining traversal — often the majority of the image — scrolls past with the effect already finished, which reads as a missed opportunity or an abrupt stop. With `entry-crossing`, the effect is distributed across the image's full entry crossing, so the transformation is still evolving while new parts of the image arrive, and it completes exactly when the image's end edge enters. The same logic applies in reverse at the top with `exit-crossing` for an image whose treatment should evolve across its entire departure rather than only during the final screenful.
+
+Long sections with internal progress are the second classic case. A chapter whose background hue, progress rail, or marginal annotation should track how far the reader has traveled through the chapter itself wants a range whose length is the chapter's size, not the screen's. Entry-crossing gives exactly that, anchored at the moment the chapter starts arriving. Authors sometimes reach for `contain` here and are puzzled that the effect starts late — contain does not begin until the section fills the screen — or for `cover` and are puzzled that it ends late, since cover continues until the section has fully left. Entry-crossing begins at first contact and ends when the section's end arrives, which is the natural definition of "progress through this content" for a reader moving downward.
+
+The mirror-image mistake is using a crossing for a small-element effect and then reusing the component on large content. Because the ranges coincide below scrollport size, the bug is latent: a card component styled with `entry-crossing` reveals perfectly at card sizes, then a marketing page reuses the class on a tall feature panel and the reveal suddenly takes three screenfuls. Defensive authoring means choosing the range that matches the intent, not the range that happens to work at the size you tested. If the intent is arrival, write `entry` even though `entry-crossing` passes your tests today. The stylesheet is documentation of intent, and future content will hold it to its word.
+
+```css
+/* Arrival effect: correct at any subject size,
+   because entry is capped at the scrollport. */
+.reveal {
+  animation: rise-in linear both;
+  animation-timeline: view();
+  animation-range: entry 0% entry 85%;
+}
+
+/* Extent effect: the pan plays out across the
+   image's own height, however tall it is. */
+.tall-photo img {
+  animation: focal-pan linear both;
+  animation-timeline: view();
+  animation-range: entry-crossing;
+}
+```
+
+## Offsets inside a crossing range
+
+A bare range name spans its full interval, but design usually wants a sub-interval, and the syntax allows an offset after the name expressed as a percentage of that range's length or as a length along the scroll axis. This is where crossings gain a second, subtler advantage: percentages inside a crossing range are percentages of the subject's size, while percentages inside `entry` are percentages of the smaller of subject and scrollport. For a tall section, `entry-crossing 50%` is the moment half the section has crossed the entry edge — a point defined by the content. `entry 50%` is halfway to filling the screen — a point defined by the viewport. Both are legitimate anchors; they simply answer different questions, and picking the wrong one produces effects that shift when the window is resized in ways the designer never asked for.
+
+Length offsets behave differently again. `entry-crossing 240px` means 240 pixels of scroll travel after the subject's start edge reaches the entry edge, regardless of subject or scrollport size. Lengths are the right tool when an effect should complete after a fixed amount of scrolling — a header that condenses over the first 160 pixels of a section's arrival, say — because they are invariant to both sizes. Percentages of a crossing are right when the effect should scale with the content. Percentages of a phase are right when it should scale with the screen. A mature scroll-driven stylesheet uses all three deliberately, and the choice is visible in the code for the next reader.
+
+Endpoints also do not have to come from the same range. The shorthand takes a start and an end, each independently a name with an optional offset, and mixing names expresses intervals that no single name covers. `animation-range: entry-crossing 0% exit-crossing 100%` spans from first contact until the subject has completely crossed out through the top — which is cover, expressed the long way. More usefully, `entry 100% exit-crossing 100%` starts when the subject has arrived or filled the screen and runs until it is gone, while `entry-crossing 100% exit 0%` is a zero-length interval for large subjects, since entry-crossing ends where exit begins — a reminder that mixed endpoints must be sanity-checked at both size regimes, because an interval that is generous for a card can collapse or even invert for a tall section. When the end of a range resolves before its start, the animation's active interval is empty and the effect effectively snaps between fill states, which is rarely the intent and always worth testing with an oversized fixture.
+
+<Callout title="Test at three sizes, not one" tone="green">
+Every scroll-driven component should be previewed with a subject much smaller than the scrollport, one close to scrollport size, and one much larger. Range bugs live in the size regimes you did not test, and full-viewport fixtures hide exactly the distinctions the crossing ranges exist to make.
+</Callout>
+
+## Insets, fill modes, and keyframe mapping
+
+Two further mechanisms interact with crossings and are worth understanding together. The first is the view timeline inset, set with the `view-timeline-inset` property or the second argument of `view()`. Insets shrink the effective scrollport — for example, to account for a sticky header occupying the top 72 pixels, or to require that an element travel some distance into view before its timeline begins. Insets move the edges against which all range events are computed, so they shift crossing boundaries too: with a bottom inset, entry-crossing begins later, when the subject reaches the inset-adjusted entry edge rather than the physical bottom of the viewport. This is usually what you want, because the inset defines the region the design considers "in view," and every range, phase or crossing, should agree on that definition. The failure mode to avoid is compensating for sticky chrome with percentage offsets on individual animations, which drifts with subject size, instead of declaring the inset once on the timeline where it belongs.
+
+The second mechanism is fill mode, which matters more with crossings because their intervals are long. An animation on `entry-crossing` with fill mode `both` holds its first keyframe for the entire period before the subject arrives — correct for a reveal, where the element must not flash in its resting state — and holds its last keyframe forever after the crossing completes, through contain, exit, and beyond. That after-state is often exactly right for a pan or a progress treatment. But consider an element with two animations, one on entry-crossing and one on exit-crossing, both filling both ways and both animating the same property. For a tall subject those intervals overlap across the whole contain phase, and the animation later in the list wins where they conflict, which can silently override the first effect for most of the traversal. Overlapping crossing animations on shared properties are a reliable source of "my effect stopped working halfway" reports. The remedies are to animate different properties, to use animation composition deliberately, or to choose phase ranges whose intervals partition cleanly when the design is really about phases.
+
+Keyframe percentages, meanwhile, are always relative to the selected interval, never to the full traversal. A keyframe at 50 percent inside entry-crossing sits at the midpoint of the subject's entry crossing, wherever that falls in cover terms. Authors accustomed to time-based animation sometimes expect a duration to matter; with a scroll timeline, duration is effectively replaced by the range length, and the easing function shapes progress within the interval. A `linear` timing function is the norm for scrubbed effects because the user's scroll already supplies the pacing, and a strong ease on top of it makes the effect feel disconnected from the scrollbar — the element lags, then rushes, in a way that reads as jank even though every frame is technically smooth. Reserve easing for short phase-range effects, and keep long crossing scrubs linear so motion stays glued to scroll position in both directions. That bidirectionality is a feature, not a side effect: scroll-driven animations scrub backward as faithfully as forward, and designs that assume one-way playback — a counter that only counts up, a reveal that must never un-reveal — need a different mechanism, usually an intersection-triggered class, rather than a timeline range of any kind.
+
+## Named timelines, axes, and writing modes
+
+Crossings also appear when the animated element is not the subject. A named view timeline declared on a section can drive a fixed progress bar, a table-of-contents highlight, or a background layer elsewhere in the document, and the range names then describe the section's journey even though the animation applies to something that never moves. This is where entry-crossing earns its keep most elegantly: a reading-progress bar bound to a chapter's entry-crossing fills in exact proportion to the chapter's own length crossing the entry edge, with no JavaScript measurement, no resize handler, and no scroll listener. The same pattern drives scrollspy-style indicators that need to know how far through a section the reader is, expressed declaratively.
+
+```css
+.chapter {
+  view-timeline-name: --chapter;
+  view-timeline-axis: block;
+}
+
+.progress-bar {
+  transform-origin: left;
+  animation: fill linear both;
+  animation-timeline: --chapter;
+  /* Fills across the chapter's own length,
+     from first contact to its end arriving. */
+  animation-range: entry-crossing;
+}
+```
+
+Axis and writing mode deserve a sentence each because they redefine which edges are which. Everything in this article has assumed block-axis scrolling in a horizontal writing mode, but view timelines can track the inline axis for horizontal scrollers, carousels, and overflow rows, where entry-crossing describes a card crossing the inline-end edge of its scrollport and the same size logic applies with widths instead of heights. In right-to-left contexts, the inline start and end edges swap physical sides, and the ranges follow the logical edges, which is the correct behavior for designs authored logically and a surprise only for designs that hard-code physical assumptions. The robust habit is to think in start and end edges rather than top and bottom, and to let the ranges mean what they mean in every writing mode.
+
+## Performance, accessibility, and fallbacks
+
+Scroll-driven animations are attractive partly because the browser can often run them on the compositor, updating transform and opacity without main-thread work per frame. That advantage holds for crossing ranges just as for phase ranges, provided the keyframes animate compositor-friendly properties. Animating layout properties — width, height, top, margins — forces layout work as the user scrolls and can turn a long crossing scrub into a sustained jank source, because the animation is active across a large scroll distance. Prefer transforms for movement and scaling, opacity for fades, and clip-path or filter only with testing on low-end hardware. Long intervals also mean the animation is technically active for much of the page's scroll life, so several crossing animations on one page should be audited together rather than assumed free.
+
+Accessibility obligations do not shrink because the motion is scroll-linked. Users who prefer reduced motion should receive a static, fully legible page: gate the animations behind a `prefers-reduced-motion: no-preference` media query, or provide a reduced variant that removes translation and scaling while preserving any information the motion carried. Content must never be readable only mid-animation, and an element held at opacity zero by a backwards fill before its range begins is a liability if anything prevents the timeline from running — which is precisely the fallback question.
+
+The safe pattern is to author the resting state as the correct static design, then apply the animation inside an `@supports` query for scroll-driven animations. In an unsupported browser, the page simply presents the static design, with no invisible content and no stranded fill states. Without the gate, a browser that understands keyframes but not timelines may run the animation on the document clock or apply fill states unexpectedly, and a reveal that starts at opacity zero can leave content hidden. The supports query is not boilerplate; it is the difference between progressive enhancement and a blank section.
+
+```css
+/* Resting state is the real design. */
+.card { opacity: 1; transform: none; }
+
+@supports (animation-timeline: view()) {
+  @media (prefers-reduced-motion: no-preference) {
+    .card {
+      animation: rise-in linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 85%;
+    }
+  }
+}
+```
+
+Debugging range behavior is mostly a matter of making the invisible visible. Browser developer tools increasingly show scroll-driven animations in the animations panel, where the active interval can be inspected against scroll position. When that is unavailable, a temporary diagnostic stylesheet helps: give the subject an outline, add fixed markers at the scrollport edges, and animate a background color across the range in question so its start, midpoint, and end are unmistakable while scrolling slowly. Testing with the three size fixtures — small, matched, and oversized — plus a short landscape viewport, which turns many ordinary elements into larger-than-scrollport subjects, catches nearly every crossing mistake before users do. That last fixture deserves emphasis: an element does not have to be designed tall to be tall relative to the scrollport. A phone in landscape, a browser window snapped to half a screen, or a large text zoom setting can all push a component across the boundary where entry and entry-crossing diverge, and the design should have a deliberate answer there rather than an accidental one.
+
+## Frequently asked questions
+
+### What is the actual difference between entry and entry-crossing?
+
+They share a start point — the subject's start edge reaching the scrollport's end edge — but they end at different events. Entry ends when the subject has completely entered in phase terms: fully inside the scrollport, or filling it if the subject is larger. Entry-crossing ends when the subject's end edge crosses the entry edge, so its length always equals the subject's own size. For subjects that fit inside the scrollport the two are identical. For larger subjects, entry is capped at the scrollport size while entry-crossing keeps going until the whole subject has crossed in, which can be far longer.
+
+### Why does my reveal effect take forever on tall sections?
+
+Almost certainly because it uses `entry-crossing` where the design intent was arrival. On a section three times the viewport height, entry-crossing stretches the keyframes across three screenfuls of scrolling, so the reveal is only a third complete when the section fills the screen. Switch the range to `entry`, optionally ending slightly early with an offset such as `entry 0% entry 85%`, and the reveal will complete as the section arrives, at any section height.
+
+### When is exit-crossing the right choice instead of exit?
+
+When the effect should be distributed across the subject's entire departure through the exit edge rather than only the final phase. Exit begins when the subject starts leaving, or stops fully covering the scrollport for a large subject, and is capped at the scrollport size. Exit-crossing begins earlier for large subjects — the moment the start edge crosses the exit edge — and runs for the subject's full size. A tall image whose treatment should evolve across its whole exit, or a progress treatment measuring the subject itself, wants exit-crossing; a fade-out as an element leaves wants exit.
+
+### Do crossing ranges work with a scroll() timeline?
+
+No. Range names describe a subject element's geometric relationship to its scrollport, so they apply only to view progress timelines created with `view()` or a named view timeline. A `scroll()` timeline tracks a container's overall scroll progress and has no subject edges to cross; its ranges are expressed as percentages or lengths of the scrollable distance. If you want a crossing, you want a view timeline on the element whose crossing matters, even if the animated element is somewhere else and consumes the timeline by name.
+
+### How do offsets behave inside a crossing range?
+
+A percentage offset is a percentage of the crossing range's length, which is the subject's size, so `entry-crossing 50%` is the moment half the subject has crossed the entry edge, independent of viewport height. A length offset such as `entry-crossing 240px` is a fixed scroll distance after the crossing begins, independent of both subject and scrollport size. Choose percentages when the effect should scale with the content, lengths when it should complete after a fixed amount of scrolling, and phase-range percentages when it should scale with the screen.
+
+### What happens in browsers without scroll-driven animation support?
+
+If the animation is applied inside an `@supports (animation-timeline: view())` query and the element's resting state is the correct static design, unsupported browsers show the static design with no breakage. The danger is ungated animations whose first keyframe hides content: a browser that applies keyframes without the timeline can strand that hidden state. Gate the animation, respect reduced-motion preferences inside the gate, and treat the static layout as the baseline that must always work.
+
+## Conclusion
+
+Range crossings complete the vocabulary of view timelines by naming the intervals the phase ranges deliberately cap. Entry, contain, and exit describe where an element is in its visibility journey and partition that journey cleanly; entry-crossing and exit-crossing describe the element passing through a specific scrollport edge, with lengths equal to the element's own size however large that size becomes. Knowing which question a design is asking — arrival or extent, screen or content — turns the choice between them from a guess into a statement of intent that survives responsive layouts, short viewports, and content nobody measured in advance. It is the kind of precise, declarative platform capability that Ayman AL Aziz and the MeridianParagon project follow with interest, because interfaces get more robust when the browser owns the geometry and authors own the meaning.
+
+## Free tools from MeridianParagon
+
+- [CSS Grid Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator)
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator)
+- [Gradient Maker](https://meridianparagon.com/gradient-maker)
+- [HTML Minifier](https://meridianparagon.com/html-minifier)
+- [CSS Minifier](https://meridianparagon.com/css-minifier)
