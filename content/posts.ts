@@ -1,3 +1,163 @@
+import HowOpticalRingResonatorDelayLinesWork from './posts/how-optical-ring-resonator-delay-lines-work.mdx';
+import HowAllIronFlowBatteryStorageWorks from './posts/how-all-iron-flow-battery-storage-works.mdx';
+import HowStandardBasedPromptingWorks from './posts/how-standard-based-prompting-works.mdx';
+import HowReflectiveCholestericDisplaysWork from './posts/how-reflective-cholesteric-displays-work.mdx';
+import HowCssAnimationDelayWorks from './posts/how-css-animation-delay-works.mdx';
+import HowBuildAttestationVerificationWorks from './posts/how-build-attestation-verification-works.mdx';
+import HowPaqSecondaryStateModelsWork from './posts/how-paq-secondary-state-models-work.mdx';
+import HowAutomatedHighPressureHomogenizationWorks from './posts/how-automated-high-pressure-homogenization-works.mdx';
+import HowKotlinResultTypesWork from './posts/how-kotlin-result-types-work.mdx';
+import HowCascadeSpeculativeDecodingWorks from './posts/how-cascade-speculative-decoding-works.mdx';
+import HowPhotonicTrueTimeDelayLinesWork from './posts/how-photonic-true-time-delay-lines-work.mdx';
+import HowCeriumZincFlowBatteryStorageWorks from './posts/how-cerium-zinc-flow-battery-storage-works.mdx';
+import HowCriteriaBasedPromptingWorks from './posts/how-criteria-based-prompting-works.mdx';
+import HowDyeDopedCholestericDisplaysWork from './posts/how-dye-doped-cholesteric-displays-work.mdx';
+import HowCssAnimationPlayStateWorks from './posts/how-css-animation-play-state-works.mdx';
+import HowReproducibleBuildsVerificationWorks from './posts/how-reproducible-builds-verification-works.mdx';
+import HowPaqContextMixingWorks from './posts/how-paq-context-mixing-works.mdx';
+import HowAutomatedPulsedElectricFieldProcessingWorks from './posts/how-automated-pulsed-electric-field-processing-works.mdx';
+import HowSwiftResultTypesWork from './posts/how-swift-result-types-work.mdx';
+import HowTreeSpeculativeDecodingWorks from './posts/how-tree-speculative-decoding-works.mdx';
+import HowTrueTimeDelayBeamformingWorks from './posts/how-true-time-delay-beamforming-works.mdx';
+import HowZincIodineFlowBatteryStorageWorks from './posts/how-zinc-iodine-flow-battery-storage-works.mdx';
+import HowChecklistGuidedPromptingWorks from './posts/how-checklist-guided-prompting-works.mdx';
+import HowGuestHostLcdDisplaysWork from './posts/how-guest-host-lcd-displays-work.mdx';
+import HowCssAnimationIterationCountWorks from './posts/how-css-animation-iteration-count-works.mdx';
+import HowSoftwareBillOfMaterialsVerificationWorks from './posts/how-software-bill-of-materials-verification-works.mdx';
+import HowDynamicMarkovCompressionWorks from './posts/how-dynamic-markov-compression-works.mdx';
+import HowAutomatedOhmicHeatingSystemsWork from './posts/how-automated-ohmic-heating-systems-work.mdx';
+import HowKotlinValueClassesWork from './posts/how-kotlin-value-classes-work.mdx';
+import HowLayerSkipSpeculativeDecodingWorks from './posts/how-layer-skip-speculative-decoding-works.mdx';
+import HowOpticalBeamformingNetworksWork from './posts/how-optical-beamforming-networks-work.mdx';
+import HowAqueousOrganicRedoxFlowBatteriesWork from './posts/how-aqueous-organic-redox-flow-batteries-work.mdx';
+import HowRubricGuidedPromptingWorks from './posts/how-rubric-guided-prompting-works.mdx';
+import HowPolymerDispersedLcdDisplaysWork from './posts/how-polymer-dispersed-lcd-displays-work.mdx';
+import HowCssAnimationDirectionWorks from './posts/how-css-animation-direction-works.mdx';
+import HowBuildProvenanceVerificationWorks from './posts/how-build-provenance-verification-works.mdx';
+import HowContextTreeWeightingWorks from './posts/how-context-tree-weighting-works.mdx';
+import HowAutomatedRetortProcessingSystemsWork from './posts/how-automated-retort-processing-systems-work.mdx';
+import HowRustOpaqueTypesWork from './posts/how-rust-opaque-types-work.mdx';
+import HowSelfSpeculativeDecodingWorks from './posts/how-self-speculative-decoding-works.mdx';
+import HowOpticalPhasedArraysWork from './posts/how-optical-phased-arrays-work.mdx';
+import HowPolysulfideFlowBatteryStorageWorks from './posts/how-polysulfide-flow-battery-storage-works.mdx';
+import HowCriticGuidedPromptingWorks from './posts/how-critic-guided-prompting-works.mdx';
+import HowPolymerStabilizedLcdDisplaysWork from './posts/how-polymer-stabilized-lcd-displays-work.mdx';
+import HowCssAnimationFillModesWork from './posts/how-css-animation-fill-modes-work.mdx';
+import HowArtifactCachePoisoningAttacksWork from './posts/how-artifact-cache-poisoning-attacks-work.mdx';
+import HowPredictionByPartialMatchingWorks from './posts/how-prediction-by-partial-matching-works.mdx';
+import HowAutomatedHighPressureProcessingSystemsWork from './posts/how-automated-high-pressure-processing-systems-work.mdx';
+import HowSwiftOpaqueTypesWork from './posts/how-swift-opaque-types-work.mdx';
+import HowOnlineDraftAdaptationWorks from './posts/how-online-draft-adaptation-works.mdx';
+import HowPhotonicIntegratedCircuitsWork from './posts/how-photonic-integrated-circuits-work.mdx';
+import HowOrganicFlowBatteryStorageWorks from './posts/how-organic-flow-battery-storage-works.mdx';
+import HowReflexivePromptingWorks from './posts/how-reflexive-prompting-works.mdx';
+import HowFerroelectricLcdDisplaysWork from './posts/how-ferroelectric-lcd-displays-work.mdx';
+import HowCssAnimationTimelineScopesWork from './posts/how-css-animation-timeline-scopes-work.mdx';
+import HowRegistryMirroringAttacksWork from './posts/how-registry-mirroring-attacks-work.mdx';
+import HowContextMixingInCompressionWorks from './posts/how-context-mixing-in-compression-works.mdx';
+import HowAutomatedModifiedAtmospherePackagingWorks from './posts/how-automated-modified-atmosphere-packaging-works.mdx';
+import HowKotlinInlineClassesWork from './posts/how-kotlin-inline-classes-work.mdx';
+import HowDraftModelDistillationWorks from './posts/how-draft-model-distillation-works.mdx';
+import HowSiliconPhotonicSwitchesWork from './posts/how-silicon-photonic-switches-work.mdx';
+import HowHydrogenBromineFlowBatteryStorageWorks from './posts/how-hydrogen-bromine-flow-battery-storage-works.mdx';
+import HowFeedbackPromptingWorks from './posts/how-feedback-prompting-works.mdx';
+import HowBluePhaseLcdDisplaysWork from './posts/how-blue-phase-lcd-displays-work.mdx';
+import HowCssAnimationCompositionWorks from './posts/how-css-animation-composition-works.mdx';
+import HowManifestConfusionAttacksWork from './posts/how-manifest-confusion-attacks-work.mdx';
+import HowAsymmetricNumeralSystemsInJpegXlWork from './posts/how-asymmetric-numeral-systems-in-jpeg-xl-work.mdx';
+import HowAutomatedVacuumPackagingSystemsWork from './posts/how-automated-vacuum-packaging-systems-work.mdx';
+import HowJavaEscapeAnalysisWorks from './posts/how-java-escape-analysis-works.mdx';
+import HowBlockwiseParallelDecodingWorks from './posts/how-blockwise-parallel-decoding-works.mdx';
+import HowOpticalCircuitSwitchingWorks from './posts/how-optical-circuit-switching-works.mdx';
+import HowZincBromineFlowBatteryStorageWorks from './posts/how-zinc-bromine-flow-battery-storage-works.mdx';
+import HowIterativePromptingWorks from './posts/how-iterative-prompting-works.mdx';
+import HowCholestericLcdDisplaysWork from './posts/how-cholesteric-lcd-displays-work.mdx';
+import HowCssAnimationRangeNamesWork from './posts/how-css-animation-range-names-work.mdx';
+import HowLockfilePoisoningAttacksWork from './posts/how-lockfile-poisoning-attacks-work.mdx';
+import HowMultiSymbolEntropyCodingWorks from './posts/how-multi-symbol-entropy-coding-works.mdx';
+import HowAutomatedTraySealingSystemsWork from './posts/how-automated-tray-sealing-systems-work.mdx';
+import HowGoEscapeAnalysisWorks from './posts/how-go-escape-analysis-works.mdx';
+import HowSpeculativeStreamingWorks from './posts/how-speculative-streaming-works.mdx';
+import HowCoPackagedOpticsInterconnectsWork from './posts/how-co-packaged-optics-interconnects-work.mdx';
+import HowVanadiumFlowBatteryStorageWorks from './posts/how-vanadium-flow-battery-storage-works.mdx';
+import HowDecomposedPromptingWorks from './posts/how-decomposed-prompting-works.mdx';
+import HowMemoryLcdDisplaysWork from './posts/how-memory-lcd-displays-work.mdx';
+import HowCssViewTimelineInsetsWork from './posts/how-css-view-timeline-insets-work.mdx';
+import HowDependencyPinningBypassAttacksWork from './posts/how-dependency-pinning-bypass-attacks-work.mdx';
+import HowCabacContextModelingWorks from './posts/how-cabac-context-modeling-works.mdx';
+import HowAutomatedCartoningMachinesWork from './posts/how-automated-cartoning-machines-work.mdx';
+import HowKotlinDelegatedPropertiesWork from './posts/how-kotlin-delegated-properties-work.mdx';
+import HowOnlineSpeculativeDecodingWorks from './posts/how-online-speculative-decoding-works.mdx';
+import HowEthernetScaleUpNetworkingWorks from './posts/how-ethernet-scale-up-networking-works.mdx';
+import HowIronAirBatteryStorageWorks from './posts/how-iron-air-battery-storage-works.mdx';
+import HowSelfCheckPromptingWorks from './posts/how-self-check-prompting-works.mdx';
+import HowTransflectiveDisplaysWork from './posts/how-transflective-displays-work.mdx';
+import HowCssScrollTimelineRangesWork from './posts/how-css-scroll-timeline-ranges-work.mdx';
+import HowArtifactSigningBypassAttacksWork from './posts/how-artifact-signing-bypass-attacks-work.mdx';
+import HowBinaryArithmeticCodingWorks from './posts/how-binary-arithmetic-coding-works.mdx';
+import HowAutomatedBlisterPackagingSystemsWork from './posts/how-automated-blister-packaging-systems-work.mdx';
+import HowSwiftPropertyWrappersWork from './posts/how-swift-property-wrappers-work.mdx';
+import HowSequoiaSpeculativeDecodingWorks from './posts/how-sequoia-speculative-decoding-works.mdx';
+import HowUltraAcceleratorLinkWorks from './posts/how-ultra-accelerator-link-works.mdx';
+import HowZincAirBatteryStorageWorks from './posts/how-zinc-air-battery-storage-works.mdx';
+import HowVerificationOfThoughtPromptingWorks from './posts/how-verification-of-thought-prompting-works.mdx';
+import HowReflectiveDisplaysWork from './posts/how-reflective-displays-work.mdx';
+import HowCssStyleQueriesWork from './posts/how-css-style-queries-work.mdx';
+import HowCiRunnerCompromiseAttacksWork from './posts/how-ci-runner-compromise-attacks-work.mdx';
+import HowRangeCodingWorks from './posts/how-range-coding-works.mdx';
+import HowAutomatedTrayFormingSystemsWork from './posts/how-automated-tray-forming-systems-work.mdx';
+import HowKotlinSymbolProcessingWorks from './posts/how-kotlin-symbol-processing-works.mdx';
+import HowEagleSpeculativeDecodingWorks from './posts/how-eagle-speculative-decoding-works.mdx';
+import HowNvlinkFusionInterconnectsWork from './posts/how-nvlink-fusion-interconnects-work.mdx';
+import HowSodiumIonBatteryStorageWorks from './posts/how-sodium-ion-battery-storage-works.mdx';
+import HowChainOfVerificationPromptingWorks from './posts/how-chain-of-verification-prompting-works.mdx';
+import HowBistableDisplaysWork from './posts/how-bistable-displays-work.mdx';
+import HowCssScrollSnapEventsWork from './posts/how-css-scroll-snap-events-work.mdx';
+import HowBuildCachePoisoningAttacksWork from './posts/how-build-cache-poisoning-attacks-work.mdx';
+import HowFiniteStateEntropyCodingWorks from './posts/how-finite-state-entropy-coding-works.mdx';
+import HowAutomatedCaseSealingSystemsWork from './posts/how-automated-case-sealing-systems-work.mdx';
+import HowRustProceduralMacrosWork from './posts/how-rust-procedural-macros-work.mdx';
+import HowMedusaDecodingWorks from './posts/how-medusa-decoding-works.mdx';
+import HowBowChipletInterfacesWork from './posts/how-bow-chiplet-interfaces-work.mdx';
+import HowSupercapacitorEnergyStorageWorks from './posts/how-supercapacitor-energy-storage-works.mdx';
+import HowAnalogicalReasoningPromptingWorks from './posts/how-analogical-reasoning-prompting-works.mdx';
+import HowElectrochromicDisplaysWork from './posts/how-electrochromic-displays-work.mdx';
+import HowCssScrollMarkersWork from './posts/how-css-scroll-markers-work.mdx';
+import HowPackageNameConfusionAttacksWork from './posts/how-package-name-confusion-attacks-work.mdx';
+import HowTansCodingWorks from './posts/how-tans-coding-works.mdx';
+import HowAutomatedShrinkWrappingSystemsWork from './posts/how-automated-shrink-wrapping-systems-work.mdx';
+import HowSwiftMacrosWork from './posts/how-swift-macros-work.mdx';
+import HowLookaheadDecodingWorks from './posts/how-lookahead-decoding-works.mdx';
+import HowUcieChipletInterconnectsWork from './posts/how-ucie-chiplet-interconnects-work.mdx';
+import HowFlywheelEnergyStorageWorks from './posts/how-flywheel-energy-storage-works.mdx';
+import HowThoughtAugmentedPromptingWorks from './posts/how-thought-augmented-prompting-works.mdx';
+import HowElectrophoreticDisplaysWork from './posts/how-electrophoretic-displays-work.mdx';
+import HowCssHighlightApiWorks from './posts/how-css-highlight-api-works.mdx';
+import HowCloudBucketSquattingAttacksWork from './posts/how-cloud-bucket-squatting-attacks-work.mdx';
+import HowRangeAsymmetricNumeralSystemsWork from './posts/how-range-asymmetric-numeral-systems-work.mdx';
+import HowAutomatedPrintAndApplySystemsWork from './posts/how-automated-print-and-apply-systems-work.mdx';
+import HowKotlinContextReceiversWork from './posts/how-kotlin-context-receivers-work.mdx';
+import HowRetrievalAugmentedDecodingWorks from './posts/how-retrieval-augmented-decoding-works.mdx';
+import HowCxlSwitchesAndRetimersWork from './posts/how-cxl-switches-and-retimers-work.mdx';
+import HowGravityEnergyStorageWorks from './posts/how-gravity-energy-storage-works.mdx';
+import HowBufferOfThoughtsPromptingWorks from './posts/how-buffer-of-thoughts-prompting-works.mdx';
+import HowMicroledDisplaysWork from './posts/how-microled-displays-work.mdx';
+import HowCssTypedOmWorks from './posts/how-css-typed-om-works.mdx';
+import HowSubdomainTakeoverAttacksWork from './posts/how-subdomain-takeover-attacks-work.mdx';
+import HowArithmeticCodingWorks from './posts/how-arithmetic-coding-works.mdx';
+import HowAutomatedLabelApplicatorsWork from './posts/how-automated-label-applicators-work.mdx';
+import HowGoTypeParametersWork from './posts/how-go-type-parameters-work.mdx';
+import HowPromptCachingWorks from './posts/how-prompt-caching-works.mdx';
+import HowCxlFabricManagementWorks from './posts/how-cxl-fabric-management-works.mdx';
+import HowCompressedAirEnergyStorageWorks from './posts/how-compressed-air-energy-storage-works.mdx';
+import HowSkeletonOfThoughtPromptingWorks from './posts/how-skeleton-of-thought-prompting-works.mdx';
+import HowMicroOledDisplaysWork from './posts/how-micro-oled-displays-work.mdx';
+import HowCssViewTransitionClassesWork from './posts/how-css-view-transition-classes-work.mdx';
+import HowComboSquattingAttacksWork from './posts/how-combo-squatting-attacks-work.mdx';
+import HowHuffmanCodingAlgorithmsWork from './posts/how-huffman-coding-algorithms-work.mdx';
+import HowAutomatedCaseSealersWork from './posts/how-automated-case-sealers-work.mdx';
+import HowRustAssociatedTypesWork from './posts/how-rust-associated-types-work.mdx';
+import HowContextDistillationWorks from './posts/how-context-distillation-works.mdx';
 import HowCxlMemorySharingAndCoherenceWork from './posts/how-cxl-memory-sharing-and-coherence-work.mdx';
 import HowLiquidAirEnergyStorageWorks from './posts/how-liquid-air-energy-storage-works.mdx';
 import HowGraphPromptingWorks from './posts/how-graph-prompting-works.mdx';
@@ -429,6 +589,1286 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-optical-ring-resonator-delay-lines-work',
+    tags: ['optical ring resonator','photonics','optical delay lines','silicon photonics'],
+    title: 'How Optical Ring Resonator Delay Lines Work: Storing Light in Circles',
+    description: 'How cascaded optical ring resonators create tunable group delay through resonant recirculation, dispersion engineering, and slow-light effects on a chip.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-optical-ring-resonator-delay-lines-work.jpg', popular: 90, Content: HowOpticalRingResonatorDelayLinesWork,
+  },
+  {
+    slug: 'how-all-iron-flow-battery-storage-works',
+    tags: ['all-iron flow battery','flow battery','long-duration storage','energy storage'],
+    title: 'How All-Iron Flow Battery Storage Works: One Metal, Two Tanks, Long Duration',
+    description: 'How all-iron flow batteries use iron plating and iron redox chemistry on both sides for cheap, safe, long-duration grid energy storage.',
+    category: 'Technology', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-all-iron-flow-battery-storage-works.jpg', popular: 90, Content: HowAllIronFlowBatteryStorageWorks,
+  },
+  {
+    slug: 'how-standard-based-prompting-works',
+    tags: ['standard-based prompting','prompt engineering','large language models','AI evaluation'],
+    title: 'How Standard-Based Prompting Works: Anchoring AI Output to Published Standards',
+    description: 'How standard-based prompting ties language model output to explicit external standards and specifications so results can be checked, audited, and trusted.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-standard-based-prompting-works.jpg', popular: 90, Content: HowStandardBasedPromptingWorks,
+  },
+  {
+    slug: 'how-reflective-cholesteric-displays-work',
+    tags: ['reflective cholesteric','liquid crystal displays','reflective displays','display technology'],
+    title: 'How Reflective Cholesteric Displays Work: Sunlight-Readable Color Without a Backlight',
+    description: 'How reflective cholesteric liquid crystal displays use Bragg reflection and bistable textures for zero-power, sunlight-readable color signage and e-paper.',
+    category: 'Technology', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-reflective-cholesteric-displays-work.jpg', popular: 90, Content: HowReflectiveCholestericDisplaysWork,
+  },
+  {
+    slug: 'how-css-animation-delay-works',
+    tags: ['css animation','animation-delay','web animation','css'],
+    title: 'How CSS Animation Delay Works: Timing, Negative Delays, and the Before Phase',
+    description: 'How animation-delay schedules CSS animations, how negative delays start them mid-cycle, and how fill modes control what shows during the waiting period.',
+    category: 'Web Development', date: '2026-12-29', readTime: 31, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-animation-delay-works.jpg', popular: 90, Content: HowCssAnimationDelayWorks,
+  },
+  {
+    slug: 'how-build-attestation-verification-works',
+    tags: ['build attestation','supply chain security','sigstore','SLSA'],
+    title: 'How Build Attestation Verification Works: Proving Where Your Software Came From',
+    description: 'How build attestations, Sigstore signatures, transparency logs, and SLSA provenance let you verify that an artifact was built from the claimed source.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-build-attestation-verification-works.jpg', popular: 90, Content: HowBuildAttestationVerificationWorks,
+  },
+  {
+    slug: 'how-paq-secondary-state-models-work',
+    tags: ['PAQ','data compression','context mixing','secondary state model'],
+    title: 'How PAQ Secondary State Models Work: Learning to Trust Context Predictions',
+    description: 'How PAQ secondary state models map prediction histories to calibrated probabilities, refining context-mixing compression bit by bit.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-paq-secondary-state-models-work.jpg', popular: 90, Content: HowPaqSecondaryStateModelsWork,
+  },
+  {
+    slug: 'how-automated-high-pressure-homogenization-works',
+    tags: ['high-pressure homogenization','food processing','automation','emulsions'],
+    title: 'How Automated High-Pressure Homogenization Works: Breaking Droplets at 1,500 Bar',
+    description: 'How automated high-pressure homogenizers force liquids through precision valves to create stable emulsions, with sensors and controls running the line.',
+    category: 'Technology', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-high-pressure-homogenization-works.jpg', popular: 90, Content: HowAutomatedHighPressureHomogenizationWorks,
+  },
+  {
+    slug: 'how-kotlin-result-types-work',
+    tags: ['kotlin','Result type','error handling','programming'],
+    title: 'How Kotlin Result Types Work: Errors as Values Without Exceptions',
+    description: 'How the Kotlin Result type, runCatching, and functional combinators model success and failure as values, and where the design deliberately stops short.',
+    category: 'Programming', date: '2026-12-29', readTime: 31, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-result-types-work.jpg', popular: 90, Content: HowKotlinResultTypesWork,
+  },
+  {
+    slug: 'how-cascade-speculative-decoding-works',
+    tags: ['cascade speculative decoding','speculative decoding','LLM inference','draft model'],
+    title: 'How Cascade Speculative Decoding Works: Drafting in Stages for Faster Inference',
+    description: 'How cascade speculative decoding chains multiple draft models of increasing size so each stage filters candidates before the target model verifies them.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cascade-speculative-decoding-works.jpg', popular: 90, Content: HowCascadeSpeculativeDecodingWorks,
+  },
+  {
+    slug: 'how-photonic-true-time-delay-lines-work',
+    tags: ['photonic true time delay','photonics','phased array','optical delay lines'],
+    title: 'How Photonic True Time Delay Lines Work: Steering Wideband Beams with Light',
+    description: 'How photonic true time delay lines use optical waveguides, switched paths, and dispersion to delay wideband signals without beam squint in phased arrays.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-photonic-true-time-delay-lines-work.jpg', popular: 90, Content: HowPhotonicTrueTimeDelayLinesWork,
+  },
+  {
+    slug: 'how-cerium-zinc-flow-battery-storage-works',
+    tags: ['cerium-zinc flow battery','flow battery','long-duration storage','energy storage'],
+    title: 'How Cerium-Zinc Flow Battery Storage Works: High Voltage from a Hybrid Flow Cell',
+    description: 'How cerium-zinc flow batteries pair a cerium catholyte with zinc plating for high cell voltage, decoupled energy and power, and long-duration storage.',
+    category: 'Technology', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cerium-zinc-flow-battery-storage-works.jpg', popular: 90, Content: HowCeriumZincFlowBatteryStorageWorks,
+  },
+  {
+    slug: 'how-criteria-based-prompting-works',
+    tags: ['criteria-based prompting','prompt engineering','large language models','AI evaluation'],
+    title: 'How Criteria-Based Prompting Works: Giving AI Explicit Standards to Meet',
+    description: 'Learn how criteria-based prompting states explicit quality standards up front so language models generate, check, and revise against verifiable requirements.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-criteria-based-prompting-works.jpg', popular: 90, Content: HowCriteriaBasedPromptingWorks,
+  },
+  {
+    slug: 'how-dye-doped-cholesteric-displays-work',
+    tags: ['dye-doped cholesteric','liquid crystal displays','reflective displays','display technology'],
+    title: 'How Dye-Doped Cholesteric Displays Work: Color and Reflection in a Twisted Crystal',
+    description: 'Discover how dye-doped cholesteric liquid crystals combine Bragg reflection with dichroic absorption for bistable, sunlight-readable color displays.',
+    category: 'Technology', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dye-doped-cholesteric-displays-work.jpg', popular: 90, Content: HowDyeDopedCholestericDisplaysWork,
+  },
+  {
+    slug: 'how-css-animation-play-state-works',
+    tags: ['css animation','animation-play-state','web animation','css'],
+    title: 'How CSS Animation Play State Works: Pausing and Resuming Motion Without Losing Your Place',
+    description: 'How animation-play-state pauses and resumes CSS animations, how it interacts with delays and fill modes, and how to build accessible pause controls.',
+    category: 'Web Development', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-animation-play-state-works.jpg', popular: 90, Content: HowCssAnimationPlayStateWorks,
+  },
+  {
+    slug: 'how-reproducible-builds-verification-works',
+    tags: ['reproducible builds','supply chain security','build verification','software integrity'],
+    title: 'How Reproducible Builds Verification Works: Proving a Binary Came from Its Source',
+    description: 'How reproducible builds let independent rebuilders verify binaries bit for bit, and how attestations, transparency logs, and hermetic toolchains make it practical.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-reproducible-builds-verification-works.jpg', popular: 90, Content: HowReproducibleBuildsVerificationWorks,
+  },
+  {
+    slug: 'how-paq-context-mixing-works',
+    tags: ['PAQ','context mixing','data compression','prediction'],
+    title: 'How PAQ Context Mixing Works: Blending Many Predictors into One Bit at a Time',
+    description: 'How PAQ compressors mix predictions from many context models with adaptive weights and arithmetic coding to squeeze text beyond single-model limits.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-paq-context-mixing-works.jpg', popular: 90, Content: HowPaqContextMixingWorks,
+  },
+  {
+    slug: 'how-automated-pulsed-electric-field-processing-works',
+    tags: ['pulsed electric field','food processing','automation','electroporation'],
+    title: 'How Automated Pulsed Electric Field Processing Works: Microsecond Pulses, Gentler Preservation',
+    description: 'How automated pulsed electric field systems use microsecond high-voltage pulses to permeabilize cells for food preservation, extraction, and drying.',
+    category: 'Technology', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-pulsed-electric-field-processing-works.jpg', popular: 90, Content: HowAutomatedPulsedElectricFieldProcessingWorks,
+  },
+  {
+    slug: 'how-swift-result-types-work',
+    tags: ['swift','result type','error handling','functional programming'],
+    title: 'How Swift Result Types Work: Success and Failure as Values You Can Transform',
+    description: 'How Swift Result types model success and failure as values, with map, flatMap, and pattern matching for explicit, composable error handling.',
+    category: 'Programming', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-swift-result-types-work.jpg', popular: 90, Content: HowSwiftResultTypesWork,
+  },
+  {
+    slug: 'how-tree-speculative-decoding-works',
+    tags: ['tree speculative decoding','speculative decoding','large language models','inference optimization'],
+    title: 'How Tree Speculative Decoding Works: Verifying a Branching Tree of Guesses at Once',
+    description: 'How tree speculative decoding drafts a branching tree of candidate tokens and verifies it in one pass with tree attention for faster exact generation.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-tree-speculative-decoding-works.jpg', popular: 90, Content: HowTreeSpeculativeDecodingWorks,
+  },
+  {
+    slug: 'how-true-time-delay-beamforming-works',
+    tags: ['true time delay','beamforming','phased array','beam squint'],
+    title: 'How True Time Delay Beamforming Works: Aligning Wideband Waveforms Across the Aperture Without Beam Squint',
+    description: 'How true time delay beamforming aligns wideband signals across an array, eliminates beam squint, and is built with optical, electronic, and digital delay.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 35, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-true-time-delay-beamforming-works.jpg', popular: 90, Content: HowTrueTimeDelayBeamformingWorks,
+  },
+  {
+    slug: 'how-zinc-iodine-flow-battery-storage-works',
+    tags: ['zinc-iodine flow battery','flow battery','long-duration storage','energy storage'],
+    title: 'How Zinc-Iodine Flow Battery Storage Works: Tank-Scale Energy, Stack-Scale Power, and the Hybrid Zinc Bargain',
+    description: 'How zinc-iodine flow batteries store energy in electrolyte tanks, plate solid zinc, manage crossover and dendrites, and scale hours independently of power.',
+    category: 'Technology', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-zinc-iodine-flow-battery-storage-works.jpg', popular: 90, Content: HowZincIodineFlowBatteryStorageWorks,
+  },
+  {
+    slug: 'how-checklist-guided-prompting-works',
+    tags: ['checklist-guided prompting','prompt engineering','large language models','AI evaluation'],
+    title: 'How Checklist-Guided Prompting Works: Turning Vague AI Requests into Verifiable Steps',
+    description: 'Learn how checklist-guided prompting decomposes AI tasks into checkable criteria, separates generation from verification, and makes omissions visible.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-checklist-guided-prompting-works.jpg', popular: 90, Content: HowChecklistGuidedPromptingWorks,
+  },
+  {
+    slug: 'how-guest-host-lcd-displays-work',
+    tags: ['guest-host LCD','liquid crystal displays','dichroic dyes','display technology'],
+    title: 'How Guest-Host LCD Displays Work: Coloring Light with Dye Molecules in a Liquid Crystal',
+    description: 'Discover how guest-host LCDs dissolve dichroic dye in a liquid crystal host to switch between dark and clear states without polarizers, and where they are used.',
+    category: 'Technology', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-guest-host-lcd-displays-work.jpg', popular: 90, Content: HowGuestHostLcdDisplaysWork,
+  },
+  {
+    slug: 'how-css-animation-iteration-count-works',
+    tags: ['css animation','web development','frontend','motion design'],
+    title: 'How CSS Animation Iteration Count Works: Loops, Fractional Counts, and Infinite Motion',
+    description: 'Learn how animation-iteration-count controls CSS loops: numbers, fractions, infinite, direction, fill mode, events, performance, and reduced motion.',
+    category: 'Web Development', date: '2026-12-29', readTime: 32, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-animation-iteration-count-works.jpg', popular: 90, Content: HowCssAnimationIterationCountWorks,
+  },
+  {
+    slug: 'how-software-bill-of-materials-verification-works',
+    tags: ['sbom','software supply chain','cybersecurity','devsecops'],
+    title: 'How Software Bill of Materials Verification Works: Signatures, Reconciliation, and Provenance',
+    description: 'Learn how SBOM verification works: signatures, hash binding, artifact reconciliation, vulnerability and license checks, provenance, and policy gates.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-software-bill-of-materials-verification-works.jpg', popular: 90, Content: HowSoftwareBillOfMaterialsVerificationWorks,
+  },
+  {
+    slug: 'how-dynamic-markov-compression-works',
+    tags: ['data compression','markov models','arithmetic coding','information theory'],
+    title: 'How Dynamic Markov Compression Works: A Compressor That Grows Its Own Memory of Context',
+    description: 'Dynamic Markov Compression grows an adaptive state machine by cloning states, predicts each bit in context, and arithmetic-codes it. Here is how it works.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 33, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dynamic-markov-compression-works.jpg', popular: 90, Content: HowDynamicMarkovCompressionWorks,
+  },
+  {
+    slug: 'how-automated-ohmic-heating-systems-work',
+    tags: ['ohmic heating','food processing','process automation','industrial technology'],
+    title: 'How Automated Ohmic Heating Systems Work: Heating Food From the Inside Out With Electric Current',
+    description: 'Automated ohmic heating passes current through conductive food so it heats itself uniformly in seconds, under sensor and PLC control. Here is how it works.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-ohmic-heating-systems-work.jpg', popular: 90, Content: HowAutomatedOhmicHeatingSystemsWork,
+  },
+  {
+    slug: 'how-kotlin-value-classes-work',
+    tags: ['kotlin','value classes','type safety','jvm'],
+    title: 'How Kotlin Value Classes Work: Strong Types Without the Wrapper Object Tax',
+    description: 'Learn how Kotlin value classes add validated, distinct domain types while the compiler erases the wrapper, plus boxing rules, equality, and design patterns.',
+    category: 'Programming', date: '2026-12-29', readTime: 32, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-value-classes-work.jpg', popular: 90, Content: HowKotlinValueClassesWork,
+  },
+  {
+    slug: 'how-layer-skip-speculative-decoding-works',
+    tags: ['speculative decoding','large language models','inference optimization','transformers'],
+    title: 'How Layer-Skip Speculative Decoding Works: Drafting With Part of the Model, Verifying With All of It',
+    description: 'See how layer-skip speculative decoding drafts tokens with early transformer layers and verifies them with the full model for faster, exact LLM generation.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-layer-skip-speculative-decoding-works.jpg', popular: 90, Content: HowLayerSkipSpeculativeDecodingWorks,
+  },
+  {
+    slug: 'how-optical-beamforming-networks-work',
+    tags: ['optical beamforming','photonics','beamforming networks','signal processing'],
+    title: 'How Optical Beamforming Networks Work: Shaping Light Beams with Phase',
+    description: 'Optical beamforming networks combine phase shifters and couplers to steer and shape light beams. Learn Butler matrices, Blass networks, calibration, and uses.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-optical-beamforming-networks-work.jpg', popular: 90, Content: HowOpticalBeamformingNetworksWork,
+  },
+  {
+    slug: 'how-aqueous-organic-redox-flow-batteries-work',
+    tags: ['flow batteries','energy storage','organic redox','grid storage'],
+    title: 'How Aqueous Organic Redox Flow Batteries Work: Carbon Chemistry for the Grid',
+    description: 'Aqueous organic redox flow batteries store energy in water-based organic electrolytes. Learn quinones, membranes, crossover, degradation, and grid economics.',
+    category: 'Technology', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-aqueous-organic-redox-flow-batteries-work.jpg', popular: 90, Content: HowAqueousOrganicRedoxFlowBatteriesWork,
+  },
+  {
+    slug: 'how-rubric-guided-prompting-works',
+    tags: ['prompting','llm evaluation','rubrics','ai systems'],
+    title: 'How Rubric-Guided Prompting Works: Grading Criteria Inside the Prompt',
+    description: 'Rubric-guided prompting embeds explicit scoring criteria in prompts so models self-check against them. Learn rubric design, revision loops, and failure modes.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rubric-guided-prompting-works.jpg', popular: 90, Content: HowRubricGuidedPromptingWorks,
+  },
+  {
+    slug: 'how-polymer-dispersed-lcd-displays-work',
+    tags: ['lcd','displays','polymer dispersed','smart glass'],
+    title: 'How Polymer-Dispersed LCD Displays Work: Switchable Scattering Glass',
+    description: 'Polymer-dispersed liquid crystal displays switch between scattering and clear states with voltage. Learn droplet physics, drive schemes, haze, and smart glass uses.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-polymer-dispersed-lcd-displays-work.jpg', popular: 90, Content: HowPolymerDispersedLcdDisplaysWork,
+  },
+  {
+    slug: 'how-css-animation-direction-works',
+    tags: ['css','animation','web development','keyframes'],
+    title: 'How CSS Animation Direction Works: Normal, Reverse, and Alternate Playback',
+    description: 'CSS animation-direction controls whether keyframes play forward, backward, or alternate. Learn iteration counting, fill modes, timing functions, and pitfalls.',
+    category: 'Web Development', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-animation-direction-works.jpg', popular: 90, Content: HowCssAnimationDirectionWorks,
+  },
+  {
+    slug: 'how-build-provenance-verification-works',
+    tags: ['supply chain security','provenance','slsa','attestations'],
+    title: 'How Build Provenance Verification Works: Proving How Software Was Built',
+    description: 'Build provenance verification checks signed attestations linking artifacts to source and builders. Learn SLSA, in-toto, Sigstore, transparency logs, and policy checks.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-build-provenance-verification-works.jpg', popular: 90, Content: HowBuildProvenanceVerificationWorks,
+  },
+  {
+    slug: 'how-context-tree-weighting-works',
+    tags: ['compression','context tree weighting','information theory','prediction'],
+    title: 'How Context Tree Weighting Works: Universal Prediction with Weighted Trees',
+    description: 'Context tree weighting mixes predictions from every context depth to approach optimal compression. Learn the recursion, redundancy bounds, and practical variants.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 37, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-context-tree-weighting-works.jpg', popular: 90, Content: HowContextTreeWeightingWorks,
+  },
+  {
+    slug: 'how-automated-retort-processing-systems-work',
+    tags: ['food processing','retort','automation','sterilization'],
+    title: 'How Automated Retort Processing Systems Work: Sterilizing Sealed Food at Scale',
+    description: 'Automated retort systems sterilize sealed food with pressurized steam and precise control. Learn lethality, come-up time, cooling, sensors, and safety validation.',
+    category: 'Technology', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-retort-processing-systems-work.jpg', popular: 90, Content: HowAutomatedRetortProcessingSystemsWork,
+  },
+  {
+    slug: 'how-rust-opaque-types-work',
+    tags: ['rust','impl trait','opaque types','programming'],
+    title: 'How Rust Opaque Types (impl Trait) Work: Hiding Concrete Types Behind Traits',
+    description: 'Rust impl Trait hides concrete return types behind trait bounds. Learn static dispatch, RPITIT, async fn desugaring, auto traits, and API design trade-offs.',
+    category: 'Programming', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rust-opaque-types-work.jpg', popular: 90, Content: HowRustOpaqueTypesWork,
+  },
+  {
+    slug: 'how-self-speculative-decoding-works',
+    tags: ['speculative decoding','llm inference','draft models','ai systems'],
+    title: 'How Self-Speculative Decoding Works: One Model Drafting for Itself',
+    description: 'Self-speculative decoding uses early layers of a model to draft tokens the full model verifies. Learn layer skipping, draft heads, acceptance, and speedups.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-speculative-decoding-works.jpg', popular: 90, Content: HowSelfSpeculativeDecodingWorks,
+  },
+  {
+    slug: 'how-optical-phased-arrays-work',
+    tags: ['optical phased arrays','lidar','silicon photonics','beam steering'],
+    title: 'How Optical Phased Arrays Work: Steering Light Without Moving Parts',
+    description: 'Optical phased arrays steer laser beams by controlling phase across many emitters. Learn phase shifters, grating lobes, calibration, and lidar uses.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-optical-phased-arrays-work.jpg', popular: 90, Content: HowOpticalPhasedArraysWork,
+  },
+  {
+    slug: 'how-polysulfide-flow-battery-storage-works',
+    tags: ['flow batteries','energy storage','polysulfide','grid storage'],
+    title: 'How Polysulfide Flow Battery Storage Works: Sulfur Chemistry for the Grid',
+    description: 'Polysulfide flow batteries store energy in sulfur-based electrolytes. Learn redox chemistry, membranes, crossover, tanks, and grid trade-offs.',
+    category: 'Technology', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-polysulfide-flow-battery-storage-works.jpg', popular: 90, Content: HowPolysulfideFlowBatteryStorageWorks,
+  },
+  {
+    slug: 'how-critic-guided-prompting-works',
+    tags: ['prompting','llm evaluation','ai systems','verification'],
+    title: 'How Critic-Guided Prompting Works: Generate, Judge, Revise',
+    description: 'Critic-guided prompting pairs a generator with a scoring critic. Learn rubrics, revision loops, verification limits, and cost trade-offs.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-critic-guided-prompting-works.jpg', popular: 90, Content: HowCriticGuidedPromptingWorks,
+  },
+  {
+    slug: 'how-polymer-stabilized-lcd-displays-work',
+    tags: ['lcd displays','polymer stabilized','display technology','liquid crystals'],
+    title: 'How Polymer-Stabilized LCD Displays Work: A Network That Holds Alignment',
+    description: 'Polymer-stabilized LCDs cure a polymer network inside the cell to hold liquid crystal alignment. Learn PSA, contrast, response time, and manufacturing.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-polymer-stabilized-lcd-displays-work.jpg', popular: 90, Content: HowPolymerStabilizedLcdDisplaysWork,
+  },
+  {
+    slug: 'how-css-animation-fill-modes-work',
+    tags: ['css animations','animation-fill-mode','web development','css'],
+    title: 'How CSS Animation Fill Modes Work: Before, During, and After',
+    description: 'CSS animation-fill-mode decides which styles apply before and after an animation runs. Learn none, forwards, backwards, both, delay, and pitfalls.',
+    category: 'Web Development', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-animation-fill-modes-work.jpg', popular: 90, Content: HowCssAnimationFillModesWork,
+  },
+  {
+    slug: 'how-artifact-cache-poisoning-attacks-work',
+    tags: ['ci security','build caches','supply chain security','cybersecurity'],
+    title: 'How Artifact Cache Poisoning Attacks Work: When the Cache Lies',
+    description: 'Artifact cache poisoning turns trusted CI caches into an attack path. Learn cache keys, trust boundaries, provenance, and practical defenses.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-artifact-cache-poisoning-attacks-work.jpg', popular: 90, Content: HowArtifactCachePoisoningAttacksWork,
+  },
+  {
+    slug: 'how-prediction-by-partial-matching-works',
+    tags: ['data compression','ppm','context modeling','algorithms'],
+    title: 'How Prediction by Partial Matching Works: Compression by Context',
+    description: 'Prediction by partial matching compresses by predicting symbols from context. Learn escape symbols, order blending, PPMd, and how PPM compares with LZ.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-prediction-by-partial-matching-works.jpg', popular: 90, Content: HowPredictionByPartialMatchingWorks,
+  },
+  {
+    slug: 'how-automated-high-pressure-processing-systems-work',
+    tags: ['food processing','high pressure processing','automation','food safety'],
+    title: 'How Automated High-Pressure Processing Systems Work: Cold Pressure, Safer Food',
+    description: 'High-pressure processing uses isostatic pressure to inactivate microbes without heat. Learn vessels, automation, packaging, and food safety trade-offs.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-high-pressure-processing-systems-work.jpg', popular: 90, Content: HowAutomatedHighPressureProcessingSystemsWork,
+  },
+  {
+    slug: 'how-swift-opaque-types-work',
+    tags: ['swift','opaque types','type systems','swiftui'],
+    title: 'How Swift Opaque Types Work: The some Keyword Explained',
+    description: 'Swift opaque types hide a concrete return type behind some. Learn opaque result types, existentials with any, primary associated types, and SwiftUI.',
+    category: 'Programming', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-swift-opaque-types-work.jpg', popular: 90, Content: HowSwiftOpaqueTypesWork,
+  },
+  {
+    slug: 'how-online-draft-adaptation-works',
+    tags: ['speculative decoding','llm inference','draft models','ai systems'],
+    title: 'How Online Draft Adaptation Works: Draft Models That Keep Learning',
+    description: 'Online draft adaptation updates speculative decoding draft models from live acceptance signals. Learn drift, safeguards, and measurement.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-online-draft-adaptation-works.jpg', popular: 90, Content: HowOnlineDraftAdaptationWorks,
+  },
+  {
+    slug: 'how-photonic-integrated-circuits-work',
+    tags: ['photonics','integrated circuits','optical interconnects','silicon photonics'],
+    title: 'How Photonic Integrated Circuits Work: Light on a Chip',
+    description: 'Photonic integrated circuits route, modulate, and detect light on a chip. Learn waveguides, modulators, detectors, packaging, and where PICs beat copper.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-photonic-integrated-circuits-work.jpg', popular: 90, Content: HowPhotonicIntegratedCircuitsWork,
+  },
+  {
+    slug: 'how-organic-flow-battery-storage-works',
+    tags: ['flow batteries','energy storage','organic chemistry','grid storage'],
+    title: 'How Organic Flow Battery Storage Works: Energy in Carbon-Based Liquids',
+    description: 'Organic flow batteries store energy in carbon-based electrolytes. Learn redox chemistry, membranes, tanks, degradation, and grid-scale trade-offs.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-organic-flow-battery-storage-works.jpg', popular: 90, Content: HowOrganicFlowBatteryStorageWorks,
+  },
+  {
+    slug: 'how-reflexive-prompting-works',
+    tags: ['prompting','llm reasoning','self-reflection','ai systems'],
+    title: 'How Reflexive Prompting Works: Models That Critique Their Own Reasoning',
+    description: 'Reflexive prompting makes language models critique and revise their own reasoning. Learn feedback loops, memory, evaluation, and failure modes.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-reflexive-prompting-works.jpg', popular: 90, Content: HowReflexivePromptingWorks,
+  },
+  {
+    slug: 'how-ferroelectric-lcd-displays-work',
+    tags: ['displays','liquid crystals','ferroelectric','optics'],
+    title: 'How Ferroelectric LCD Displays Work: Microsecond Liquid Crystals',
+    description: 'Ferroelectric LCDs switch in microseconds using tilted smectic liquid crystals. Learn bistability, addressing, color sequencing, and niche uses.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ferroelectric-lcd-displays-work.jpg', popular: 90, Content: HowFerroelectricLcdDisplaysWork,
+  },
+  {
+    slug: 'how-css-animation-timeline-scopes-work',
+    tags: ['css','scroll-driven animations','animation-timeline','web development'],
+    title: 'How CSS Animation Timeline Scopes Work: Naming Scroll and View Timelines',
+    description: 'CSS timeline-scope lets named scroll and view timelines reach across the DOM. Learn scoping rules, naming, inheritance, and practical patterns.',
+    category: 'Web Development', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-animation-timeline-scopes-work.jpg', popular: 90, Content: HowCssAnimationTimelineScopesWork,
+  },
+  {
+    slug: 'how-registry-mirroring-attacks-work',
+    tags: ['supply chain security','package registries','mirrors','cybersecurity'],
+    title: 'How Registry Mirroring Attacks Work: Poisoned Package Mirrors',
+    description: 'Registry mirroring attacks poison package mirrors to serve malicious artifacts. Learn cache poisoning, signature gaps, and defenses for build pipelines.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-registry-mirroring-attacks-work.jpg', popular: 90, Content: HowRegistryMirroringAttacksWork,
+  },
+  {
+    slug: 'how-context-mixing-in-compression-works',
+    tags: ['compression','context mixing','entropy coding','algorithms'],
+    title: 'How Context Mixing in Compression Works: Blending Predictions Bit by Bit',
+    description: 'Context mixing blends many statistical models to predict each bit. Learn logistic mixing, PAQ, secondary state maps, and why it compresses so well.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-context-mixing-in-compression-works.jpg', popular: 90, Content: HowContextMixingInCompressionWorks,
+  },
+  {
+    slug: 'how-automated-modified-atmosphere-packaging-works',
+    tags: ['packaging','automation','food technology','gas flushing'],
+    title: 'How Automated Modified Atmosphere Packaging Works: Sealing Freshness In',
+    description: 'Modified atmosphere packaging replaces air with tuned gas blends to slow spoilage. Learn gas flushing, films, sensors, and automated line design.',
+    category: 'Technology', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-modified-atmosphere-packaging-works.jpg', popular: 90, Content: HowAutomatedModifiedAtmospherePackagingWorks,
+  },
+  {
+    slug: 'how-kotlin-inline-classes-work',
+    tags: ['kotlin','value classes','type safety','programming languages'],
+    title: 'How Kotlin Inline Classes Work: Type Safety Without Allocation',
+    description: 'Kotlin value classes wrap primitives with zero allocation. Learn mangling, boxing rules, interfaces, generics limits, and when to use them.',
+    category: 'Programming', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-inline-classes-work.jpg', popular: 90, Content: HowKotlinInlineClassesWork,
+  },
+  {
+    slug: 'how-draft-model-distillation-works',
+    tags: ['speculative decoding','distillation','llm inference','ai systems'],
+    title: 'How Draft Model Distillation Works: Training Small Models to Speculate',
+    description: 'Draft model distillation trains small models to match a target model for speculative decoding. Learn objectives, acceptance rates, and serving gains.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-draft-model-distillation-works.jpg', popular: 90, Content: HowDraftModelDistillationWorks,
+  },
+  {
+    slug: 'how-silicon-photonic-switches-work',
+    tags: ['silicon photonics', 'optical networking', 'data centers', 'computer architecture'],
+    title: 'How Silicon Photonic Switches Work: Routing Light on a Chip',
+    description: 'Learn how silicon photonic switches route light with microrings and Mach-Zehnder interferometers, and why they matter for AI data centers and optical fabrics.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-silicon-photonic-switches-work.jpg', popular: 90, Content: HowSiliconPhotonicSwitchesWork,
+  },
+  {
+    slug: 'how-hydrogen-bromine-flow-battery-storage-works',
+    tags: ['energy storage', 'flow batteries', 'grid storage', 'renewable energy'],
+    title: 'How Hydrogen-Bromine Flow Battery Storage Works',
+    description: 'Discover how hydrogen-bromine flow batteries store grid energy in tanks, their efficiency, safety trade-offs, and where they beat lithium-ion on duration.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-hydrogen-bromine-flow-battery-storage-works.jpg', popular: 90, Content: HowHydrogenBromineFlowBatteryStorageWorks,
+  },
+  {
+    slug: 'how-feedback-prompting-works',
+    tags: ['feedback prompting', 'prompt engineering', 'large language models', 'ai agents'],
+    title: 'How Feedback Prompting Works: Generate, Critique, Revise',
+    description: 'Learn how feedback prompting improves AI answers through generate, critique, and revise loops, with rubrics, tool checks, stopping rules, and failure modes.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-feedback-prompting-works.jpg', popular: 90, Content: HowFeedbackPromptingWorks,
+  },
+  {
+    slug: 'how-blue-phase-lcd-displays-work',
+    tags: ['blue phase lcd', 'display technology', 'liquid crystals', 'kerr effect'],
+    title: 'How Blue Phase LCD Displays Work: Kerr-Effect Switching Explained',
+    description: 'Discover how blue phase LCDs switch light with the Kerr effect, double-twist lattices, polymer stabilization, sub-millisecond response, and wide viewing angles.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-blue-phase-lcd-displays-work.jpg', popular: 90, Content: HowBluePhaseLcdDisplaysWork,
+  },
+  {
+    slug: 'how-css-animation-composition-works',
+    tags: ['css animations', 'animation composition', 'web animations api', 'front-end development'],
+    title: 'How CSS Animation Composition Works: Letting Multiple Animations Share One Property',
+    description: 'CSS animation composition lets multiple animations share one property via replace, add, and accumulate. Learn the stack model, cascade rules, and patterns.',
+    category: 'Web Development', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-animation-composition-works.jpg', popular: 90, Content: HowCssAnimationCompositionWorks,
+  },
+  {
+    slug: 'how-manifest-confusion-attacks-work',
+    tags: ['manifest confusion', 'supply chain security', 'package registries', 'dependency security'],
+    title: 'How Manifest Confusion Attacks Work: When the Audited Package Is Not the Installed One',
+    description: 'Manifest confusion hides install scripts from scanners by splitting registry metadata from the archive manifest. Learn how it works and how to defend builds.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-manifest-confusion-attacks-work.jpg', popular: 90, Content: HowManifestConfusionAttacksWork,
+  },
+  {
+    slug: 'how-asymmetric-numeral-systems-in-jpeg-xl-work',
+    tags: ['jpeg xl', 'entropy coding', 'rans', 'data compression'],
+    title: 'How Asymmetric Numeral Systems in JPEG XL Work',
+    description: 'How asymmetric numeral systems work in JPEG XL: rANS state math, alias tables, interleaved decoding, hybrid integer coding, and contexts explained in depth.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-asymmetric-numeral-systems-in-jpeg-xl-work.jpg', popular: 90, Content: HowAsymmetricNumeralSystemsInJpegXlWork,
+  },
+  {
+    slug: 'how-automated-vacuum-packaging-systems-work',
+    tags: ['vacuum packaging', 'food technology', 'packaging machinery', 'modified atmosphere'],
+    title: 'How Automated Vacuum Packaging Systems Work',
+    description: 'How automated vacuum packaging systems work: chamber and thermoforming machines, pumps, barrier films, sealing, gas flushing, sensors, and safety explained.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-vacuum-packaging-systems-work.jpg', popular: 90, Content: HowAutomatedVacuumPackagingSystemsWork,
+  },
+  {
+    slug: 'how-java-escape-analysis-works',
+    tags: ['java escape analysis', 'jvm jit', 'scalar replacement', 'hotspot'],
+    title: 'How Java Escape Analysis Works: When Objects Never Reach the Heap',
+    description: 'Java escape analysis lets the JIT prove objects never leave a method, enabling scalar replacement and lock elision. Learn how HotSpot decides what escapes.',
+    category: 'Programming', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-java-escape-analysis-works.jpg', popular: 90, Content: HowJavaEscapeAnalysisWorks,
+  },
+  {
+    slug: 'how-blockwise-parallel-decoding-works',
+    tags: ['blockwise parallel decoding', 'llm inference', 'parallel decoding', 'ai systems'],
+    title: 'How Blockwise Parallel Decoding Works: Predicting Tokens in Blocks',
+    description: 'Blockwise parallel decoding predicts several tokens per forward pass, then verifies or refines the block. Learn the methods, acceptance limits, and trade-offs.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-blockwise-parallel-decoding-works.jpg', popular: 90, Content: HowBlockwiseParallelDecodingWorks,
+  },
+  {
+    slug: 'how-optical-circuit-switching-works',
+    tags: ['optical circuit switching','silicon photonics','data center networks','ai infrastructure'],
+    title: 'How Optical Circuit Switching Works: Steering Light Instead of Packets',
+    description: 'Optical circuit switching reconfigures MEMS mirrors and silicon-photonic switches to give AI clusters direct light paths with near-zero power per bit. Learn reconfiguration latency, topology scheduling, hybrid packet-circuit designs, and where OCS beats electronic switching.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-optical-circuit-switching-works.jpg', popular: 90, Content: HowOpticalCircuitSwitchingWorks,
+  },
+  {
+    slug: 'how-zinc-bromine-flow-battery-storage-works',
+    tags: ['zinc-bromine flow battery','energy storage','long-duration storage','grid technology'],
+    title: 'How Zinc-Bromine Flow Battery Storage Works: Plating Metal From a Liquid',
+    description: 'Zinc-bromine flow batteries plate metallic zinc onto electrodes while bromine is sequestered in an oily complexing phase, delivering hours of storage from cheap materials. Explore the chemistry, stack design, efficiency, self-discharge, and where they compete with vanadium flow and lithium-ion.',
+    category: 'Technology', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-zinc-bromine-flow-battery-storage-works.jpg', popular: 90, Content: HowZincBromineFlowBatteryStorageWorks,
+  },
+  {
+    slug: 'how-iterative-prompting-works',
+    tags: ['iterative prompting','llm reasoning','prompt engineering','ai workflows'],
+    title: 'How Iterative Prompting Works: Draft, Critique, and Refine in a Loop',
+    description: 'Iterative prompting turns one-shot generation into a feedback loop of drafting, critiquing, and refining against rubrics, tools, or human judgment. Learn Self-Refine and Reflexion patterns, stopping rules, failure modes, and how to measure whether each round actually helps.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-iterative-prompting-works.jpg', popular: 90, Content: HowIterativePromptingWorks,
+  },
+  {
+    slug: 'how-cholesteric-lcd-displays-work',
+    tags: ['cholesteric lcd','reflective displays','e-paper','low-power displays'],
+    title: 'How Cholesteric LCD Displays Work: Color From a Molecular Helix',
+    description: 'Cholesteric LCDs reflect color through Bragg reflection from a twisted molecular helix and hold images with zero power in bistable textures. Learn planar and focal-conic states, voltage-pulse switching, stacked RGB layers, and how they compare with e-paper and OLED.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cholesteric-lcd-displays-work.jpg', popular: 90, Content: HowCholestericLcdDisplaysWork,
+  },
+  {
+    slug: 'how-css-animation-range-names-work',
+    tags: ['css','scroll-driven animations','animation ranges','web development'],
+    title: 'How CSS Animation Range Names Work: Entry, Exit, Cover, and Contain',
+    description: 'CSS animation range names — cover, entry, exit, contain, entry-crossing, and exit-crossing — let scroll-driven animations run over exactly the portion of a journey you choose. Learn the geometry, offsets, oversized-element behavior, and @supports fallbacks.',
+    category: 'Web Development', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-animation-range-names-work.jpg', popular: 90, Content: HowCssAnimationRangeNamesWork,
+  },
+  {
+    slug: 'how-lockfile-poisoning-attacks-work',
+    tags: ['cybersecurity','software supply chain','lockfiles','dependency security'],
+    title: 'How Lockfile Poisoning Attacks Work: The Diff Nobody Reads',
+    description: 'Lockfile poisoning hides malicious resolved URLs, hashes, phantom dependencies, and downgrade pins inside the one file reviewers skim. Learn the delivery paths, substitution tricks, and detection and defense-in-depth measures that keep installs honest.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-lockfile-poisoning-attacks-work.jpg', popular: 90, Content: HowLockfilePoisoningAttacksWork,
+  },
+  {
+    slug: 'how-multi-symbol-entropy-coding-works',
+    tags: ['entropy coding','data compression','arithmetic coding','information theory'],
+    title: 'How Multi-Symbol Entropy Coding Works: Coding Alphabets Beyond Bytes',
+    description: 'Multi-symbol entropy coding encodes several symbols at once with large-alphabet arithmetic and range coders, cutting per-symbol overhead in codecs like AV1 and JPEG XL. Learn context modeling, probability estimation, renormalization, and the speed trade-offs.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-multi-symbol-entropy-coding-works.jpg', popular: 90, Content: HowMultiSymbolEntropyCodingWorks,
+  },
+  {
+    slug: 'how-automated-tray-sealing-systems-work',
+    tags: ['automation','packaging','food technology','manufacturing'],
+    title: 'How Automated Tray Sealing Systems Work: Heat, Film, and Modified Atmospheres',
+    description: 'Automated tray sealers denest, fill, gas-flush, and heat-seal film lids onto trays at hundreds of packs per minute. Learn tooling, seal integrity testing, modified-atmosphere packaging, changeovers, and the sensors that keep lines running.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-tray-sealing-systems-work.jpg', popular: 90, Content: HowAutomatedTraySealingSystemsWork,
+  },
+  {
+    slug: 'how-go-escape-analysis-works',
+    tags: ['go','escape analysis','compiler optimization','memory management'],
+    title: 'How Go Escape Analysis Works: Stack or Heap, Decided at Compile Time',
+    description: 'Go escape analysis proves which values can live on the stack and which must escape to the heap, shaping GC pressure and performance. Learn the compiler reasoning, common escape triggers, reading -gcflags diagnostics, and writing allocation-light Go.',
+    category: 'Programming', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-go-escape-analysis-works.jpg', popular: 90, Content: HowGoEscapeAnalysisWorks,
+  },
+  {
+    slug: 'how-speculative-streaming-works',
+    tags: ['speculative streaming','llm inference','speculative decoding','ai systems'],
+    title: 'How Speculative Streaming Works: Drafting Several Tokens in One Pass',
+    description: 'Speculative streaming drafts multiple future tokens in a single forward pass using multi-stream attention and stream identifier embeddings, then verifies them with the target model. Learn the architecture, training, reported speedups, and how it differs from draft-model speculation.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-speculative-streaming-works.jpg', popular: 90, Content: HowSpeculativeStreamingWorks,
+  },
+  {
+    slug: 'how-co-packaged-optics-interconnects-work',
+    tags: ['co-packaged optics','silicon photonics','optical interconnects','ai infrastructure'],
+    title: 'How Co-Packaged Optics Interconnects Work: Photonics Inside the Switch Package',
+    description: 'Co-packaged optics moves optical engines into the switch package itself, cutting the electrical reach that dominates power and limits bandwidth density. Learn how lasers, silicon photonics, modulators, and fiber attach work, and what must mature for AI clusters to adopt it.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-co-packaged-optics-interconnects-work.jpg', popular: 90, Content: HowCoPackagedOpticsInterconnectsWork,
+  },
+  {
+    slug: 'how-vanadium-flow-battery-storage-works',
+    tags: ['vanadium flow battery','energy storage','long-duration storage','grid technology'],
+    title: 'How Vanadium Flow Battery Storage Works: Energy in Tanks, Power in Stacks',
+    description: 'Vanadium flow batteries store energy in tanks of liquid electrolyte, decoupling how much energy you hold from how fast you deliver it. Explore the chemistry, stack design, efficiency, lifetime, and where flow batteries beat lithium-ion for long-duration grid storage.',
+    category: 'Technology', date: '2026-12-29', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-vanadium-flow-battery-storage-works.jpg', popular: 90, Content: HowVanadiumFlowBatteryStorageWorks,
+  },
+  {
+    slug: 'how-decomposed-prompting-works',
+    tags: ['decomposed prompting','llm reasoning','prompt engineering','ai agents'],
+    title: 'How Decomposed Prompting Works: Solving Complex Tasks in Pieces',
+    description: 'Decomposed prompting breaks complex tasks into subproblems solved by specialized prompts, models, or tools, then recombines the answers. Learn how DecomP, least-to-most prompting, and planner-executor agents work, where decomposition helps, and its structural failure modes.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-decomposed-prompting-works.jpg', popular: 90, Content: HowDecomposedPromptingWorks,
+  },
+  {
+    slug: 'how-memory-lcd-displays-work',
+    tags: ['memory lcd','reflective displays','low-power displays','display technology'],
+    title: 'How Memory LCD Displays Work: A Pixel That Remembers Itself',
+    description: 'Memory LCDs give every pixel its own one-bit SRAM cell, holding a reflective, sunlight-readable image with no refresh at microwatt power. Learn how per-pixel memory, partial updates, and 64-color variants work, and how they compare with e-paper and conventional LCDs.',
+    category: 'Technology', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-memory-lcd-displays-work.jpg', popular: 90, Content: HowMemoryLcdDisplaysWork,
+  },
+  {
+    slug: 'how-css-view-timeline-insets-work',
+    tags: ['css','scroll-driven animations','view timelines','web development'],
+    title: 'How CSS View Timeline Insets Work: Shrinking the Trigger Zone',
+    description: 'CSS view timeline insets shrink or expand the rectangle a view progress timeline measures against, fixing sticky-header trigger zones, center-stage effects, and parallax timing. Learn view-timeline-inset, the view() function, percentages, and fallbacks.',
+    category: 'Web Development', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-view-timeline-insets-work.jpg', popular: 90, Content: HowCssViewTimelineInsetsWork,
+  },
+  {
+    slug: 'how-dependency-pinning-bypass-attacks-work',
+    tags: ['cybersecurity','software supply chain','dependency pinning','lockfiles'],
+    title: 'How Dependency Pinning Bypass Attacks Work: When Exact Versions Still Drift',
+    description: 'Exact-version pinning fails at its seams: installs that ignore lockfiles, unpinned transitive and tooling dependencies, mutable tags and branches, lockfile poisoning, and dependency confusion. Learn how each bypass works and how to close it.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dependency-pinning-bypass-attacks-work.jpg', popular: 90, Content: HowDependencyPinningBypassAttacksWork,
+  },
+  {
+    slug: 'how-cabac-context-modeling-works',
+    tags: ['cabac','video compression','entropy coding','context modeling'],
+    title: 'How CABAC Context Modeling Works: Predicting Every Bin in H.264, HEVC, and VVC',
+    description: 'CABAC context modeling predicts each binary decision from neighboring syntax so arithmetic coding charges predictable bins almost nothing. Explore binarization, context selection, the probability state machine, bypass bins, initialization, and VVC dual estimators.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cabac-context-modeling-works.jpg', popular: 90, Content: HowCabacContextModelingWorks,
+  },
+  {
+    slug: 'how-automated-cartoning-machines-work',
+    tags: ['cartoning machines','packaging automation','servo motion control','manufacturing'],
+    title: 'How Automated Cartoning Machines Work: From Flat Blank to Sealed Carton',
+    description: 'Automated cartoning machines erect flat carton blanks, synchronize product infeed, insert products and leaflets, seal flaps with tuck or hot-melt glue, and verify every carton at hundreds of cycles per minute. Explore feeders, motion control, inspection, and changeover.',
+    category: 'Technology', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-cartoning-machines-work.jpg', popular: 90, Content: HowAutomatedCartoningMachinesWork,
+  },
+  {
+    slug: 'how-kotlin-delegated-properties-work',
+    tags: ['kotlin','delegated properties','lazy initialization','programming languages'],
+    title: 'How Kotlin Delegated Properties Work: Lazy, Observable, and Custom Delegates',
+    description: 'Kotlin delegated properties forward getters and setters to delegate objects through the getValue and setValue conventions. This guide explains lazy, observable, vetoable, notNull, and map delegation, custom delegates with provideDelegate, compiler output, and thread-safety pitfalls.',
+    category: 'Programming', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-delegated-properties-work.jpg', popular: 90, Content: HowKotlinDelegatedPropertiesWork,
+  },
+  {
+    slug: 'how-online-speculative-decoding-works',
+    tags: ['online speculative decoding','llm inference','draft models','ai systems'],
+    title: 'How Online Speculative Decoding Works: A Draft Model That Learns While Serving',
+    description: 'Online speculative decoding keeps training the draft model during serving, using the target model verification distributions as distillation feedback. This guide explains why static drafters drift, how the online update loop is organized, why exactness is preserved, and where it helps or hurts.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-online-speculative-decoding-works.jpg', popular: 90, Content: HowOnlineSpeculativeDecodingWorks,
+  },
+  {
+    slug: 'how-ethernet-scale-up-networking-works',
+    tags: ['ethernet','ai networking','data centers','scale-up fabric'],
+    title: 'How Ethernet Scale-Up Networking Works: Reinventing Ethernet for the AI Rack',
+    description: 'Ethernet is being reinvented for the rack-scale, latency-critical links between AI accelerators. This guide explains scale-up vs scale-out, packet spraying, congestion control, Ultra Ethernet and ESUN, and how Ethernet fabrics compare with NVLink and UALink.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ethernet-scale-up-networking-works.jpg', popular: 90, Content: HowEthernetScaleUpNetworkingWorks,
+  },
+  {
+    slug: 'how-iron-air-battery-storage-works',
+    tags: ['iron-air battery','energy storage','renewable energy','grid technology'],
+    title: 'How Iron-Air Battery Storage Works: Storing Energy by Rusting Iron',
+    description: 'Iron-air batteries store energy by reversibly rusting iron, promising around 100 hours of cheap, safe grid storage. This guide covers the electrochemistry, system design, efficiency trade-offs, and how iron-air compares with lithium-ion and other long-duration options.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-iron-air-battery-storage-works.jpg', popular: 90, Content: HowIronAirBatteryStorageWorks,
+  },
+  {
+    slug: 'how-self-check-prompting-works',
+    tags: ['self-check prompting','chain-of-verification','llm reliability','prompt engineering'],
+    title: 'How Self-Check Prompting Works: Draft, Verify, Then Revise',
+    description: 'Self-check prompting separates drafting, verification, and revision so a language model catches its own conflations, omissions, and reasoning slips. Learn how Chain-of-Verification, Self-Refine, and evidence-based checklists work, when checking helps, and when it backfires.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-check-prompting-works.jpg', popular: 90, Content: HowSelfCheckPromptingWorks,
+  },
+  {
+    slug: 'how-transflective-displays-work',
+    tags: ['transflective displays','lcd technology','outdoor readability','low-power displays'],
+    title: 'How Transflective Displays Work: Readable in Sunlight and in the Dark',
+    description: 'Transflective displays combine a partial internal mirror with a backlight, so they stay readable in bright sunlight while sipping power and still work in the dark. Explore the optics, subpixel architectures, trade-offs, and where this dual-mode technology thrives.',
+    category: 'Technology', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-transflective-displays-work.jpg', popular: 90, Content: HowTransflectiveDisplaysWork,
+  },
+  {
+    slug: 'how-css-scroll-timeline-ranges-work',
+    tags: ['css','scroll-driven animations','web development','front-end performance'],
+    title: 'How CSS Scroll Timeline Ranges Work: Entry, Contain, and Exit Phases',
+    description: 'Learn how CSS scroll timeline ranges work, from entry, contain, and exit phases to insets, named timelines, oversized subjects, fallbacks, and reduced-motion-safe scroll-driven animations.',
+    category: 'Web Development', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scroll-timeline-ranges-work.jpg', popular: 90, Content: HowCssScrollTimelineRangesWork,
+  },
+  {
+    slug: 'how-artifact-signing-bypass-attacks-work',
+    tags: ['cybersecurity','software supply chain','sigstore','devsecops'],
+    title: 'How Artifact Signing Bypass Attacks Work: When Valid Signatures Still Lie',
+    description: 'Artifact signing bypass attacks exploit identity confusion, mutable tags, fail-open policy, and parser gaps rather than broken cryptography. Learn each bypass class and the defenses that close it.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-artifact-signing-bypass-attacks-work.jpg', popular: 90, Content: HowArtifactSigningBypassAttacksWork,
+  },
+  {
+    slug: 'how-binary-arithmetic-coding-works',
+    tags: ['binary arithmetic coding','cabac','data compression','entropy coding'],
+    title: 'How Binary Arithmetic Coding Works: Charging Predictable Bits a Fraction of a Bit',
+    description: 'Binary arithmetic coding narrows an interval by each decision probability to charge predictable bits a fraction of a bit. Learn MPS/LPS states, contexts, renormalization, the QM-coder, and how CABAC powers modern video codecs.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-binary-arithmetic-coding-works.jpg', popular: 90, Content: HowBinaryArithmeticCodingWorks,
+  },
+  {
+    slug: 'how-automated-blister-packaging-systems-work',
+    tags: ['blister packaging','pharmaceutical manufacturing','packaging automation','machine vision'],
+    title: 'How Automated Blister Packaging Systems Work: From Film to Sealed Dose',
+    description: 'Automated blister lines form cavities, fill and camera-inspect every dose, seal lidding foil, then print, cut, and carton packs under validated control. Explore thermoforming vs cold forming, barrier materials, and pharmaceutical quality systems.',
+    category: 'Technology', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-blister-packaging-systems-work.jpg', popular: 90, Content: HowAutomatedBlisterPackagingSystemsWork,
+  },
+  {
+    slug: 'how-swift-property-wrappers-work',
+    tags: ['swift','property wrappers','swiftui','ios development'],
+    title: 'How Swift Property Wrappers Work: The Compiler Trick Behind @State',
+    description: 'Learn how Swift property wrappers work under the hood, from compiler desugaring and wrappedValue/projectedValue to @State, @Published, @AppStorage, and designing your own custom wrappers. Includes initialization forms, composition limits, value semantics, and when a dedicated type beats a wrapper.',
+    category: 'Programming', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-swift-property-wrappers-work.jpg', popular: 90, Content: HowSwiftPropertyWrappersWork,
+  },
+  {
+    slug: 'how-sequoia-speculative-decoding-works',
+    tags: ['speculative decoding','llm inference','sequoia','ai systems'],
+    title: 'How Sequoia Speculative Decoding Works: Optimal Trees for Faster Generation',
+    description: 'Sequoia makes tree-based speculative decoding scale with dynamic-programming-optimal tree structures, sampling without replacement for temperature robustness, and hardware-aware tree sizing. This guide explains the algorithm, its reported speedups, and its offloading gains.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sequoia-speculative-decoding-works.jpg', popular: 90, Content: HowSequoiaSpeculativeDecodingWorks,
+  },
+  {
+    slug: 'how-ultra-accelerator-link-works',
+    tags: ['ualink','ai accelerators','interconnects','data center networking'],
+    title: 'How Ultra Accelerator Link (UALink) Works: The Open Scale-Up Fabric for AI Accelerators',
+    description: 'UALink is the open, memory-semantic interconnect linking up to 1,024 AI accelerators with 200 Gb/s lanes. This deep dive explains its protocol stack, how it compares with NVLink and Ethernet, and the engineering challenges that will decide its success.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ultra-accelerator-link-works.jpg', popular: 90, Content: HowUltraAcceleratorLinkWorks,
+  },
+  {
+    slug: 'how-zinc-air-battery-storage-works',
+    tags: ['zinc-air battery','energy storage','long-duration storage','grid technology'],
+    title: 'How Zinc-Air Battery Storage Works: The Battery That Breathes',
+    description: 'Zinc-air batteries oxidize zinc with oxygen drawn from the air, offering abundant materials, inherent safety, and cheap long-duration capacity. This article explains the electrochemistry, why recharging is hard, and where zinc-air fits in grid storage.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-zinc-air-battery-storage-works.jpg', popular: 90, Content: HowZincAirBatteryStorageWorks,
+  },
+  {
+    slug: 'how-verification-of-thought-prompting-works',
+    tags: ['prompt engineering','large language models','chain-of-thought','ai reasoning'],
+    title: 'How Verification-of-Thought Prompting Works: Making a Language Model Check Its Own Homework',
+    description: 'Verification-of-thought prompting has a language model draft a solution, break it into atomic claims and steps, verify each one independently, and revise the answer in light of the evidence. This guide explains the draft-verify-revise loop, how it differs from chain-of-thought and chain-of-verification, and where it catches errors that fluent single-pass reasoning misses.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-verification-of-thought-prompting-works.jpg', popular: 90, Content: HowVerificationOfThoughtPromptingWorks,
+  },
+  {
+    slug: 'how-reflective-displays-work',
+    tags: ['display technology','e-paper','e-readers','low-power hardware'],
+    title: 'How Reflective Displays Work: The Screen That Borrows Its Light from the Room',
+    description: 'Reflective displays make images by modulating ambient light instead of emitting their own, which is why e-readers get more readable in sunlight and last for weeks on a charge. This article covers e-paper, reflective and memory LCDs, cholesteric and interferometric technologies, the color trade-offs, and where reflective screens beat emissive ones.',
+    category: 'Technology', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-reflective-displays-work.jpg', popular: 90, Content: HowReflectiveDisplaysWork,
+  },
+  {
+    slug: 'how-css-style-queries-work',
+    tags: ['css','container queries','web development','design systems'],
+    title: 'How CSS Style Queries Work: Styling Components by Parent State Without Extra Classes',
+    description: 'CSS style queries let descendants restyle themselves based on a custom property set on an ancestor, replacing modifier-class plumbing with declarative context. This guide covers evaluation rules, @property registration, real-world theming and density patterns, browser support, and safe progressive-enhancement adoption.',
+    category: 'Web Development', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-style-queries-work.jpg', popular: 90, Content: HowCssStyleQueriesWork,
+  },
+  {
+    slug: 'how-ci-runner-compromise-attacks-work',
+    tags: ['cybersecurity','ci/cd security','supply chain security','devsecops'],
+    title: 'How CI Runner Compromise Attacks Work: From Poisoned Pipelines to Tampered Artifacts',
+    description: 'CI runners concentrate code, secrets, and signing trust, making them a prime target for supply chain attacks. This article traces execution, credential harvesting, persistence, and artifact tampering, then lays out defenses built on ephemeral runners, OIDC, least privilege, and provenance.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ci-runner-compromise-attacks-work.jpg', popular: 90, Content: HowCiRunnerCompromiseAttacksWork,
+  },
+  {
+    slug: 'how-range-coding-works',
+    tags: ['range coding','entropy coding','data compression','lzma'],
+    title: 'How Range Coding Works: Compressing a Message into a Single Number',
+    description: 'Range coding represents an entire message as a subinterval of [0, 1), letting symbols cost fractional bits and approaching the entropy limit. This guide explains the interval idea, the low-and-range integer implementation, renormalization, the carry problem, and the binary range coder used in LZMA and modern video codecs.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-range-coding-works.jpg', popular: 90, Content: HowRangeCodingWorks,
+  },
+  {
+    slug: 'how-automated-tray-forming-systems-work',
+    tags: ['tray forming','packaging automation','corrugated packaging','manufacturing'],
+    title: 'How Automated Tray Forming Systems Work: From Flat Blank to Rigid Tray',
+    description: 'Automated tray formers turn flat die-cut board blanks into rigid open-top trays at the packing line, feeding, registering, folding, and gluing or locking corners at dozens of trays per minute. This guide covers machine architectures, the step-by-step cycle, glue versus lock corners, changeover, quality, and choosing the right system.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-tray-forming-systems-work.jpg', popular: 90, Content: HowAutomatedTrayFormingSystemsWork,
+  },
+  {
+    slug: 'how-kotlin-symbol-processing-works',
+    tags: ['kotlin','ksp','annotation processing','code generation'],
+    title: 'How Kotlin Symbol Processing (KSP) Works: Code Generation Without Java Stubs',
+    description: 'Kotlin Symbol Processing lets libraries inspect your Kotlin declarations as compiler symbols and generate code in response, with no kapt stubs and no reflection. This deep dive covers the symbol model, processing rounds and deferral, incremental dependencies, KSP2, and how Room, Hilt, and Moshi use it in production.',
+    category: 'Programming', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-symbol-processing-works.jpg', popular: 90, Content: HowKotlinSymbolProcessingWorks,
+  },
+  {
+    slug: 'how-eagle-speculative-decoding-works',
+    tags: ['speculative decoding','llm inference','eagle','transformers'],
+    title: 'How EAGLE Speculative Decoding Works: Drafting in Feature Space',
+    description: 'EAGLE speeds up large language model generation by drafting future feature vectors instead of tokens, verifying a tree of candidates in one parallel pass with outputs unchanged. This article explains feature-level autoregression, dynamic draft trees, EAGLE-3 training changes, and when the method helps in production serving.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-eagle-speculative-decoding-works.jpg', popular: 90, Content: HowEagleSpeculativeDecodingWorks,
+  },
+  {
+    slug: 'how-nvlink-fusion-interconnects-work',
+    tags: ['nvlink','interconnect','ai accelerators','data center'],
+    title: 'How NVLink Fusion Interconnects Work: Opening the GPU Fabric to Custom Silicon',
+    description: 'NVLink Fusion lets custom CPUs and accelerators join NVIDIA\'s high-speed scale-up fabric. Here is how the links, protocols, and rack-scale architecture work.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-nvlink-fusion-interconnects-work.jpg', popular: 90, Content: HowNvlinkFusionInterconnectsWork,
+  },
+  {
+    slug: 'how-sodium-ion-battery-storage-works',
+    tags: ['sodium-ion','batteries','energy storage','grid'],
+    title: 'How Sodium-Ion Battery Storage Works: Salt, Abundance, and the Grid',
+    description: 'Sodium-ion batteries swap scarce lithium for abundant sodium. Here is the chemistry, the trade-offs against LFP, and where they fit in grid storage.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-sodium-ion-battery-storage-works.jpg', popular: 90, Content: HowSodiumIonBatteryStorageWorks,
+  },
+  {
+    slug: 'how-chain-of-verification-prompting-works',
+    tags: ['prompting','llm','hallucination','verification'],
+    title: 'How Chain-of-Verification Prompting Works: Making Models Fact-Check Themselves',
+    description: 'Chain-of-Verification makes a language model draft, interrogate, and revise its own answer. Here is the four-step method and where it helps or fails.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-chain-of-verification-prompting-works.jpg', popular: 90, Content: HowChainOfVerificationPromptingWorks,
+  },
+  {
+    slug: 'how-bistable-displays-work',
+    tags: ['bistable','e-ink','displays','low power'],
+    title: 'How Bistable Displays Work: Images That Stay Without Power',
+    description: 'Bistable displays hold an image with zero power until the next update. Here is the physics of e-paper, cholesteric LCDs, and electrophoretic panels.',
+    category: 'Technology', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-bistable-displays-work.jpg', popular: 90, Content: HowBistableDisplaysWork,
+  },
+  {
+    slug: 'how-css-scroll-snap-events-work',
+    tags: ['css','scroll snap','carousel','web platform'],
+    title: 'How CSS Scroll Snap Events Work: Knowing Exactly Where a Carousel Landed',
+    description: 'scrollsnapchanging and scrollsnapchange tell you which element snapped, per axis. Here is how to build indicators and lazy loading without scroll handlers.',
+    category: 'Web Development', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scroll-snap-events-work.jpg', popular: 90, Content: HowCssScrollSnapEventsWork,
+  },
+  {
+    slug: 'how-build-cache-poisoning-attacks-work',
+    tags: ['supply chain','ci cd','cache','security'],
+    title: 'How Build Cache Poisoning Attacks Work: When the Cache Becomes the Payload',
+    description: 'Attackers poison shared CI caches so release builds ship malicious code from clean source. Here is the trust-boundary flaw and how to defend your pipeline.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-build-cache-poisoning-attacks-work.jpg', popular: 90, Content: HowBuildCachePoisoningAttacksWork,
+  },
+  {
+    slug: 'how-finite-state-entropy-coding-works',
+    tags: ['compression','fse','entropy coding','zstandard'],
+    title: 'How Finite State Entropy Coding Works: Fractional Bits at Table Speed',
+    description: 'Finite State Entropy coding reaches the entropy limit with fast table lookups, powering Zstandard. Here is the state machine, symbol spread, and renormalization.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-finite-state-entropy-coding-works.jpg', popular: 90, Content: HowFiniteStateEntropyCodingWorks,
+  },
+  {
+    slug: 'how-automated-case-sealing-systems-work',
+    tags: ['automation','packaging','manufacturing','conveyors'],
+    title: 'How Automated Case Sealing Systems Work: Tape, Glue, and Throughput',
+    description: 'Automated case sealers fold, tape, and verify cartons at line speed. Here are the tape heads, hot-melt systems, sensors, and quality checks inside.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-case-sealing-systems-work.jpg', popular: 90, Content: HowAutomatedCaseSealingSystemsWork,
+  },
+  {
+    slug: 'how-rust-procedural-macros-work',
+    tags: ['rust','macros','compiler','programming'],
+    title: 'How Rust Procedural Macros Work: Derive, Attribute, and Function-Like',
+    description: 'Rust procedural macros are compiler plugins that transform token streams. Here is how derive, attribute, and function-like macros work with syn and quote.',
+    category: 'Programming', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rust-procedural-macros-work.jpg', popular: 90, Content: HowRustProceduralMacrosWork,
+  },
+  {
+    slug: 'how-medusa-decoding-works',
+    tags: ['llm','inference','decoding','speculative'],
+    title: 'How Medusa Decoding Works: Many Heads Predicting Many Tokens',
+    description: 'Medusa adds extra prediction heads to a language model so it drafts several future tokens at once, verified in one pass. Here is how the tree attention works.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-medusa-decoding-works.jpg', popular: 90, Content: HowMedusaDecodingWorks,
+  },
+  {
+    slug: 'how-bow-chiplet-interfaces-work',
+    tags: ['bow','chiplets','ocp','interconnect'],
+    title: 'How BoW Chiplet Interfaces Work: A Bunch of Wires Between Dies',
+    description: 'BoW, the Open Compute Project die-to-die interface, connects chiplets with many simple parallel wires. Here is how its slices, signaling, and protocols work.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 34, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-bow-chiplet-interfaces-work.jpg', popular: 90, Content: HowBowChipletInterfacesWork,
+  },
+  {
+    slug: 'how-supercapacitor-energy-storage-works',
+    tags: ['supercapacitors','energy storage','grid','power electronics'],
+    title: 'How Supercapacitor Energy Storage Works: Power in Seconds, Not Hours',
+    description: 'Supercapacitors store charge on vast electrode surfaces instead of in chemistry, trading energy density for enormous power and cycle life. Here is the physics.',
+    category: 'Technology', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-supercapacitor-energy-storage-works.jpg', popular: 90, Content: HowSupercapacitorEnergyStorageWorks,
+  },
+  {
+    slug: 'how-analogical-reasoning-prompting-works',
+    tags: ['prompting','llm','reasoning','analogy'],
+    title: 'How Analogical Reasoning Prompting Works: Teaching Models to Recall Examples',
+    description: 'Analogical prompting asks a language model to generate its own relevant examples before solving a problem. Here is why it works and where it breaks.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 32, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-analogical-reasoning-prompting-works.jpg', popular: 90, Content: HowAnalogicalReasoningPromptingWorks,
+  },
+  {
+    slug: 'how-electrochromic-displays-work',
+    tags: ['electrochromic','displays','smart glass','materials'],
+    title: 'How Electrochromic Displays Work: Color Changed by Voltage',
+    description: 'Electrochromic materials change color when ions move under an applied voltage, powering smart windows and low-power displays. Here is the chemistry inside.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-electrochromic-displays-work.jpg', popular: 90, Content: HowElectrochromicDisplaysWork,
+  },
+  {
+    slug: 'how-css-scroll-markers-work',
+    tags: ['css','scroll markers','carousel','web platform'],
+    title: 'How CSS Scroll Markers Work: Native Carousel Dots Without JavaScript',
+    description: 'CSS scroll markers and scroll buttons let browsers render carousel navigation natively. Here is how the pseudo-elements, groups, and accessibility work.',
+    category: 'Web Development', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scroll-markers-work.jpg', popular: 90, Content: HowCssScrollMarkersWork,
+  },
+  {
+    slug: 'how-package-name-confusion-attacks-work',
+    tags: ['supply chain','packages','security','dependencies'],
+    title: 'How Package Name Confusion Attacks Work: Poisoning the Dependency Graph',
+    description: 'Attackers exploit similar package names and resolver quirks to slip malicious code into builds. Here is how name confusion works and how to defend against it.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-package-name-confusion-attacks-work.jpg', popular: 90, Content: HowPackageNameConfusionAttacksWork,
+  },
+  {
+    slug: 'how-tans-coding-works',
+    tags: ['compression','ans','entropy coding','algorithms'],
+    title: 'How tANS Coding Works: Table-Driven Entropy Coding at Full Speed',
+    description: 'tANS turns arithmetic coding into fast table lookups, powering modern compressors. Here is how its state machine encodes symbols near the entropy limit.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 33, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-tans-coding-works.jpg', popular: 90, Content: HowTansCodingWorks,
+  },
+  {
+    slug: 'how-automated-shrink-wrapping-systems-work',
+    tags: ['automation','packaging','manufacturing','conveyors'],
+    title: 'How Automated Shrink Wrapping Systems Work: Film, Heat, and Throughput',
+    description: 'Automated shrink wrappers seal products in film and shrink it tight with controlled heat. Here are the sealers, tunnels, films, and line engineering behind them.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-shrink-wrapping-systems-work.jpg', popular: 90, Content: HowAutomatedShrinkWrappingSystemsWork,
+  },
+  {
+    slug: 'how-swift-macros-work',
+    tags: ['swift','macros','compiler','programming'],
+    title: 'How Swift Macros Work: Code That Writes Code, Safely',
+    description: 'Swift macros expand syntax trees at compile time with full type checking. Here are freestanding and attached macros, expansion, and diagnostics explained.',
+    category: 'Programming', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-swift-macros-work.jpg', popular: 90, Content: HowSwiftMacrosWork,
+  },
+  {
+    slug: 'how-lookahead-decoding-works',
+    tags: ['llm','inference','decoding','speculative'],
+    title: 'How Lookahead Decoding Works: Parallel Tokens Without a Draft Model',
+    description: 'Lookahead decoding generates and verifies multiple tokens per step using n-gram pools and Jacobi iteration. Here is how it speeds up LLM inference.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-lookahead-decoding-works.jpg', popular: 90, Content: HowLookaheadDecodingWorks,
+  },
+  {
+    slug: 'how-ucie-chiplet-interconnects-work',
+    tags: ['ucie','chiplets','interconnect','packaging'],
+    title: 'How UCIe Chiplet Interconnects Work: The Open Standard Gluing Chiplets Together',
+    description: 'UCIe defines the die-to-die interface that lets chiplets from different vendors work as one package. Here are the layers, protocols, and packaging choices behind it.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ucie-chiplet-interconnects-work.jpg', popular: 90, Content: HowUcieChipletInterconnectsWork,
+  },
+  {
+    slug: 'how-flywheel-energy-storage-works',
+    tags: ['flywheel','energy storage','grid','rotors'],
+    title: 'How Flywheel Energy Storage Works: Banking Electricity in a Spinning Rotor',
+    description: 'Flywheels store electricity as rotational kinetic energy in vacuum-sealed rotors on magnetic bearings. Here is the physics, the losses, and where they beat batteries.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-flywheel-energy-storage-works.jpg', popular: 90, Content: HowFlywheelEnergyStorageWorks,
+  },
+  {
+    slug: 'how-thought-augmented-prompting-works',
+    tags: ['prompting','llm','reasoning','chain of thought'],
+    title: 'How Thought-Augmented Prompting Works: Teaching Models to Think Before They Answer',
+    description: 'Thought-augmented prompting primes language models with structured reasoning scaffolds before they answer. Here is how the templates work and where they help or hurt.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-thought-augmented-prompting-works.jpg', popular: 90, Content: HowThoughtAugmentedPromptingWorks,
+  },
+  {
+    slug: 'how-electrophoretic-displays-work',
+    tags: ['e ink','electrophoretic','displays','e-readers'],
+    title: 'How Electrophoretic Displays Work: The Physics Behind E Ink Readers',
+    description: 'Electrophoretic displays move charged pigment particles through fluid to form bistable images that sip power. Here is the physics, waveforms, and color trade-offs.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-electrophoretic-displays-work.jpg', popular: 90, Content: HowElectrophoreticDisplaysWork,
+  },
+  {
+    slug: 'how-css-highlight-api-works',
+    tags: ['css highlight api','ranges','web platform','styling'],
+    title: 'How the CSS Custom Highlight API Works: Styling Text Ranges Without Extra Markup',
+    description: 'The CSS Custom Highlight API styles arbitrary text ranges through named highlights instead of wrapper elements. Here is the registry, range model, and practical uses.',
+    category: 'Web Development', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-highlight-api-works.jpg', popular: 90, Content: HowCssHighlightApiWorks,
+  },
+  {
+    slug: 'how-cloud-bucket-squatting-attacks-work',
+    tags: ['bucket squatting','cloud storage','supply chain','security'],
+    title: 'How Cloud Bucket Squatting Attacks Work: Claiming Storage Names Before Their Owners Do',
+    description: 'Cloud bucket squatting pre-registers predictable storage names that software later trusts. Here is how the naming game works and how to defend your deployments.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cloud-bucket-squatting-attacks-work.jpg', popular: 90, Content: HowCloudBucketSquattingAttacksWork,
+  },
+  {
+    slug: 'how-range-asymmetric-numeral-systems-work',
+    tags: ['rans','entropy coding','compression','algorithms'],
+    title: 'How Range Asymmetric Numeral Systems Work: The Entropy Coder Behind Modern Compression',
+    description: 'rANS encodes symbols into a single evolving state at near-entropy rates with fast table-driven steps. Here is the state math, interleaving, and where codecs use it.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-range-asymmetric-numeral-systems-work.jpg', popular: 90, Content: HowRangeAsymmetricNumeralSystemsWork,
+  },
+  {
+    slug: 'how-automated-print-and-apply-systems-work',
+    tags: ['automation','labeling','packaging','warehouse'],
+    title: 'How Automated Print-and-Apply Systems Work: Labels Printed and Placed in One Motion',
+    description: 'Print-and-apply systems print a label and place it on a moving carton in one synchronized cycle. Here are the applicators, sensors, and verification that keep lines honest.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-print-and-apply-systems-work.jpg', popular: 90, Content: HowAutomatedPrintAndApplySystemsWork,
+  },
+  {
+    slug: 'how-kotlin-context-receivers-work',
+    tags: ['kotlin','context receivers','programming languages','types'],
+    title: 'How Kotlin Context Receivers Work: Dependencies the Compiler Passes for You',
+    description: 'Kotlin context receivers let functions declare implicit dependencies the compiler supplies from scope. Here is the resolution model, the redesign, and the use cases.',
+    category: 'Programming', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-context-receivers-work.jpg', popular: 90, Content: HowKotlinContextReceiversWork,
+  },
+  {
+    slug: 'how-retrieval-augmented-decoding-works',
+    tags: ['retrieval','decoding','llm','grounding'],
+    title: 'How Retrieval-Augmented Decoding Works: Grounding Every Token in Retrieved Evidence',
+    description: 'Retrieval-augmented decoding consults evidence during generation, not just before it. Here are kNN-LM, RETRO, FLARE, and the costs of grounding every token.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-retrieval-augmented-decoding-works.jpg', popular: 90, Content: HowRetrievalAugmentedDecodingWorks,
+  },
+  {
+    slug: 'how-cxl-switches-and-retimers-work',
+    tags: ['cxl', 'switches', 'retimers', 'signal integrity'],
+    title: 'How CXL Switches and Retimers Work: Routing Coherent Traffic Across the Rack',
+    description: 'CXL switches route coherent memory traffic between hosts and pooled devices, while retimers clean up signals over longer links. Here is how both keep latency and integrity in check.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cxl-switches-and-retimers-work.jpg', popular: 90, Content: HowCxlSwitchesAndRetimersWork,
+  },
+  {
+    slug: 'how-gravity-energy-storage-works',
+    tags: ['gravity storage', 'energy storage', 'grid', 'renewables'],
+    title: 'How Gravity Energy Storage Works: Lifting Mass to Bank Electricity',
+    description: 'Gravity energy storage lifts heavy blocks or water with surplus power and lowers them through generators on demand. Here is the physics, the designs, and where it fits the grid.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-gravity-energy-storage-works.jpg', popular: 90, Content: HowGravityEnergyStorageWorks,
+  },
+  {
+    slug: 'how-buffer-of-thoughts-prompting-works',
+    tags: ['buffer of thoughts', 'prompting', 'llm', 'reasoning'],
+    title: 'How Buffer of Thoughts Prompting Works: A Library of Reusable Reasoning',
+    description: 'Buffer of Thoughts prompting stores distilled thought templates from solved problems and retrieves them for new ones. Here is how the buffer is built, searched, and where it helps.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-buffer-of-thoughts-prompting-works.jpg', popular: 90, Content: HowBufferOfThoughtsPromptingWorks,
+  },
+  {
+    slug: 'how-microled-displays-work',
+    tags: ['microled', 'displays', 'emissive', 'mass transfer'],
+    title: 'How MicroLED Displays Work: Millions of Tiny LEDs, One Seamless Screen',
+    description: 'MicroLED displays use microscopic inorganic LEDs as self-emissive pixels for extreme brightness and longevity. Here is how mass transfer, drivers, and yield decide where they ship.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-microled-displays-work.jpg', popular: 90, Content: HowMicroledDisplaysWork,
+  },
+  {
+    slug: 'how-css-typed-om-works',
+    tags: ['css typed om', 'cssom', 'web platform', 'javascript'],
+    title: 'How CSS Typed OM Works: Styles as Typed Values Instead of Strings',
+    description: 'CSS Typed OM exposes style values as typed JavaScript objects with units and math, replacing fragile string parsing. Here is the value model, the APIs, and the performance story.',
+    category: 'Web Development', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-typed-om-works.jpg', popular: 90, Content: HowCssTypedOmWorks,
+  },
+  {
+    slug: 'how-subdomain-takeover-attacks-work',
+    tags: ['subdomain takeover', 'dns', 'dangling records', 'cloud security'],
+    title: 'How Subdomain Takeover Attacks Work: Claiming a Name Its Owner Forgot',
+    description: 'Subdomain takeover happens when a DNS record points at a deleted cloud resource an attacker can re-register. Here is how dangling records are found, claimed, and prevented.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-subdomain-takeover-attacks-work.jpg', popular: 90, Content: HowSubdomainTakeoverAttacksWork,
+  },
+  {
+    slug: 'how-arithmetic-coding-works',
+    tags: ['arithmetic coding', 'compression', 'entropy', 'algorithms'],
+    title: 'How Arithmetic Coding Works: A Whole Message in One Fraction',
+    description: 'Arithmetic coding encodes an entire message as a subinterval of [0,1), beating the one-symbol-at-a-time limit of Huffman coding. Here is the interval math, renormalization, and modern range coders.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-arithmetic-coding-works.jpg', popular: 90, Content: HowArithmeticCodingWorks,
+  },
+  {
+    slug: 'how-automated-label-applicators-work',
+    tags: ['automation', 'labeling', 'packaging', 'warehouse'],
+    title: 'How Automated Label Applicators Work: Peel, Place, and Press at Line Speed',
+    description: 'Automated label applicators peel labels from a web and apply them by wipe-on, tamp, or air blow at production speed. Here are the mechanisms, sensors, and failure modes.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-label-applicators-work.jpg', popular: 90, Content: HowAutomatedLabelApplicatorsWork,
+  },
+  {
+    slug: 'how-go-type-parameters-work',
+    tags: ['go', 'generics', 'type parameters', 'programming languages'],
+    title: 'How Go Type Parameters Work: Generics Without Giving Up Simplicity',
+    description: 'Go type parameters add generics through type sets and constraints, compiled with dictionary passing. Here is how inference, constraints, and the design trade-offs actually work.',
+    category: 'Programming', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-go-type-parameters-work.jpg', popular: 90, Content: HowGoTypeParametersWork,
+  },
+  {
+    slug: 'how-prompt-caching-works',
+    tags: ['prompt caching', 'llm', 'kv cache', 'inference'],
+    title: 'How Prompt Caching Works: Reusing the Prefix the Model Already Read',
+    description: 'Prompt caching stores KV state for repeated prompt prefixes so models skip recomputing them. Here is how prefix matching, eviction, and pricing shape real LLM systems.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-prompt-caching-works.jpg', popular: 90, Content: HowPromptCachingWorks,
+  },
+  {
+    slug: 'how-cxl-fabric-management-works',
+    tags: ['cxl', 'fabric manager', 'memory pooling', 'data center'],
+    title: 'How CXL Fabric Management Works: Orchestrating Memory Pools Across the Rack',
+    description: 'CXL fabric managers discover switches and memory devices, bind hosts to pooled memory, and enforce isolation across the rack. Here is how the control plane makes disaggregated memory safe to share.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cxl-fabric-management-works.jpg', popular: 90, Content: HowCxlFabricManagementWorks,
+  },
+  {
+    slug: 'how-compressed-air-energy-storage-works',
+    tags: ['compressed air', 'energy storage', 'grid', 'caverns'],
+    title: 'How Compressed Air Energy Storage Works: Storing Electricity in Pressurized Caverns',
+    description: 'Compressed air energy storage squeezes air into salt caverns with surplus power and expands it through turbines on demand. Here is the thermodynamics, the plant designs, and the grid role.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-compressed-air-energy-storage-works.jpg', popular: 90, Content: HowCompressedAirEnergyStorageWorks,
+  },
+  {
+    slug: 'how-skeleton-of-thought-prompting-works',
+    tags: ['skeleton of thought', 'prompting', 'llm', 'latency'],
+    title: 'How Skeleton-of-Thought Prompting Works: Outline First, Then Fill in Parallel',
+    description: 'Skeleton-of-Thought prompting asks a model for a brief outline, then expands each point in parallel calls. Here is how it cuts latency, where it helps, and where coherence breaks.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-skeleton-of-thought-prompting-works.jpg', popular: 90, Content: HowSkeletonOfThoughtPromptingWorks,
+  },
+  {
+    slug: 'how-micro-oled-displays-work',
+    tags: ['micro-oled', 'oledos', 'displays', 'ar vr'],
+    title: 'How Micro-OLED Displays Work: A Whole Screen on a Silicon Chip',
+    description: 'Micro-OLED panels grow OLED layers directly on a silicon backplane, packing millions of pixels into a postage stamp. Here is how OLEDoS works and why headsets depend on it.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-micro-oled-displays-work.jpg', popular: 90, Content: HowMicroOledDisplaysWork,
+  },
+  {
+    slug: 'how-css-view-transition-classes-work',
+    tags: ['view transitions', 'css', 'animation', 'web platform'],
+    title: 'How CSS View Transition Classes Work: Naming and Styling Page Transitions',
+    description: 'View transition classes let many elements share one set of transition styles through the view-transition-class property. Here is how naming, pseudo-elements, and grouping actually work.',
+    category: 'Web Development', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-view-transition-classes-work.jpg', popular: 90, Content: HowCssViewTransitionClassesWork,
+  },
+  {
+    slug: 'how-combo-squatting-attacks-work',
+    tags: ['combo squatting', 'phishing', 'domains', 'brand abuse'],
+    title: 'How Combo-Squatting Attacks Work: Trusted Names with a Dangerous Suffix',
+    description: 'Combo-squatting registers domains like a trusted brand plus login or support, slipping past filters that catch typos. Here is how these attacks work and how defenders detect them.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-combo-squatting-attacks-work.jpg', popular: 90, Content: HowComboSquattingAttacksWork,
+  },
+  {
+    slug: 'how-huffman-coding-algorithms-work',
+    tags: ['huffman coding', 'compression', 'algorithms', 'entropy'],
+    title: 'How Huffman Coding Works: Shorter Codes for the Symbols You Use Most',
+    description: 'Huffman coding builds an optimal prefix code from symbol frequencies, giving common symbols short codewords. Here is the algorithm, the proof of optimality, and where it still runs.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-huffman-coding-algorithms-work.jpg', popular: 90, Content: HowHuffmanCodingAlgorithmsWork,
+  },
+  {
+    slug: 'how-automated-case-sealers-work',
+    tags: ['automation', 'packaging', 'case sealer', 'warehouse'],
+    title: 'How Automated Case Sealers Work: Tape, Glue, and a Perfect Seal Every Time',
+    description: 'Automated case sealers fold flaps and apply tape or hot-melt glue to filled cartons at line speed. Here is the mechanism, the sensors, and the failure modes that stop a line.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-case-sealers-work.jpg', popular: 90, Content: HowAutomatedCaseSealersWork,
+  },
+  {
+    slug: 'how-rust-associated-types-work',
+    tags: ['rust', 'associated types', 'traits', 'type system'],
+    title: 'How Rust Associated Types Work: One Output Type per Implementation',
+    description: 'Rust associated types tie an output type to each trait implementation, unlike generic parameters. Here is how Iterator, Future, GATs, and normalization use them, and how to choose.',
+    category: 'Programming', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rust-associated-types-work.jpg', popular: 90, Content: HowRustAssociatedTypesWork,
+  },
+  {
+    slug: 'how-context-distillation-works',
+    tags: ['context distillation', 'llm', 'fine-tuning', 'prompting'],
+    title: 'How Context Distillation Works: Baking a Long Prompt into the Weights',
+    description: 'Context distillation trains a model to answer as if it had read a long prompt it never sees at inference. Here is the teacher-student mechanism, the economics, and the failure modes.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-context-distillation-works.jpg', popular: 90, Content: HowContextDistillationWorks,
+  },
   {
     slug: 'how-cxl-memory-sharing-and-coherence-work',
     tags: ['cxl', 'memory pooling', 'cache coherence', 'data center'],

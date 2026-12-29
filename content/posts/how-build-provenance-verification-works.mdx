@@ -1,0 +1,149 @@
+import { Callout } from '@/components/Callout';
+
+## Proving where a piece of software actually came from
+
+![A software package with a cryptographic seal and checkmark, connected by chain links to a source repository, a build server, and a signed attestation document beside a transparency log](/images/how-build-provenance-verification-works.jpg)
+
+Every time you install a package, pull a container image, or deploy a binary, you are trusting a chain of events you did not witness. Someone wrote source code, a build system compiled it, an artifact was packaged and uploaded, and a registry served it to you. If any link in that chain is compromised, the artifact you run may not be the software you think it is, even if its name, version number, and checksum all look plausible. Supply chain attacks exploit exactly this gap between what an artifact claims to be and how it was actually produced. Build provenance verification is the discipline of closing that gap with cryptography: the build system produces a signed, structured statement describing what was built, from which source, by which builder, and consumers verify that statement before trusting the artifact.
+
+This article explains how build provenance verification works end to end. We will look at what provenance is and is not, the standards that define its format, how attestations are generated and signed during a build, how transparency logs make those signatures publicly auditable, and how a consumer verifies an artifact step by step. We will also cover the threat model honestly: which attacks provenance stops, which it merely makes visible, and which it does not address at all. The goal is a working mental model you can apply whether you publish packages, operate a build platform, or simply want to know what those verification badges in your package manager actually mean.
+
+<Callout title="The one-sentence version" tone="green">
+Build provenance verification checks a cryptographically signed attestation that binds an artifact's digest to the source code, build instructions, and builder identity that produced it, so consumers can confirm an artifact really came from the expected source and build process rather than merely trusting its name or checksum.
+</Callout>
+
+## Why checksums and signatures alone are not enough
+
+Traditional software distribution relied on two tools: checksums and code signing. A checksum, such as a SHA-256 hash published alongside a download, proves that the bytes you received match the bytes the publisher hashed. That is useful against corruption and some tampering, but it says nothing about where those bytes came from. If an attacker compromises the publisher's account and uploads a malicious artifact together with its correct checksum, the checksum verifies perfectly. The hash binds you to the artifact, but not to any claim about its origin.
+
+Code signing goes one step further by binding the artifact to a key. If the signature verifies, you know the holder of the private key approved those exact bytes. That raises the bar, but it still leaves the important questions unanswered. Which source code was compiled? Was it built from the public repository at the tagged commit, or from a developer's laptop with uncommitted changes? Which build steps ran, and were they the reviewed ones? A signature answers who vouched for the artifact, not how the artifact came to exist. When a signing key is stolen or a maintainer account is taken over, signatures verify just as smoothly for malicious artifacts as for legitimate ones.
+
+Provenance addresses the missing layer. Instead of only signing the artifact, the build system signs a statement about the build itself: this artifact, identified by its digest, was produced from this source repository at this commit, by this builder, following these build instructions, at this time. Verification then becomes a policy decision. A consumer can require not just that some key signed something, but that the artifact was built from the expected repository, by the expected builder, from a source revision that matches the release tag. That shift, from trusting a key to checking a described process, is the core idea.
+
+It is worth being precise about vocabulary. An attestation is a signed statement about a subject, where the subject is usually an artifact identified by digest. Provenance is a particular kind of attestation whose content describes how the subject was built. Verification is the process of checking the signature, confirming the subject matches the artifact in hand, and evaluating the statement against a policy. Keeping those three pieces separate, statement, signature, and policy, makes the rest of the system much easier to reason about.
+
+## The standards: in-toto, SLSA, and Sigstore
+
+Build provenance today rests on a small set of interoperable standards rather than on any single vendor's format. The in-toto attestation framework defines the envelope: a statement with a subject list, a predicate type identifying what kind of claim is being made, and a predicate containing the claim itself. That envelope is then wrapped with signatures using DSSE, the Dead Simple Signing Envelope, which specifies how the payload is encoded and signed so that verifiers can check signatures without ambiguity about exactly which bytes were signed. This separation means many kinds of attestations, provenance, vulnerability scans, test results, software bills of materials, can share the same signing and verification machinery.
+
+SLSA, pronounced salsa and short for Supply-chain Levels for Software Artifacts, builds on in-toto by defining what a provenance predicate should contain and what guarantees different levels of build integrity provide. A SLSA provenance predicate records the builder identity, the build type, the invocation parameters, the source materials that went into the build with their digests, and metadata such as start and finish times. SLSA also defines graded levels, from basic provenance generation up to hardened, isolated builds with strong resistance to tampering, so organizations can describe and require a specific strength of guarantee rather than treating provenance as a binary feature.
+
+Sigstore provides the identity and transparency infrastructure that makes signing practical at scale. Instead of long-lived private keys that developers must generate, protect, and rotate, Sigstore's Fulcio certificate authority issues short-lived certificates bound to an OpenID Connect identity, such as a GitHub Actions workflow or a maintainer's account. The signer generates an ephemeral key pair, proves its identity to Fulcio, receives a certificate valid for minutes, signs the attestation, and discards the key. Rekor, Sigstore's transparency log, records the signature and certificate in an append-only public log, so anyone can later verify that the signature existed at a certain time and detect if certificates were misissued. Cosign is the tool most people interact with for signing and verifying container images and other artifacts using this infrastructure.
+
+Together these pieces form a complete system. In-toto and DSSE define the statement format. SLSA defines the provenance content and assurance levels. Sigstore supplies keyless identity, short-lived certificates, and a transparency log. Individual ecosystems, such as npm, PyPI, GitHub, and container registries, wire these standards into their publishing and installation flows so that provenance is generated automatically and verification happens by default or with a single command.
+
+| Component | Role in provenance verification | Key question it answers |
+| --- | --- | --- |
+| Artifact digest | Identifies the exact bytes being discussed | Is this the artifact the statement is about? |
+| in-toto statement | Structures subject and predicate | What claim is being made, about what? |
+| SLSA provenance predicate | Describes source, builder, and build steps | How was this artifact produced? |
+| DSSE envelope | Carries payload and signatures unambiguously | Which bytes were signed, and by whom? |
+| Fulcio certificate | Binds ephemeral key to an OIDC identity | Which workflow or account signed this? |
+| Rekor transparency log | Append-only public record of signatures | Can anyone audit that this signature existed? |
+| Verification policy | Consumer-side rules for acceptable provenance | Does this provenance meet our requirements? |
+
+## How provenance is generated during a build
+
+Provenance generation begins before compilation, with the build environment capturing facts it can observe directly. A trustworthy builder knows which source repository it checked out, at which commit, which workflow or build definition it is executing, and which inputs it consumed. As the build runs, it records materials: source files, dependencies, base images, and tools, each identified by digest where possible. When the build finishes, it hashes the produced artifacts. Those observed facts are assembled into a provenance predicate, wrapped in an in-toto statement whose subject is the artifact digest, and signed.
+
+The crucial design principle is that provenance should be generated by the build platform, not asserted by the person requesting the build. If a developer can type arbitrary claims into a provenance file and sign it with their own key, the statement is only as trustworthy as that developer, and we are back to trusting a key. When a hosted builder such as GitHub Actions generates provenance through a reusable workflow or a platform feature, the claims about source repository and workflow identity are made by the platform based on what it actually ran, and the signing identity is the workflow itself. A compromised maintainer account that uploads a hand-built artifact cannot fabricate platform-generated provenance claiming the artifact came from the official workflow, because it cannot obtain a certificate for that workflow identity outside an actual run of that workflow.
+
+In practice, generation is increasingly automatic. Package ecosystems offer trusted publishing, where a package is published directly from a CI workflow using short-lived OIDC credentials instead of a long-lived API token, and provenance attestations are attached as part of the same flow. Container image builds can attach provenance attestations alongside the image in the registry, using the same digest-based referencing that registries already use for manifests and signatures. The developer experience goal is that doing the secure thing requires adding a few lines of workflow configuration, or nothing at all, rather than operating signing infrastructure by hand.
+
+What exactly goes into the predicate matters for later policy. At minimum, consumers want the source repository URI, the commit or reference that was built, the builder identity, and the build invocation details. Richer provenance includes the full list of materials with digests, environment information, and parameters. There is a tension between completeness and privacy or reproducibility: recording every input helps auditing and rebuild comparisons, but may expose internal infrastructure details. Standards handle this by making fields structured and optional at different assurance levels, so a public open-source project can publish detailed provenance while an internal build can record the same facts for internal verification only.
+
+Reproducible builds are a related but distinct concept worth separating. A reproducible build produces bit-for-bit identical artifacts from the same source and inputs, allowing independent parties to rebuild and compare digests. Provenance does not require reproducibility; it records how a particular artifact was built even if rebuilding would produce different bytes due to timestamps or embedded randomness. The two reinforce each other, though: provenance tells you what to rebuild, and reproducibility lets you confirm the result independently.
+
+## Signing, identity, and transparency logs
+
+A provenance statement is only useful if consumers can tell who made it and whether it has been altered. DSSE signing covers the exact encoded payload, so any modification to the statement invalidates the signature. The remaining question is identity: which key signed, and why should that key be trusted for this artifact?
+
+Keyless signing with Sigstore answers identity through certificates rather than pre-shared keys. The signing workflow authenticates to Fulcio with an OIDC token issued by its platform, for example a token asserting that this is a specific repository's release workflow running on a specific ref. Fulcio verifies the token and issues a short-lived certificate containing that identity. The workflow signs the attestation with its ephemeral key, and the certificate travels with the signature. A verifier checks that the certificate chains to Fulcio's root, that the identity in the certificate matches the expected builder, and that the signature is valid for the payload. Because the certificate lives for minutes, there is no long-lived key to steal, and because identity comes from the platform, the claim is about the workflow, not about a person claiming to be the workflow.
+
+Short-lived certificates create a verification problem: by the time a consumer verifies months later, the certificate has expired. Transparency logs solve this. At signing time, the signature, certificate, and a hash of the payload are submitted to Rekor, which appends them to a Merkle-tree-based log and returns a signed timestamp and inclusion proof. Later verification checks that the entry is in the log and that the signing time recorded there falls within the certificate's validity window. The log also provides public auditability: if a certificate were ever misissued for a project's identity, the evidence would be visible to monitors watching the log, much as certificate transparency made misissued TLS certificates detectable.
+
+Not every deployment uses keyless signing. Some organizations sign provenance with managed keys in a cloud KMS or hardware security module, and verifiers trust those keys directly or through a certificate chain. The verification logic is conceptually the same: establish that the signature is valid, establish whose identity it represents, and decide whether that identity is authorized to make provenance claims for this artifact. The standards are deliberately agnostic about the trust root so that public open-source ecosystems and private enterprise environments can share formats and tooling while choosing different roots.
+
+## How verification works on the consumer side
+
+Consumer-side verification is where provenance pays off, and it proceeds in a definite order. First, the verifier obtains the artifact and computes its digest, confirming it matches the subject digest in the attestation. This step binds the statement to the exact bytes in hand; provenance for a different artifact, however valid, is irrelevant. Second, the verifier checks the signature over the DSSE envelope and validates the signing identity, whether that means a certificate chain to Fulcio plus a Rekor inclusion proof, or a trusted key. Third, and most importantly, the verifier evaluates the provenance predicate against a policy.
+
+Policy evaluation is the step that distinguishes real verification from signature checking theater. A meaningful policy for a package might require that the source repository equals the project's official repository, that the builder identity equals the expected release workflow, that the source reference matches the version being installed, and that the build type is the expected one. For a container image, policy might require provenance from the organization's own build platform and forbid images built outside it. Policy languages and tools vary, from simple expected-identity flags in command-line verifiers to general policy engines such as OPA or Sigstore's policy-controller for Kubernetes admission control, but the principle is constant: the consumer states in advance what origin is acceptable, and artifacts that cannot prove that origin are rejected.
+
+Where verification happens determines how much protection it provides. Verification at install time in a package manager protects individual developers. Verification in CI, when dependencies are fetched for a build, protects the build itself and generates a record of what was consumed. Verification at deploy time, through admission controllers that refuse to run images without valid provenance, protects production even if an artifact slipped through earlier stages. Mature supply chain programs verify at multiple points, because each point catches different failures and because defense in depth matters when a single check might be misconfigured.
+
+Failure handling deserves deliberate design. If provenance is missing, invalid, or does not match policy, the safe default for high-assurance environments is to fail closed and refuse the artifact. But ecosystems in transition often warn rather than block, because many packages do not yet publish provenance and hard failures would break installations. The practical path is to start by requiring provenance for the artifacts you control, warn on the rest, monitor coverage, and tighten policy as ecosystem support grows. What matters is that the decision is explicit and measured, not accidental.
+
+<Callout title="Verification is a policy decision" tone="blue">
+A valid signature on a provenance statement only proves the statement is authentic. Security comes from the policy you evaluate it against: the expected source repository, builder identity, and source reference. Verifying signatures without checking those fields is the provenance equivalent of accepting any signed artifact from anyone.
+</Callout>
+
+## What provenance stops, and what it does not
+
+An honest threat model is essential, because provenance is sometimes oversold as a complete supply chain solution. It is a powerful control with a specific scope.
+
+Provenance is strong against artifact substitution and account-takeover publishing. If an attacker steals a maintainer's registry credentials and uploads a malicious version built on their own machine, that artifact will lack provenance from the project's official workflow, or carry provenance naming the wrong source, and policy-based verification rejects it. Similarly, if a registry or mirror serves a tampered artifact, the digest will not match the signed subject, and verification fails. Provenance also creates accountability and forensics: when an incident occurs, signed records of what was built from which source make it possible to determine exactly which artifacts are affected.
+
+Provenance does not make source code safe. If malicious code is committed to the official repository and built by the official workflow, provenance will faithfully attest that the malicious artifact came from that source. This is not a flaw in provenance; it is a boundary. Code review, branch protection, dependency auditing, and vulnerability scanning address the safety of the source itself. Provenance ensures the artifact matches the source, so that those source-level controls actually apply to what you run. Without provenance, reviewing source code tells you little, because the shipped binary might not correspond to the reviewed code at all.
+
+Provenance also depends on builder integrity. If the build platform itself is compromised, it can generate false provenance signed with genuine workflow identities. Higher SLSA levels address this with isolated, hardened, ephemeral build environments, strict control over build parameters, and separation between the party requesting the build and the system generating provenance. The levels exist precisely so consumers can distinguish basic provenance, which mainly stops substitution after the build, from stronger guarantees that also resist tampering during the build.
+
+Finally, provenance covers the artifacts it is attached to, not automatically their entire dependency tree. A package with perfect provenance may depend on packages with none. Transitive assurance requires verifying provenance for dependencies as well, which is why ecosystem-wide adoption and install-time verification matter. Software bills of materials complement provenance here by enumerating what is inside an artifact, while provenance attests how the artifact and, ideally, each component was produced.
+
+## Provenance across ecosystems
+
+Adoption is furthest along where publishing is automated and centralized. In the npm ecosystem, packages published from supported CI with provenance enabled display verified origin information linking the package version to its source repository and workflow, and consumers can audit signatures and provenance with built-in tooling. PyPI's trusted publishing and attestations similarly bind uploads to specific GitHub Actions workflows and attach signed provenance that installers and auditors can check. GitHub itself can generate artifact attestations for anything built in Actions, storing them alongside the repository and providing a command-line verifier.
+
+Container ecosystems use registry-attached attestations: the image manifest references attestation manifests by digest, so provenance travels with the image wherever it is mirrored, as long as the mirroring preserves referrers. Kubernetes admission controllers then enforce that only images with provenance from approved builders can run in a cluster. Operating system and language toolchains are adopting the same patterns at different speeds, but the direction is uniform: provenance generation moving into build platforms, verification moving into package managers and deployment gates.
+
+For organizations with internal builds, the same standards apply behind the firewall. An internal builder can generate SLSA provenance for every artifact, sign with keys managed in a KMS or with an internal Sigstore deployment, and require verification in deployment pipelines. The benefit is not only security against external attackers but also operational clarity: when a vulnerability is announced, provenance records answer which artifacts were built from affected source or with affected dependencies, turning a frantic search into a query.
+
+## Getting started without boiling the ocean
+
+For a project maintainer, the first step is to publish from CI using trusted publishing or an equivalent OIDC-based flow, and enable provenance generation in that workflow. This removes long-lived publishing tokens, which are themselves a major compromise vector, and attaches attestations automatically. The second step is to verify your own releases the way a consumer would, checking that the provenance names the expected repository and workflow, so you discover configuration mistakes before your users do.
+
+For a consumer or platform team, start by inventorying where artifacts enter your environment: package installs, base images, downloaded binaries, and deployed containers. Enable verification in warn mode where tooling supports it, measure how much of your supply chain already carries provenance, and then enforce policy first for first-party artifacts and critical dependencies. Pin artifacts by digest where the ecosystem allows it, because digest pinning and provenance verification reinforce each other: the digest says exactly what you intend to run, and provenance says where it came from.
+
+For builders of build platforms, the priorities are generating provenance from observed facts rather than user-supplied claims, isolating builds so one job cannot influence another's provenance, and making verification easy enough that consumers actually enable it. The history of supply chain security shows that controls requiring heroic effort do not get adopted; provenance succeeds where it is automatic for producers and a single policy flag for consumers.
+
+None of this requires trusting a single vendor. The formats are open, the transparency log is public, and multiple independent implementations exist for signing and verification. That openness is itself a security property: the claims a builder makes are recorded in a form anyone can audit, and the verification logic can be inspected rather than taken on faith.
+
+## Frequently asked questions
+
+### What is the difference between provenance and a software bill of materials?
+
+Provenance attests how an artifact was built: its source, builder, and build process. A software bill of materials, or SBOM, enumerates what components are inside the artifact. They are complementary attestation types that share the same signing envelope. Provenance answers where it came from; an SBOM answers what it contains. Together they support both origin verification and vulnerability response.
+
+### Does build provenance guarantee an artifact is safe?
+
+No. Provenance guarantees that an artifact corresponds to a stated source and build process, assuming the builder and signing identity are trustworthy. If the source itself contains malicious or vulnerable code, provenance will accurately attest to that origin. Safety still requires code review, dependency management, and vulnerability scanning. Provenance ensures those source-level judgments apply to the artifact you actually run.
+
+### What is SLSA and why do its levels matter?
+
+SLSA is a framework defining provenance content and graded levels of build integrity, from basic provenance generation to hardened, isolated builds resistant to tampering. Levels matter because they let consumers require a specific strength of guarantee and let producers communicate exactly what their build process does and does not protect against, instead of treating provenance as an all-or-nothing label.
+
+### How does keyless signing avoid long-lived private keys?
+
+The builder authenticates to the Fulcio certificate authority with a short-lived OIDC identity token from its platform, receives a certificate valid for minutes bound to that workflow identity, signs with an ephemeral key, and discards it. The signature and certificate are recorded in the Rekor transparency log, so verifiers can later confirm the signature was made during the certificate's validity window. There is no persistent key to steal or rotate.
+
+### What should a verifier actually check?
+
+Four things: the artifact digest matches the attestation subject, the signature over the statement is valid, the signing identity is the expected builder or workflow, and the provenance fields, especially source repository and source reference, match your policy for that artifact. Checking only the signature, without identity and policy, provides little protection.
+
+### Can provenance be verified for dependencies, not just direct artifacts?
+
+Yes, and it should be. Each package or image can carry its own provenance, and install-time or admission-time verification can check every artifact in the tree against policy. Coverage depends on ecosystem adoption, so many organizations enforce provenance for first-party and critical artifacts first, warn on the rest, and tighten requirements as more of the ecosystem publishes attestations.
+
+## Conclusion
+
+Build provenance verification replaces blind trust in artifact names, checksums, and signing keys with a checkable claim about origin. The build platform records what it built, from which source, under which identity, signs that statement, and anchors it in a transparency log. Consumers verify the digest, the signature, the builder identity, and, above all, a policy stating what origin is acceptable. Done well, this stops artifact substitution and credential-theft publishing, makes incidents investigable, and ensures that source-level security work actually applies to the binaries that run. It does not make source code safe or builders incorruptible, which is why it belongs alongside review, scanning, hardened builds, and SBOMs rather than replacing them. As provenance generation becomes automatic in CI and verification becomes a default in package managers and deployment gates, asking software to prove where it came from is shifting from an advanced practice to a baseline expectation, and understanding the mechanism is the first step to demanding it.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon are handy companions when you are working with hashes, identifiers, and security checks:
+
+- [Password Generator](https://meridianparagon.com/password-generator) — create strong, random passwords for accounts and services.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes to verify file and text integrity.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate unique identifiers for builds, artifacts, and records.
+- [URL Parser](https://meridianparagon.com/url-parser) — break URLs into scheme, host, path, and query components.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text.

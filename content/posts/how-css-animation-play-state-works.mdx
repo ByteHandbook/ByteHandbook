@@ -1,0 +1,287 @@
+import { Callout } from '@/components/Callout';
+
+## Freezing motion without losing your place
+
+Every animation on the web runs against a clock. A bouncing ball rises and falls, a spinner rotates, a banner slides across the screen, a progress bar fills from left to right. Most of the time we want that clock to keep ticking. But sometimes we need to stop it — not cancel the animation, not restart it, not snap the element back to its starting position, but simply freeze it exactly where it is, hold that frame for as long as necessary, and later let it continue from precisely the point where it stopped. That is what the CSS `animation-play-state` property does, and although it accepts only two values, understanding how it works opens a window into the entire CSS Animations model: timelines, keyframes, the compositor, accessibility preferences, and the relationship between declarative CSS and the Web Animations API.
+
+The property looks almost too simple. You write `animation-play-state: paused;` and the animation stops. You write `animation-play-state: running;` and it resumes. Behind that simplicity, however, sit subtle questions that trip up even experienced developers. What happens to an animation that is paused before it has even started, during its delay period? What happens when an element has several animations and you want to pause only one of them? Does pausing stop the animation's events from firing? How does pausing interact with `animation-fill-mode`, with negative delays, with hover states, with the browser's rendering pipeline, and with users who have asked their operating system for reduced motion? And when is the CSS property the right tool, and when should you reach for JavaScript and the Web Animations API instead?
+
+This article answers those questions in depth. We will start with the mental model of an animation as a timeline that can be held still, then examine the two values and how they compose with the `animation` shorthand, then work through practical patterns: pause on hover, pause off-screen content, build accessible carousels and marquees, synchronize pausing across many elements, and respect `prefers-reduced-motion`. We will look at performance, at events, at multiple animations, at transitions (which behave very differently), and at the mistakes that make paused animations jump, restart, or refuse to resume. By the end you will be able to predict exactly what a paused animation will do in every phase of its life.
+
+![Illustration of animated shapes in a browser window frozen mid-motion beneath glowing pause and play symbols with a timeline scrubber](/images/how-css-animation-play-state-works.jpg)
+
+## The timeline model: what pausing really means
+
+To understand `animation-play-state`, it helps to think of every CSS animation as a small timeline with its own clock. When an animation is applied to an element, the browser creates an animation object with a start time, a duration, an iteration count, a direction, a fill mode, and a set of keyframes that describe how properties change over the timeline. As real time passes, the animation's current time advances, the browser samples the keyframes at that moment, interpolates between them using the timing function, and applies the resulting values to the element. A two-second fade, for example, is a timeline from opacity 0 to opacity 1; at 500 milliseconds the element is a quarter of the way through, and its opacity reflects that position, shaped by whatever easing curve you chose.
+
+Pausing an animation means stopping its clock. The animation's current time stops advancing even though real time continues to flow. The element keeps displaying the values sampled at the frozen moment. When you resume, the clock starts again from the frozen current time, so the animation continues seamlessly, as if the pause had never happened from the animation's point of view. The browser achieves this by tracking how long the animation has been held and offsetting its start time accordingly. Nothing about the keyframes changes, nothing is recomputed from scratch, and the element does not jump.
+
+This is fundamentally different from removing the animation. If you set `animation: none` or remove the class that applies the animation, the animation is destroyed, its effects vanish, and the element returns to whatever its non-animated styles say. Re-applying the animation later creates a brand-new animation that starts from the beginning. Pausing, by contrast, preserves the animation object and its position. It is the difference between pressing pause on a video and closing the video player entirely.
+
+It is also different from `animation-fill-mode`. Fill mode controls what values apply before an animation starts (during its delay) and after it ends. Play state controls whether time flows at all. The two combine: a paused animation in its delay period with `fill-mode: backwards` will show the first keyframe indefinitely, because its clock is frozen before the active phase begins.
+
+<Callout title="The one-sentence version" tone="green">
+`animation-play-state: paused` freezes an animation's internal clock at its current position so the element holds that exact frame, and `running` lets the clock flow again from the same position, with no restart and no jump.
+</Callout>
+
+## The two values and the shorthand trap
+
+The property accepts exactly two keywords. `running` is the initial value: the animation progresses normally. `paused` holds the animation at its current time. There is no numeric control, no playback rate, no way to scrub to a specific moment with this property alone — those capabilities belong to the Web Animations API, which we will cover later. The property is also not inherited, so pausing a parent does not automatically pause animations on its children; each element's animations must be addressed, although a descendant selector can do that in one rule.
+
+The most common beginner mistake involves the `animation` shorthand. The shorthand resets every animation sub-property to its initial value unless you specify it. That includes `animation-play-state`, which resets to `running`. So if you write a rule that pauses an animation, and later another rule re-declares the `animation` shorthand for a different reason — changing the duration, say — the pause silently disappears. The reverse order matters too: declaring `animation-play-state: paused` before the shorthand in the same rule accomplishes nothing, because the shorthand that follows overwrites it. The safe habit is to always declare `animation-play-state` after the shorthand, or to include the keyword inside the shorthand itself, where `paused` is a valid component:
+
+```css
+.spinner {
+  animation: spin 1.2s linear infinite;
+}
+
+.spinner.is-paused {
+  animation-play-state: paused;
+}
+
+/* Equivalent, with the state inside the shorthand: */
+.spinner-alt {
+  animation: spin 1.2s linear infinite paused;
+}
+```
+
+A second subtlety: `animation-play-state` accepts a comma-separated list when an element has multiple animations, and the values map to the animations in order. If you supply fewer values than animations, the list repeats. This lets you pause one animation while another keeps running on the same element — a pulsing glow can continue while a rotation is held, for instance. We will return to multiple animations in detail below, because the list-matching rules are a frequent source of confusion.
+
+## Pausing during delay, before start, and after the end
+
+An animation's life has three phases: the delay phase before it starts, the active phase while it runs (possibly across several iterations), and the finished phase after its final iteration. Play state interacts with each phase differently, and predicting the result requires knowing which phase the frozen clock sits in.
+
+If you pause an animation during its delay, the delay clock freezes too. Suppose an element has `animation: fade-in 1s ease 2s both;` and you pause it half a second after the page loads. The animation is still 1.5 seconds away from starting, and it will remain 1.5 seconds away from starting for as long as it stays paused. Because the fill mode is `both`, the element displays the first keyframe the whole time. When you resume, the remaining delay elapses and then the fade runs. Developers sometimes expect pausing during delay to skip the delay or to start the animation immediately in a frozen first frame; neither happens. The entire timeline, delay included, is held.
+
+If you pause an animation that has already finished — a finite animation that completed its iterations — pausing does nothing visible. The animation is in its finished phase, holding its final fill values if the fill mode says so, or no longer applying any values if it does not. Setting `paused` on a finished animation does not rewind it. To replay a finished animation you must restart it, typically by removing and re-adding the animation (forcing a reflow in between) or by using the Web Animations API's `play()` method on the animation object, which does restart a finished animation. This asymmetry surprises people: CSS `running` resumes a paused animation but does not revive a finished one.
+
+Negative delays add another wrinkle. A negative `animation-delay` makes the animation start partway through its timeline, as if it had already been running. Pausing such an animation freezes it at that advanced position, which is exactly what you want for effects like a set of spinners that should appear out of phase with each other and freeze in formation when paused.
+
+<Callout title="Pause is not restart, and running is not replay" tone="blue">
+Pausing preserves position; resuming continues from that position. Neither value rewinds or restarts an animation. If an animation has finished, setting `animation-play-state: running` will not play it again — you need to re-apply the animation or use the Web Animations API.
+</Callout>
+
+## Pause on hover: the classic pattern and its refinements
+
+The most widely used application of `animation-play-state` is pausing on hover. Marquees, scrolling tickers, auto-advancing carousels, and decorative floating elements all become easier to read and interact with when they hold still under the pointer:
+
+```css
+.marquee-track {
+  animation: marquee 30s linear infinite;
+}
+
+.marquee:hover .marquee-track,
+.marquee:focus-within .marquee-track {
+  animation-play-state: paused;
+}
+```
+
+Two details in that snippet matter. First, the pause is applied to the animated element (the track) when its container is hovered, which gives the user a larger target than the moving content itself — chasing a moving link with a mouse is frustrating, and pausing only when the pointer is exactly over the moving element creates a feedback loop where the element stops, the pointer is no longer over it in the same way, and it starts again. Second, `:focus-within` extends the same courtesy to keyboard users: when focus lands on a link inside the marquee, the motion stops so the focused element does not slide away. Hover-only pausing is an accessibility gap; pairing hover with focus-within closes it with one extra selector.
+
+The same pattern serves image carousels built with keyframes, testimonial rotators, and logo strips. It also serves a subtler purpose in data visualization: an animated chart that cycles through years can pause while the user inspects a value, then resume when the pointer leaves. In every case the key property is position preservation — the content resumes from where it stopped rather than jumping back to the start, which would be disorienting.
+
+Touch devices have no hover, so hover-pause does nothing there. For content that genuinely needs a pause control — anything that moves automatically for more than a few seconds alongside other content — the Web Content Accessibility Guidelines ask for a mechanism to pause, stop, or hide it. A visible pause/play button that toggles a class is the robust solution, and it is trivial to build on top of the same property:
+
+```css
+.is-paused .animated-content {
+  animation-play-state: paused;
+}
+```
+
+```js
+pauseButton.addEventListener('click', () => {
+  const paused = container.classList.toggle('is-paused');
+  pauseButton.setAttribute('aria-pressed', String(paused));
+  pauseButton.textContent = paused ? 'Play' : 'Pause';
+});
+```
+
+Note the `aria-pressed` attribute: a toggle button must announce its state to assistive technology, and its label should describe what will happen or what state it is in, consistently. The CSS does the freezing; the button makes the freezing discoverable and operable for everyone.
+
+## Pausing off-screen and background animations
+
+Animations that nobody can see still cost resources. A dozen decorative animations below the fold, each forcing style recalculation or paint work on every frame, can drain battery and compete with the animations the user is actually watching. A common performance pattern uses `IntersectionObserver` to add a paused class when an element leaves the viewport and remove it when the element returns:
+
+```js
+const observer = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    entry.target.classList.toggle('offscreen', !entry.isIntersecting);
+  }
+}, { rootMargin: '100px' });
+
+document.querySelectorAll('.animated').forEach((el) => observer.observe(el));
+```
+
+```css
+.animated.offscreen {
+  animation-play-state: paused;
+}
+```
+
+Because pausing preserves position, an element that scrolls back into view resumes mid-motion rather than restarting, which looks natural for ambient effects like drifting gradients or floating shapes. The `rootMargin` starts the animation slightly before it becomes visible so the user never catches it frozen.
+
+Browsers already throttle some work in background tabs: `requestAnimationFrame` stops, timers are clamped, and compositor-driven animations may be suspended. But CSS animations on the main thread, and animations in a visible-but-unfocused window, can still consume cycles. Explicit pausing for off-screen content remains worthwhile, especially on long marketing pages with many animated sections, and it composes well with the Page Visibility API: when `document.hidden` becomes true, a class on the root element can pause every animation on the page at once.
+
+```css
+.page-hidden *,
+.page-hidden *::before,
+.page-hidden *::after {
+  animation-play-state: paused !important;
+}
+```
+
+The universal selector with `!important` is heavy-handed and should be reserved for exactly this kind of global freeze — a hidden page, a modal that must still the background, a user-activated "stop all motion" control. Used deliberately, it is effective; used casually, it creates specificity fights that are painful to unwind.
+
+## Multiple animations on one element
+
+Elements frequently carry more than one animation: a card might fade in, slide up, and then pulse its shadow indefinitely. The `animation` shorthand accepts a comma-separated list, and every sub-property, including play state, accepts a matching list:
+
+```css
+.card {
+  animation:
+    fade-in 0.6s ease both,
+    slide-up 0.6s ease both,
+    shadow-pulse 3s ease-in-out 0.6s infinite;
+}
+
+.card.hold-pulse {
+  animation-play-state: running, running, paused;
+}
+```
+
+The values align by position: the first value controls `fade-in`, the second `slide-up`, the third `shadow-pulse`. If the play-state list is shorter than the animation list, it repeats cyclically, so `animation-play-state: paused, running;` applied to three animations pauses the first and third and lets the second run — a behavior that is spec-correct and almost never what the author intended. The safe practice is to always write the full list explicitly when pausing selectively, even if some entries repeat `running`.
+
+There is a maintenance hazard here: the play-state list is positional, so reordering or adding an animation in the shorthand silently reassigns which animation each play-state value controls. Naming helps readability — comments indicating which value belongs to which animation — but the deeper fix for complex choreography is the Web Animations API, where each animation is an object you can pause individually by reference rather than by position.
+
+## Events: what fires and what does not
+
+CSS animations fire three events: `animationstart`, `animationiteration`, and `animationend`. Pausing interacts with them in ways worth knowing. Pausing does not fire any event by itself; there is no `animationpause` event in CSS. While an animation is paused, its clock does not advance, so iteration and end events simply do not occur until after resumption, when the timeline reaches those points. If an animation is paused during its delay, `animationstart` has not fired yet and will not fire until the delay elapses after resumption — a detail that matters for code that chains behavior off `animationstart` and might otherwise wait forever on a paused element.
+
+The elapsed-time properties on the event objects reflect the animation's timeline position, not wall-clock time, so a long pause does not inflate `elapsedTime`. This consistency is another consequence of the frozen-clock model: from the animation's perspective, paused time does not exist.
+
+If your interface needs to react to pausing itself — updating a button label, logging analytics, synchronizing other elements — the class toggle or API call that causes the pause is the place to do it, since CSS will not announce it. With the Web Animations API, `animation.pause()` returns nothing but the animation's `playState` property becomes `"paused"`, and its `ready` and `finished` promises give you hooks that CSS events cannot.
+
+## Reduced motion: pausing as an accessibility tool
+
+Some users experience vestibular discomfort, nausea, or distraction from animated content, and every major operating system offers a setting to reduce motion. Browsers expose that preference through the `prefers-reduced-motion` media query, and `animation-play-state` is one of the tools for honoring it — though usually not the only one:
+
+```css
+@media (prefers-reduced-motion: reduce) {
+  .decorative-animation {
+    animation-play-state: paused;
+  }
+}
+```
+
+Pausing alone freezes the element at whatever frame it had reached when the rule applied, which might be a mid-transition pose: a half-rotated icon, a partially transparent banner, a card offset from its resting place. For decorative loops that is often acceptable, but for entrance animations it can leave content in a broken-looking state. The more careful approach for reduced motion is to remove the animation entirely and ensure the element's static styles represent its final, readable state, or to replace large movements with gentle opacity changes. Pausing shines in the reduced-motion context when combined with a user control: default to paused for users who prefer reduced motion, and let them press play if they want the animation. That respects the preference without permanently withholding content.
+
+The same thinking applies to auto-playing carousels and marquees regardless of the media query. WCAG success criterion 2.2.2 (Pause, Stop, Hide) requires a mechanism to pause moving content that starts automatically, lasts more than five seconds, and appears alongside other content. `animation-play-state` driven by a real button is the simplest compliant mechanism for CSS-driven motion, and it has the advantage of preserving position, so resuming does not restart the sequence and confuse the reader's place.
+
+## Performance: what a paused animation costs
+
+A running CSS animation's cost depends on which properties it animates. Animating `transform` and `opacity` can usually be handled by the compositor thread, leaving the main thread free. Animating layout properties like `width`, `top`, or `margin` forces layout and paint work on every frame. Animating paint-only properties like `background-color` or `box-shadow` forces repaint but not layout. Pausing stops all of that per-frame work: a paused animation does not trigger style recalculation, layout, or paint on each frame, because its sampled values are constant. The element simply renders its frozen frame like any static element.
+
+There are two caveats. First, a paused animation still exists, and the browser still applies its current keyframe values during style calculation; the cost is negligible but not literally zero, and thousands of paused animations would still add up in memory. Second, properties like `will-change` continue to reserve compositor layers even when the animation is paused, so an element with `will-change: transform` that sits paused off-screen keeps its layer memory. If you pause animations for performance, consider also removing `will-change` in the paused state for elements that will stay paused for a long time.
+
+Pausing is also a debugging superpower. Freezing an animation mid-flight lets you inspect the exact computed values at that moment in developer tools, measure positions, and check contrast or overlap at the worst point of a cycle. Every major browser's Animations panel offers its own pause and scrub controls, but a CSS class you can toggle from the console — or a temporary `* { animation-play-state: paused !important; }` rule — freezes the whole page in place, which is invaluable when an animation is too fast to inspect or when you need to screenshot a specific frame.
+
+## Play state versus transitions
+
+Developers sometimes ask for the equivalent of pausing a transition, and the honest answer is that CSS transitions have no play-state property. A transition is not a timeline object you control; it is a reaction to a property value changing. Interrupting a transition by changing the property again starts a new transition from the current interpolated value toward the new target, with special shortening behavior when reversing. There is no way to freeze a transition in place with a declarative property and later resume it along the original path.
+
+If you need pausable motion, use an animation rather than a transition, or drive the motion with the Web Animations API, where transitions created through `element.animate()` are full animation objects with `pause()` and `play()` methods. This is one of the practical dividing lines between the two CSS motion systems: transitions are for state changes that should always complete, animations are for timelines you may need to control.
+
+| Capability | CSS animation | CSS transition | Web Animations API |
+| --- | --- | --- | --- |
+| Pause and resume in place | Yes, via `animation-play-state` | No | Yes, via `pause()` and `play()` |
+| Scrub to a specific time | No | No | Yes, set `currentTime` |
+| Change playback speed | No | No | Yes, set `playbackRate` |
+| Reverse direction mid-flight | Only via direction values | Reversal shortening | Yes, `reverse()` |
+| Promise when finished | No | No | Yes, `finished` promise |
+| Works without JavaScript | Yes | Yes | No |
+
+## The Web Animations API: when CSS is not enough
+
+Every CSS animation is also exposed to JavaScript through the Web Animations API. Calling `element.getAnimations()` returns the animation objects affecting an element, including those created by CSS, and each object has `pause()`, `play()`, `cancel()`, `finish()`, and `reverse()` methods, plus `currentTime`, `playbackRate`, and `playState` properties. This is the escape hatch when the two-value CSS property is too blunt:
+
+```js
+const [animation] = element.getAnimations();
+animation.pause();          // freeze in place
+animation.currentTime = 750; // scrub to 750ms
+animation.playbackRate = 0.5; // half speed
+animation.play();           // resume
+```
+
+One interaction between the two systems causes real confusion: if you pause an animation through the API and CSS later sets `animation-play-state: running`, who wins? The CSS property and the API both write to the same underlying animation, and the most recent change takes effect — but a subsequent style recalculation that re-applies the CSS value can override an API pause, because the cascade keeps asserting `running`. In practice, mixing control systems on the same animation leads to fights. Pick one authority per animation: either CSS classes own the play state, or JavaScript does. If JavaScript owns it, do not also declare `animation-play-state` in CSS for that element.
+
+The API also solves the finished-animation problem: calling `play()` on a finished animation restarts it, and `animation.finished` returns a promise that resolves when it completes, making sequencing straightforward without event listener bookkeeping. And `document.getAnimations()` returns every animation in the document, which enables a global pause-all-motion control that covers CSS animations, API animations, and even transitions in one loop — something the CSS universal-selector trick cannot fully achieve.
+
+<Callout title="Choose one control system per animation" tone="green">
+CSS classes and the Web Animations API both control the same underlying animation. If both try to own the play state, the cascade will keep re-asserting the CSS value and your JavaScript pauses will appear to undo themselves. Decide which system is in charge and let the other one stay silent.
+</Callout>
+
+## Practical patterns worth stealing
+
+Several recurring design problems map cleanly onto play state, and collecting them shows the property's range.
+
+A loading spinner that should freeze when its task completes — holding its final angle rather than vanishing abruptly — can pause on completion and fade out via opacity, giving a calmer end state than an instant disappearance. A skeleton screen shimmer can pause when real content arrives in one region while continuing elsewhere. A hero section with layered parallax drift can pause its ambient motion while a video modal is open, so the background does not compete with the video. A game-like interface — a quiz timer bar, a typing indicator, a progress ring — can pause exactly when the user pauses the activity, keeping the visual clock honest.
+
+Synchronized groups are another strong pattern. A row of equalizer bars, each with a different negative delay, forms a coherent wave; pausing the container's descendants freezes the whole wave in formation, and resuming continues the wave rather than restarting every bar from zero in unison. The same applies to a set of orbiting dots, a constellation of twinkling stars, or the hands of a decorative clock. Because every animation's clock freezes independently but simultaneously, relative phase is preserved perfectly — something that is surprisingly hard to achieve by removing and re-adding animations, where each restart must be re-offset by hand.
+
+Print stylesheets offer a quieter use: pausing all animations in `@media print` ensures the printed page shows a stable frame rather than whatever mid-animation state the printer happened to capture, although removing animations entirely is usually cleaner for print. Similarly, screenshot and visual-regression testing tools pause animations to get deterministic captures; understanding play state explains why those tools offer that option and why a frozen frame might differ from the element's static appearance.
+
+## Common mistakes and how to diagnose them
+
+When a paused animation misbehaves, the cause is almost always one of a short list. The animation keeps running despite `paused`: check whether a later `animation` shorthand reset the play state, whether specificity or source order means another rule wins, and whether the pause rule targets the animated element itself rather than a parent — play state is not inherited, so pausing a container does nothing to animations on its children unless the selector reaches them. The animation jumps when resumed: this usually means the animation was actually removed and re-added (a class toggle that swaps the whole `animation` value), rather than paused, or that JavaScript set `currentTime` while paused. The animation never resumes: check whether it had already finished before being paused, in which case `running` cannot revive it, or whether an `!important` global freeze rule is still applied. The element freezes in an ugly mid-pose: that is correct behavior for pausing, and the fix is design-level — pause at a chosen moment via the API, or remove the animation so static styles take over.
+
+Developer tools make diagnosis concrete. The Animations panel shows each animation's timeline and play state; the computed styles pane shows the resolved `animation-play-state` value; and `element.getAnimations()[0].playState` in the console reports `"running"`, `"paused"`, or `"finished"` directly. That last check instantly distinguishes the finished-animation trap from a specificity problem.
+
+A subtler mistake is pausing with `display: none` expectations. Hiding an element with `display: none` removes its box, and in most browsers its animations are canceled; when the element is shown again, animations restart from the beginning. If you want hidden content to resume where it left off, pause it explicitly before hiding, or use `visibility: hidden`, which keeps the box and lets the animation continue (or stay paused) underneath. Carousel implementations that hide slides with `display: none` and expect inner animations to preserve position run into exactly this.
+
+## Browser support and the specification
+
+`animation-play-state` is part of the CSS Animations specification, originally from the WebKit era, and support is universal across modern browsers, including mobile. It works on pseudo-elements such as `::before` and `::after`, which matters because a large share of decorative animation lives on pseudo-elements — the universal-selector freeze pattern earlier explicitly included them for that reason. The property is animatable in the discrete sense only; you cannot transition smoothly between `running` and `paused`, nor would that mean anything. In the CSS cascade it behaves like any other property, participating in specificity, inheritance (it does not inherit), and the `all` shorthand reset.
+
+The underlying model is now defined by the Web Animations specification, which unifies CSS animations, CSS transitions, and API-created animations into one timeline architecture. That unification is why `getAnimations()` can see CSS animations and why the frozen-clock semantics are consistent across systems. When the CSS property says `paused`, it is setting the same hold on the same timeline object that `animation.pause()` sets from JavaScript.
+
+## Frequently asked questions
+
+### Does `animation-play-state: paused` restart the animation when it resumes?
+
+No. Pausing freezes the animation's internal clock at its current position, and resuming continues from that exact position. The element holds its current frame while paused and then moves on as if the paused interval never existed. Restarting only happens if the animation is removed and re-applied, or if you call `play()` on a finished animation through the Web Animations API.
+
+### Why does my animation keep running even though I set it to paused?
+
+The usual culprits are the `animation` shorthand resetting play state to `running` because it appears after your pause declaration, a more specific rule overriding your pause, or the pause being applied to a parent element while the animation lives on a child — the property is not inherited. Check the computed value of `animation-play-state` on the animated element itself, and check `getAnimations()[0].playState` in the console.
+
+### Can I pause only one of several animations on the same element?
+
+Yes. `animation-play-state` accepts a comma-separated list that maps positionally to the element's animations, so `animation-play-state: running, paused;` lets the first animation run and holds the second. Always write the full list, because a shorter list repeats cyclically and can pause animations you meant to leave running.
+
+### What happens if I pause an animation during its delay?
+
+The delay freezes along with everything else. The animation remains however far it was from starting, showing its backwards fill values if the fill mode provides them, and the remaining delay elapses only after you resume. Pausing does not skip the delay or start the animation early.
+
+### Is there a way to pause a CSS transition?
+
+Not with a CSS property. Transitions have no play-state control; interrupting one starts a new transition from the current value. If you need pausable motion, use a keyframe animation with `animation-play-state`, or create the motion with the Web Animations API, where every animation object has `pause()` and `play()` methods.
+
+### How should pausing interact with `prefers-reduced-motion`?
+
+Pausing is one option, but it can freeze content in a mid-animation pose. For users who prefer reduced motion, it is usually better to remove large movements entirely and ensure static styles show the final readable state, or to default animations to paused with a visible play button so the user chooses. A pause control is also required by WCAG for automatically moving content that runs alongside other content for more than five seconds.
+
+## Conclusion
+
+`animation-play-state` is a small property with a clean model underneath: every animation owns a clock, `paused` holds that clock still, and `running` lets it flow again from the same position. That model predicts everything — why pausing during a delay freezes the delay, why a finished animation cannot be revived by `running`, why relative phase survives a group pause, why events wait politely until after resumption, and why the shorthand so easily undoes a pause declared before it. It also explains the property's limits: two values, no scrubbing, no speed control, no transition equivalent. Those limits are exactly where the Web Animations API takes over, operating on the same timeline objects with finer tools.
+
+Used well, pausing is both a user-experience feature and an engineering tool. It makes marquees readable, carousels controllable, and auto-moving content compliant with accessibility guidelines. It saves battery on off-screen decoration, freezes groups in formation, and gives developers a way to inspect a single frame of a fast cycle. The next time an animation needs to hold still — for a hover, a button, a hidden tab, or a user who asked for calm — reach for the frozen clock before reaching for removal and restart. Your users will feel the difference as continuity, even if they never learn the property's name.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon pair nicely with the CSS ideas in this article:
+
+- [CSS Grid & Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — build grid and flexbox layouts visually and copy the generated CSS.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — design layered box shadows with live preview and ready-to-paste code.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — create smooth CSS gradients and export them for your stylesheets.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — shrink HTML files by removing unnecessary whitespace and comments.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — compress CSS for faster page loads without changing how it renders.
