@@ -1,3 +1,43 @@
+import HowCxlMemorySharingAndCoherenceWork from './posts/how-cxl-memory-sharing-and-coherence-work.mdx';
+import HowLiquidAirEnergyStorageWorks from './posts/how-liquid-air-energy-storage-works.mdx';
+import HowGraphPromptingWorks from './posts/how-graph-prompting-works.mdx';
+import HowQdOledDisplaysWork from './posts/how-qd-oled-displays-work.mdx';
+import HowCssInertAttributeWorks from './posts/how-css-inert-attribute-works.mdx';
+import HowHomographAttacksWork from './posts/how-homograph-attacks-work.mdx';
+import HowActivitySelectionAlgorithmsWork from './posts/how-activity-selection-algorithms-work.mdx';
+import HowAutomatedCartonErectorsWork from './posts/how-automated-carton-erectors-work.mdx';
+import HowScalaGivenInstancesWork from './posts/how-scala-given-instances-work.mdx';
+import HowPromptCompressionWorks from './posts/how-prompt-compression-works.mdx';
+import HowMemoryTieringWithCxlWorks from './posts/how-memory-tiering-with-cxl-works.mdx';
+import HowPumpedThermalEnergyStorageWorks from './posts/how-pumped-thermal-energy-storage-works.mdx';
+import HowReactPromptingWorks from './posts/how-react-prompting-works.mdx';
+import HowMiniLedBacklightsWork from './posts/how-mini-led-backlights-work.mdx';
+import HowCssColorContrastFunctionsWork from './posts/how-css-color-contrast-functions-work.mdx';
+import HowBrandjackingAttacksWork from './posts/how-brandjacking-attacks-work.mdx';
+import HowWeightedIntervalSchedulingWorks from './posts/how-weighted-interval-scheduling-works.mdx';
+import HowAutomatedCasePackersWork from './posts/how-automated-case-packers-work.mdx';
+import HowKotlinGenericsVarianceWorks from './posts/how-kotlin-generics-variance-works.mdx';
+import HowPromptChainingWorks from './posts/how-prompt-chaining-works.mdx';
+import HowComputeExpressLinkMemoryPoolingWorks from './posts/how-compute-express-link-memory-pooling-works.mdx';
+import HowThermalEnergyStorageSystemsWork from './posts/how-thermal-energy-storage-systems-work.mdx';
+import HowSelfDiscoverPromptingWorks from './posts/how-self-discover-prompting-works.mdx';
+import HowMicroLedDisplaysWork from './posts/how-micro-led-displays-work.mdx';
+import HowCssForcedColorsModeWorks from './posts/how-css-forced-colors-mode-works.mdx';
+import HowNamespaceConfusionAttacksWork from './posts/how-namespace-confusion-attacks-work.mdx';
+import HowIntervalSchedulingAlgorithmsWork from './posts/how-interval-scheduling-algorithms-work.mdx';
+import HowAutomatedDepalletizersWork from './posts/how-automated-depalletizers-work.mdx';
+import HowJavaGenericsTypeErasureWorks from './posts/how-java-generics-type-erasure-works.mdx';
+import HowMetaPromptingWorks from './posts/how-meta-prompting-works.mdx';
+import HowProcessingInMemoryArchitecturesWork from './posts/how-processing-in-memory-architectures-work.mdx';
+import HowCombinedHeatAndPowerPlantsWork from './posts/how-combined-heat-and-power-plants-work.mdx';
+import HowMaieuticPromptingWorks from './posts/how-maieutic-prompting-works.mdx';
+import HowAerialImagingDisplaysWork from './posts/how-aerial-imaging-displays-work.mdx';
+import HowCssColorSchemeOverridesWork from './posts/how-css-color-scheme-overrides-work.mdx';
+import HowRepoSquattingAttacksWork from './posts/how-repo-squatting-attacks-work.mdx';
+import HowIntervalTreesWork from './posts/how-interval-trees-work.mdx';
+import HowAutomatedPalletizersWork from './posts/how-automated-palletizers-work.mdx';
+import HowGoInterfacesWorkInternally from './posts/how-go-interfaces-work-internally.mdx';
+import HowRecursivePromptingWorks from './posts/how-recursive-prompting-works.mdx';
 import HowNearMemoryComputingWorks from './posts/how-near-memory-computing-works.mdx';
 import HowDistrictHeatingNetworksWork from './posts/how-district-heating-networks-work.mdx';
 import HowSelfAskPromptingWorks from './posts/how-self-ask-prompting-works.mdx';
@@ -389,6 +429,326 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-cxl-memory-sharing-and-coherence-work',
+    tags: ['cxl', 'memory pooling', 'cache coherence', 'data center'],
+    title: 'How CXL Memory Sharing and Coherence Work: Many Hosts, One Pool of Memory',
+    description: 'CXL 3.0 shared memory lets several hosts access the same pooled memory coherently. Here is how back-invalidation, coherence domains, and fabric management make sharing safe.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-cxl-memory-sharing-and-coherence-work.jpg', popular: 90, Content: HowCxlMemorySharingAndCoherenceWork,
+  },
+  {
+    slug: 'how-liquid-air-energy-storage-works',
+    tags: ['liquid air', 'energy storage', 'grid', 'thermodynamics'],
+    title: 'How Liquid Air Energy Storage Works: Bottling Electricity as Frozen Air',
+    description: 'Liquid air energy storage liquefies air with surplus electricity and expands it through turbines on demand. Here is the thermodynamics, the plant design, and where it fits the grid.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-liquid-air-energy-storage-works.jpg', popular: 90, Content: HowLiquidAirEnergyStorageWorks,
+  },
+  {
+    slug: 'how-graph-prompting-works',
+    tags: ['graph prompting', 'graph of thoughts', 'llm', 'reasoning'],
+    title: 'How Graph Prompting Works: Reasoning Over Nodes, Edges, and Paths',
+    description: 'Graph prompting structures model reasoning as nodes and edges instead of a single chain, enabling merging, cycles, and parallel exploration. Here is how Graph of Thoughts works in practice.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-graph-prompting-works.jpg', popular: 90, Content: HowGraphPromptingWorks,
+  },
+  {
+    slug: 'how-qd-oled-displays-work',
+    tags: ['qd-oled', 'quantum dots', 'displays', 'oled'],
+    title: 'How QD-OLED Displays Work: Blue Light, Quantum Dots, and Pure Color',
+    description: 'QD-OLED panels emit blue light from OLED layers and convert it with quantum dots for pure red and green. Here is how the stack works and how it compares with WOLED and Mini-LED.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-qd-oled-displays-work.jpg', popular: 90, Content: HowQdOledDisplaysWork,
+  },
+  {
+    slug: 'how-css-inert-attribute-works',
+    tags: ['inert', 'html', 'accessibility', 'css'],
+    title: 'How the CSS and HTML Inert Attribute Works: Making Page Regions Truly Inactive',
+    description: 'The inert attribute removes a page region from interaction, focus, and assistive technology in one step. Here is how it works, where it helps modals and drawers, and its sharp edges.',
+    category: 'Web Development', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-inert-attribute-works.jpg', popular: 90, Content: HowCssInertAttributeWorks,
+  },
+  {
+    slug: 'how-homograph-attacks-work',
+    tags: ['homograph attack', 'unicode', 'phishing', 'idna'],
+    title: 'How Homograph Attacks Work: Look-Alike Letters and the Unicode Trap',
+    description: 'Homograph attacks register domains with look-alike Unicode letters that render identically to trusted brands. Here is how IDNA, punycode, and browser defenses fight back.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-homograph-attacks-work.jpg', popular: 90, Content: HowHomographAttacksWork,
+  },
+  {
+    slug: 'how-activity-selection-algorithms-work',
+    tags: ['greedy algorithms', 'activity selection', 'scheduling', 'algorithms'],
+    title: 'How Activity Selection Algorithms Work: The Greedy Choice That Is Always Right',
+    description: 'Activity selection is the classic greedy algorithm: sort by finish time, take what fits, and prove optimality by exchange. Here is the proof, variants, and real scheduling uses.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-activity-selection-algorithms-work.jpg', popular: 90, Content: HowActivitySelectionAlgorithmsWork,
+  },
+  {
+    slug: 'how-automated-carton-erectors-work',
+    tags: ['automation', 'packaging', 'carton erector', 'warehouse'],
+    title: 'How Automated Carton Erectors Work: Flat Blanks to Boxes at Line Speed',
+    description: 'Automated carton erectors turn flat corrugated blanks into taped, ready-to-fill boxes hundreds of times an hour. Here is the mechanism, the sensors, and the failure modes.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-carton-erectors-work.jpg', popular: 90, Content: HowAutomatedCartonErectorsWork,
+  },
+  {
+    slug: 'how-scala-given-instances-work',
+    tags: ['scala', 'given instances', 'type classes', 'scala 3'],
+    title: 'How Scala Given Instances Work: Type Classes Without the Boilerplate',
+    description: 'Scala 3 given instances and using clauses replace implicit boilerplate with clear type class definitions. Here is how resolution, summoning, and derivation actually work.',
+    category: 'Programming', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-scala-given-instances-work.jpg', popular: 90, Content: HowScalaGivenInstancesWork,
+  },
+  {
+    slug: 'how-prompt-compression-works',
+    tags: ['prompt compression', 'llm', 'tokens', 'context window'],
+    title: 'How Prompt Compression Works: Saying the Same Thing in Far Fewer Tokens',
+    description: 'Prompt compression shrinks long prompts by pruning tokens, summarizing context, or distilling soft prompts, cutting cost and latency. Here is how each method trades fidelity for size.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-prompt-compression-works.jpg', popular: 90, Content: HowPromptCompressionWorks,
+  },
+  {
+    slug: 'how-memory-tiering-with-cxl-works',
+    tags: ['cxl','memory tiering','dram','data center'],
+    title: 'How Memory Tiering with CXL Works: Hot Pages in DRAM, Cold Pages in the Pool',
+    description: 'Memory tiering keeps hot pages in local DRAM and cold pages in CXL-attached pooled memory, cutting cost per gigabyte without giving up performance. Here is how placement, migration, and policy really work.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-memory-tiering-with-cxl-works.jpg', popular: 90, Content: HowMemoryTieringWithCxlWorks,
+  },
+  {
+    slug: 'how-pumped-thermal-energy-storage-works',
+    tags: ['energy storage','heat pump','grid','thermal'],
+    title: 'How Pumped Thermal Energy Storage Works: Storing Electricity as Heat and Cold',
+    description: 'Pumped thermal energy storage charges a heat pump to bank electricity as hot and cold reservoirs, then runs the cycle in reverse to generate power. Here is how the thermodynamics and engineering work.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-pumped-thermal-energy-storage-works.jpg', popular: 89, Content: HowPumpedThermalEnergyStorageWorks,
+  },
+  {
+    slug: 'how-react-prompting-works',
+    tags: ['react','prompting','ai agents','llm'],
+    title: 'How ReAct Prompting Works: Reasoning and Acting in One Loop',
+    description: 'ReAct interleaves reasoning traces with tool actions, letting language models think, search, observe, and correct course. Here is how the loop works and where it breaks.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-react-prompting-works.jpg', popular: 91, Content: HowReactPromptingWorks,
+  },
+  {
+    slug: 'how-mini-led-backlights-work',
+    tags: ['mini-led','display','lcd','backlight'],
+    title: 'How Mini-LED Backlights Work: Thousands of Dimming Zones Behind the LCD',
+    description: 'Mini-LED backlights put thousands of tiny LEDs behind an LCD for local dimming, deep blacks, and high brightness. Here is how zones, drivers, and blooming control really work.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-mini-led-backlights-work.jpg', popular: 90, Content: HowMiniLedBacklightsWork,
+  },
+  {
+    slug: 'how-css-color-contrast-functions-work',
+    tags: ['css','color','accessibility','contrast'],
+    title: 'How CSS Color Contrast Functions Work: Accessible Color, Computed in the Browser',
+    description: 'CSS color-contrast() promises browser-computed accessible color choices. Here is how contrast ratios, candidate lists, and fallbacks work in practice today.',
+    category: 'Web Development', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-color-contrast-functions-work.jpg', popular: 88, Content: HowCssColorContrastFunctionsWork,
+  },
+  {
+    slug: 'how-brandjacking-attacks-work',
+    tags: ['brandjacking','impersonation','phishing','security'],
+    title: 'How Brandjacking Attacks Work: Impersonation as an Attack Surface',
+    description: 'Brandjacking hijacks a trusted name across domains, social accounts, apps, and ads to steal credentials and money. Here is how the attacks work and how organizations defend the brand.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-brandjacking-attacks-work.jpg', popular: 89, Content: HowBrandjackingAttacksWork,
+  },
+  {
+    slug: 'how-weighted-interval-scheduling-works',
+    tags: ['algorithms','dynamic programming','scheduling','optimization'],
+    title: 'How Weighted Interval Scheduling Works: Dynamic Programming Meets the Calendar',
+    description: 'Weighted interval scheduling picks the most valuable set of non-overlapping jobs with sorting, binary search, and dynamic programming. Here is the full algorithm, proof, and worked example.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-weighted-interval-scheduling-works.jpg', popular: 87, Content: HowWeightedIntervalSchedulingWorks,
+  },
+  {
+    slug: 'how-automated-case-packers-work',
+    tags: ['automation','packaging','robotics','manufacturing'],
+    title: "How Automated Case Packers Work: Robots That Box the World's Products",
+    description: 'Automated case packers erect cartons, group products, load them at speed, and seal cases for shipping. Here is how the machines, robots, and vision systems work.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-case-packers-work.jpg', popular: 86, Content: HowAutomatedCasePackersWork,
+  },
+  {
+    slug: 'how-kotlin-generics-variance-works',
+    tags: ['kotlin','generics','variance','programming'],
+    title: 'How Kotlin Generics Variance Works: out, in, and Type-Safe Collections',
+    description: 'Kotlin declaration-site variance with out and in makes generic collections both flexible and type-safe. Here is how producers, consumers, star projections, and use-site variance really work.',
+    category: 'Programming', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-kotlin-generics-variance-works.jpg', popular: 88, Content: HowKotlinGenericsVarianceWorks,
+  },
+  {
+    slug: 'how-prompt-chaining-works',
+    tags: ['prompt chaining','llm','pipelines','ai'],
+    title: 'How Prompt Chaining Works: Pipelines of Small, Checkable Model Calls',
+    description: 'Prompt chaining breaks one hard model call into a pipeline of small, validated steps. Here is how to design chains, gates, and fallbacks that stay reliable in production.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-prompt-chaining-works.jpg', popular: 90, Content: HowPromptChainingWorks,
+  },
+  {
+    slug: 'how-compute-express-link-memory-pooling-works',
+    tags: ['cxl','memory pooling','data center','computer architecture'],
+    title: 'How Compute Express Link Memory Pooling Works: Shared Memory for the Data Center',
+    description: 'Compute Express Link lets servers share pooled memory over a coherent fabric, stranding less DRAM and scaling capacity independently of compute. Here is how CXL memory pooling, sharing, and fabric management really work.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-compute-express-link-memory-pooling-works.jpg', popular: 90, Content: HowComputeExpressLinkMemoryPoolingWorks,
+  },
+  {
+    slug: 'how-thermal-energy-storage-systems-work',
+    tags: ['thermal storage','energy','heat','grid'],
+    title: 'How Thermal Energy Storage Systems Work: Banking Heat and Cold for Later',
+    description: 'Thermal energy storage banks heat or cold in water, ice, molten salt, rocks, and phase-change materials so energy can be shifted across hours and seasons. A deep guide to the physics, designs, and economics.',
+    category: 'Technology', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-thermal-energy-storage-systems-work.jpg', popular: 90, Content: HowThermalEnergyStorageSystemsWork,
+  },
+  {
+    slug: 'how-self-discover-prompting-works',
+    tags: ['prompting','llm','reasoning','self-discover'],
+    title: 'How Self-Discover Prompting Works: Models That Compose Their Own Reasoning',
+    description: 'Self-Discover lets a language model select and compose reasoning modules into a task-specific structure before solving, beating generic chain-of-thought on hard problems. How the discovery stage and inference stage fit together.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-discover-prompting-works.jpg', popular: 90, Content: HowSelfDiscoverPromptingWorks,
+  },
+  {
+    slug: 'how-micro-led-displays-work',
+    tags: ['micro-led','displays','led','manufacturing'],
+    title: 'How Micro-LED Displays Work: Tiny Emitters, Enormous Manufacturing Challenges',
+    description: 'Micro-LED displays build screens from millions of microscopic inorganic LEDs, promising OLED contrast with far higher brightness and no burn-in. Why mass transfer and yield make them so hard to manufacture.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-micro-led-displays-work.jpg', popular: 90, Content: HowMicroLedDisplaysWork,
+  },
+  {
+    slug: 'how-css-forced-colors-mode-works',
+    tags: ['css','accessibility','forced colors','windows high contrast'],
+    title: 'How CSS Forced Colors Mode Works: Designing for Windows High Contrast',
+    description: 'Forced colors mode overrides your palette with system colors for users who need extreme contrast. Learn the forced-color-adjust property, system color keywords, and how to test and design for it properly.',
+    category: 'Web Development', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-forced-colors-mode-works.jpg', popular: 90, Content: HowCssForcedColorsModeWorks,
+  },
+  {
+    slug: 'how-namespace-confusion-attacks-work',
+    tags: ['supply chain','package managers','namespaces','security'],
+    title: 'How Namespace Confusion Attacks Work: Poisoning the Package Name Space',
+    description: 'Namespace confusion attacks exploit how package managers resolve names across public and private registries. How the attacks work, why scoped packages help, and the registry controls that actually stop them.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-namespace-confusion-attacks-work.jpg', popular: 90, Content: HowNamespaceConfusionAttacksWork,
+  },
+  {
+    slug: 'how-interval-scheduling-algorithms-work',
+    tags: ['algorithms','scheduling','greedy','weighted interval'],
+    title: 'How Interval Scheduling Algorithms Work: Greedy Choices and Dynamic Programming',
+    description: 'Interval scheduling picks the most non-overlapping jobs from a calendar of requests. Why earliest-finish greedy is optimal, when weights demand dynamic programming, and how partitioning colors interval graphs.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 28, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-interval-scheduling-algorithms-work.jpg', popular: 90, Content: HowIntervalSchedulingAlgorithmsWork,
+  },
+  {
+    slug: 'how-automated-depalletizers-work',
+    tags: ['automation','warehouse','robotics','logistics'],
+    title: 'How Automated Depalletizers Work: Unstacking Pallets at Machine Speed',
+    description: 'Automated depalletizers unload cases layer by layer or piece by piece using sweeps, vacuum heads, and vision-guided robots. A deep look at the machine types, sensing, and warehouse economics.',
+    category: 'Technology', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-depalletizers-work.jpg', popular: 90, Content: HowAutomatedDepalletizersWork,
+  },
+  {
+    slug: 'how-java-generics-type-erasure-works',
+    tags: ['java','generics','type erasure','jvm'],
+    title: 'How Java Generics Type Erasure Works: Compile-Time Types, Runtime Amnesia',
+    description: 'Java generics are checked at compile time and erased before the JVM runs them. Bridge methods, heap pollution, reifiable types, and the workarounds every Java developer eventually needs, explained in depth.',
+    category: 'Programming', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-java-generics-type-erasure-works.jpg', popular: 90, Content: HowJavaGenericsTypeErasureWorks,
+  },
+  {
+    slug: 'how-meta-prompting-works',
+    tags: ['prompting','llm','meta-prompting','agents'],
+    title: 'How Meta-Prompting Works: A Conductor Model Directing Specialist Prompts',
+    description: 'Meta-prompting uses a conductor model to orchestrate specialist expert prompts, delegating subtasks and verifying results. How it differs from chain-of-thought and multi-agent debate, and when it pays off.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-meta-prompting-works.jpg', popular: 90, Content: HowMetaPromptingWorks,
+  },
+  {
+    slug: 'how-processing-in-memory-architectures-work',
+    tags: ['processing in memory','pim','dram','computer architecture'],
+    title: 'How Processing-in-Memory Architectures Work: Compute Inside the Memory Array',
+    description: 'Processing-in-memory architectures put logic inside or beside memory arrays, from DRAM subarray operations to analog ReRAM crossbars, so data-intensive kernels stop paying to move every byte.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-processing-in-memory-architectures-work.jpg', popular: 90, Content: HowProcessingInMemoryArchitecturesWork,
+  },
+  {
+    slug: 'how-combined-heat-and-power-plants-work',
+    tags: ['combined heat and power','cogeneration','energy','district heating'],
+    title: 'How Combined Heat and Power Plants Work: Electricity and Heat From One Fuel',
+    description: 'Combined heat and power plants generate electricity and capture the waste heat for buildings and industry, reaching total efficiencies conventional power stations cannot match.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-combined-heat-and-power-plants-work.jpg', popular: 90, Content: HowCombinedHeatAndPowerPlantsWork,
+  },
+  {
+    slug: 'how-maieutic-prompting-works',
+    tags: ['prompting','maieutic prompting','llm reasoning','explanation trees'],
+    title: 'How Maieutic Prompting Works: Socratic Trees of Explanation',
+    description: 'Maieutic prompting grows trees of supporting and contradicting explanations for a claim, then selects the most internally consistent branch to answer hard reasoning questions.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-maieutic-prompting-works.jpg', popular: 90, Content: HowMaieuticPromptingWorks,
+  },
+  {
+    slug: 'how-aerial-imaging-displays-work',
+    tags: ['aerial imaging','displays','retroreflector','touchless interfaces'],
+    title: 'How Aerial Imaging Displays Work: Pictures Floating in Mid-Air',
+    description: 'Aerial imaging displays use retroreflector optics to form a real image floating in open space, enabling touchless kiosks and controls with nothing to touch.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-aerial-imaging-displays-work.jpg', popular: 90, Content: HowAerialImagingDisplaysWork,
+  },
+  {
+    slug: 'how-css-color-scheme-overrides-work',
+    tags: ['css','color-scheme','dark mode','forced colors'],
+    title: 'How CSS Color Scheme Overrides Work: color-scheme, only, and Forced Colors',
+    description: 'The CSS color-scheme property, the only keyword, and forced-colors mode decide how browsers render scrollbars, form controls, and auto-darkened pages in light and dark themes.',
+    category: 'Web Development', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-color-scheme-overrides-work.jpg', popular: 90, Content: HowCssColorSchemeOverridesWork,
+  },
+  {
+    slug: 'how-repo-squatting-attacks-work',
+    tags: ['supply chain attacks','repo squatting','package security','open source'],
+    title: 'How Repo Squatting Attacks Work: Hijacking Trust in Abandoned Names',
+    description: 'Repo squatting attacks claim abandoned repository and package names, inheriting the trust, links, and install scripts of projects their new owners never built.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-repo-squatting-attacks-work.jpg', popular: 90, Content: HowRepoSquattingAttacksWork,
+  },
+  {
+    slug: 'how-interval-trees-work',
+    tags: ['data structures','interval trees','algorithms','overlap queries'],
+    title: 'How Interval Trees Work: Finding Every Overlap in Logarithmic Time',
+    description: 'Interval trees augment balanced search trees with subtree maximum endpoints to find every interval overlapping a query point or range in logarithmic time.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-interval-trees-work.jpg', popular: 90, Content: HowIntervalTreesWork,
+  },
+  {
+    slug: 'how-automated-palletizers-work',
+    tags: ['warehouse automation','palletizers','robotics','logistics'],
+    title: 'How Automated Palletizers Work: Stacking Cases at Machine Speed',
+    description: 'Automated palletizers stack cases into stable interlocked patterns using robotic arms, gantries, and layer formers guided by vision systems and warehouse software.',
+    category: 'Technology', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-palletizers-work.jpg', popular: 90, Content: HowAutomatedPalletizersWork,
+  },
+  {
+    slug: 'how-go-interfaces-work-internally',
+    tags: ['go','interfaces','itab','runtime'],
+    title: 'How Go Interfaces Work Internally: itab, Dynamic Types, and Dispatch',
+    description: 'Go interfaces are two-word values pairing a data pointer with an itab, and understanding that representation explains dispatch cost, type assertions, and the nil interface trap.',
+    category: 'Programming', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-go-interfaces-work-internally.jpg', popular: 90, Content: HowGoInterfacesWorkInternally,
+  },
+  {
+    slug: 'how-recursive-prompting-works',
+    tags: ['prompting','recursive prompting','llm reasoning','decomposition'],
+    title: 'How Recursive Prompting Works: Problems That Call Themselves',
+    description: 'Recursive prompting decomposes a problem into smaller instances of itself until a base case is reached, then combines the answers back up the tree.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-recursive-prompting-works.jpg', popular: 90, Content: HowRecursivePromptingWorks,
+  },
   {
     slug: 'how-near-memory-computing-works',
     tags: ['near-memory computing','memory wall','hbm','computer architecture'],

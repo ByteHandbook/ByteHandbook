@@ -1,0 +1,208 @@
+import { Callout } from '@/components/Callout';
+
+## How CSS Color Scheme Overrides Work: color-scheme, only, and Forced Colors
+
+Most developers meet the CSS `color-scheme` property as a single line copied into a dark-mode tutorial: `color-scheme: light dark;` on the root element. That line looks trivial, yet it sits at the center of a surprisingly layered system. It is a declaration of which color schemes a page or an element is designed for, a signal that tells the browser how to paint the interface parts it draws itself, an input to the `light-dark()` function, a defense against automatic darkening algorithms that would otherwise guess at your colors, and, through the `only` keyword, a way to say that a particular scheme must not be overridden at all. Then, sitting above all of that, there is forced-colors mode, where the user's operating system palette replaces author colors entirely and most of these declarations stop mattering in the way you expect.
+
+Understanding color scheme overrides means understanding who gets the final word, and in what order. The user expresses a preference through their operating system or browser. The author declares which schemes the page supports. The browser resolves those two inputs into a used color scheme for every element. Native surfaces such as scrollbars and form controls are painted from that result. Author colors written with `light-dark()` resolve from it too. A manual theme toggle works by changing the author's declaration. And when forced colors are active, the user agent overrides author colors with system colors regardless of the scheme machinery, which is an accessibility feature rather than a bug. Each layer can override the one below it, and nearly every confusing dark-mode bug comes from not knowing which layer is speaking.
+
+This article explains how CSS color scheme overrides work in depth. It covers the grammar of the `color-scheme` property and the matching HTML meta tag, the exact algorithm that turns a declaration plus a user preference into a used scheme, what the `only` keyword adds and when it is the right tool, how `light-dark()` and `prefers-color-scheme` interact with overrides, which browser-drawn surfaces follow the scheme and which do not, and how forced-colors mode changes the rules for author colors, system color keywords, and the `forced-color-adjust` property. It closes with practical override architectures for theme toggles and embedded panels, a testing routine, and the accessibility checks that keep an overridden theme readable.
+
+![A browser window split between a bright light theme and a dark theme, with form controls, scrollbars, a theme toggle, and color swatches flipping between the two schemes](/images/how-css-color-scheme-overrides-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+The `color-scheme` property declares which schemes an element supports, the browser combines that declaration with the user's preference to pick a used scheme for painting native controls and resolving `light-dark()`, the `only` keyword forbids the browser from overriding that choice with automatic darkening, and forced-colors mode sits above everything, replacing author colors with the user's system palette.
+</Callout>
+
+## What the color-scheme property actually declares
+
+The `color-scheme` property, defined in CSS Color Adjustment Module Level 1, allows an element to indicate which color schemes it is designed to be rendered with. A color scheme in this sense is a coordinated set of colors: a light scheme has light backgrounds with dark foregrounds, and a dark scheme has dark backgrounds with light foregrounds. The property does not set any colors itself. Writing `color-scheme: dark` does not give your page a dark background, does not change your text color, and does not restyle your components. What it changes is the browser's behavior around your colors: how it paints form controls, scrollbars, and the default canvas, which value `light-dark()` returns, and whether automatic darkening features are allowed to touch the element.
+
+That distinction between declaring support and supplying colors is the source of the most common misunderstanding. Developers add `color-scheme: light dark`, see that their page background is still white in dark mode, and conclude the property does nothing. In fact it did exactly its job: it told the browser both schemes are supported, so the browser switched its own surfaces to dark and started resolving scheme-dependent values to their dark variants. The page background stayed white because the author never supplied a dark background color. The property is a permission and a preference, not a palette. Your stylesheet still owns every actual color.
+
+The property is inherited, which is what makes the common one-line setup work. Declaring it on the root element propagates the declaration to every descendant, so the whole document shares one supported-schemes statement. But because it is an ordinary inherited property, any element can override it for its subtree, and that is where the word "overrides" in this article's title earns its place. A page can declare support for both schemes at the root while a single embedded panel declares dark only, a brand block declares light only, and a chart declares `only light` to protect its data colors from algorithmic inversion. Each override re-resolves the used scheme for that subtree, and everything scheme-dependent inside it follows.
+
+The initial value is `normal`, and its meaning matters. An element with `color-scheme: normal` has made no declaration, and the browser treats it as supporting only the light scheme for most purposes, while still being eligible for automatic darkening in browsers that offer it. That default is a compatibility choice: the web was built light, so an undeclared page is assumed to be a light page. Every dark-mode feature in this article is opt-in through an explicit declaration, and forgetting the declaration is why dark themes so often ship with white scrollbars, light form controls, and `light-dark()` values stuck on their light variant.
+
+## The grammar: normal, light, dark, and only
+
+The value grammar is compact. A value is either the keyword `normal` on its own, or an optional `only` followed by one or more scheme names. The built-in scheme names are `light` and `dark`; the specification leaves room for custom scheme names in the future, but today those two are the whole vocabulary. Each combination carries a distinct meaning, and the differences are worth stating precisely because several of them look interchangeable and are not.
+
+| Declaration | Meaning | Used scheme when user prefers dark | Automatic darkening allowed |
+| --- | --- | --- | --- |
+| `color-scheme: normal` | No declaration; treated as light-only | Light | Yes, in browsers that offer it |
+| `color-scheme: light` | Page supports light only | Light | Yes |
+| `color-scheme: dark` | Page supports dark only | Dark | No need; already dark |
+| `color-scheme: light dark` | Supports both, light preferred by default | Dark | No |
+| `color-scheme: dark light` | Supports both, dark preferred by default | Dark | No |
+| `color-scheme: only light` | Light only, and do not override it | Light | No |
+| `color-scheme: only dark` | Dark only, and do not override it | Dark | No |
+
+Two subtleties hide in that table. First, when both schemes are listed, their order expresses the author's preferred default, which the browser uses when the user's preference does not decide the question. `light dark` and `dark light` both follow a dark-preferring user into dark mode; they differ only for a user who has expressed no preference, or in contexts where the preference is unknown. Second, `only` is not a scheme name but a modifier, and it changes the contract: without `only`, the declaration is a statement of support that the browser may work around with its own transformations; with `only`, the author is stating that the element must be rendered in the named scheme and the browser must not apply automatic color adjustments to force it into another one.
+
+The `only` keyword exists because of automatic darkening. Some browsers, most notably Chrome on Android with its auto-dark theme feature, will algorithmically darken pages that appear to be light-only when the user has chosen a dark theme. That transformation is a heuristic recoloring of a page the author never designed for dark mode, and while it often helps readability, it can destroy meaning where color is information: syntax highlighting, charts, maps, brand colors, photographs presented inside styled frames, and status indicators can all be mangled. Before `only` existed, an author who genuinely wanted a light-only page had no way to distinguish "I have not gotten around to dark mode" from "this must stay light." `color-scheme: only light` is that distinction. It is the author saying: this is intentional, do not fix it for me.
+
+Conversely, `only dark` suits an interface that is dark by design in every context, such as a video player chrome, a code editor surface, or a game canvas, where a light rendering would be broken rather than merely unfashionable. In both directions, `only` should be a deliberate, defensible choice. Sprinkling `only light` across a site to avoid designing a dark theme overrides the user's expressed preference, and users who chose dark mode for light sensitivity or low-vision reasons experience that as the site ignoring them. The keyword is for protecting meaning, not for opting out of the work everywhere.
+
+## The meta tag: declaring support before CSS loads
+
+Alongside the CSS property there is an HTML meta tag with the same name and the same value grammar:
+
+```html
+<meta name="color-scheme" content="light dark">
+```
+
+The meta tag exists to solve a timing problem. The CSS property only takes effect once stylesheets have loaded and been applied, but the browser needs to paint something before that: the initial canvas behind the page, and potentially native controls. Without early information, a dark-mode user opening a dark-supporting page can see a white flash, then a repaint once CSS arrives. The meta tag is parsed in the document head before rendering, so the browser knows from the first frame which schemes the page supports and can paint the initial canvas and scrollbars in the matching scheme.
+
+The relationship between the two declarations is that the meta tag sets the document-level default and the CSS property, living in the cascade, can refine or override it. A page might ship `<meta name="color-scheme" content="light dark">` for the early paint, then use CSS to pin a scheme when the user picks a manual theme, or to force a scheme on a subtree. Because the meta tag cannot respond to a toggle or a class, it should describe the page's general support, while the property handles state. Production sites that support both schemes generally include both declarations, and sites that are light-only but must not be auto-darkened use `content="only light"` in the meta tag as well, so the protection applies from the first frame rather than after CSS loads.
+
+## How the browser resolves the used color scheme
+
+Every element ends up with a used color scheme, which is the single scheme, light or dark, that the browser actually renders it with. The resolution combines three inputs: the element's `color-scheme` declaration (inherited unless overridden), the user's preference as reported by the operating system or browser setting, and, in some browsers, automatic darkening policy. The algorithm, simplified, runs as follows. If the declaration lists both schemes, the user's preference decides; a dark-preferring user gets dark, a light-preferring user gets light, and with no preference the first listed scheme wins. If the declaration lists exactly one scheme, that scheme is used regardless of preference. If the declaration is `normal`, the element is treated as light, with automatic darkening permitted to transform it in browsers that implement that feature.
+
+The used scheme then drives three categories of rendering. First, scheme-dependent author values resolve: `light-dark()` returns its first argument in a light used scheme and its second in a dark one, and system color keywords such as `Canvas` and `CanvasText` take their scheme-appropriate values. Second, browser-drawn surfaces are painted to match: form controls, scrollbars, the default canvas, and various internal widgets. Third, the `prefers-color-scheme` media query reports the user's preference, which is related to but not identical with the used scheme. That last point deserves emphasis, because it is a frequent source of bugs: the media query answers "what does the user prefer," while the used scheme answers "what is this element being rendered as." Inside a forced-dark panel on a light-preferring user's screen, `light-dark()` returns dark values while a `prefers-color-scheme: dark` media query does not match. Code that mixes the two mechanisms without understanding the difference produces components that half-flip.
+
+<Callout title="Preference is not the same as used scheme" tone="blue">
+The `prefers-color-scheme` media query reports the user's system preference. The used color scheme is what an element is actually rendered with after your `color-scheme` declarations and overrides are resolved. `light-dark()` and native controls follow the used scheme, so a forced-dark subtree flips them even when the media query still reports light. Pick one mechanism as your source of truth, ideally `color-scheme` plus `light-dark()`, and use the media query only for non-color differences.
+</Callout>
+
+## light-dark() as the author-facing override surface
+
+The `light-dark()` function, from CSS Color Module Level 5 and supported across major browsers since 2024, is where color scheme overrides become visible in author styles. It takes two colors and returns the first in a light used scheme and the second in a dark one. Because it reads the used scheme of the element it applies to, every override technique in this article flows through it automatically. Declare both schemes at the root and it follows the user. Pin one scheme with a theme attribute and every pair in the document re-resolves. Force dark on a section and the pairs inside flip while the rest of the page stays put.
+
+The scalable pattern is to define semantic design tokens as custom properties holding `light-dark()` pairs, and let components consume the tokens:
+
+```css
+:root {
+  color-scheme: light dark;
+  --surface: light-dark(#ffffff, #16181d);
+  --text: light-dark(#17191d, #eceef2);
+  --border: light-dark(#dde1e7, #2c3038);
+  --accent: light-dark(#0057c2, #8ab8ff);
+}
+
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+.panel-always-dark {
+  color-scheme: dark;
+  background-color: var(--surface);
+  color: var(--text);
+}
+```
+
+A subtle and useful property makes the panel example work: a custom property's value is resolved in the context of the element that uses it, not where it was defined. The `--surface` token defined on the root therefore yields its dark variant inside `.panel-always-dark`, because that panel's used scheme is dark. No token redefinition is needed for the override; the single `color-scheme: dark` line is the entire implementation. This is the cleanest demonstration of the architecture: colors are paired once at definition, and scheme control happens at the point of use.
+
+
+## The browser-drawn surfaces that follow the scheme
+
+Half the value of declaring `color-scheme` has nothing to do with your own colors. Every page contains surfaces the browser paints itself, and those surfaces take their scheme from the used color scheme of the element they belong to. When the declaration is missing, these surfaces stay light no matter how dark your author colors are, producing the familiar half-dark page: a near-black background wrapped around glaring white scrollbars and light-styled inputs. Declaring support for both schemes fixes all of them in one stroke, which is why experienced developers treat the declaration as mandatory for any site with a dark theme, even one that never uses `light-dark()`.
+
+Scrollbars are the most visible example. The classic scrollbar, its track, and its thumb are browser-drawn, and in a dark used scheme the browser paints dark variants that sit comfortably against dark surfaces. The `scrollbar-color` and `scrollbar-width` properties let authors tint scrollbars, and a `light-dark()` pair can supply scheme-appropriate thumb and track colors, but even without author styling, the scheme declaration alone prevents the white-scrollbar problem. The overscroll area and the canvas behind the page behave similarly: the default background the browser shows before your CSS paints, or beyond the edge of the document, follows the scheme, eliminating the white flash and the bright rubber-band glow around a dark page.
+
+Form controls are the second major surface. Text inputs, textareas, select elements and their dropdowns, checkboxes, radio buttons, range sliders, date and time pickers, file inputs, and buttons rendered with native styling all have light and dark variants in the browser's internal stylesheet. In a dark used scheme, an unstyled input gets a dark background with light text instead of the reverse, placeholder text remains legible, and the calendar popup of a date input opens dark. The `accent-color` property complements this by tinting the checked state of checkboxes and radios, the filled portion of range inputs, and progress indicators with a brand color; pairing it with `light-dark()` keeps that tint appropriate in both schemes. Developers who fully custom-style controls sometimes assume the scheme no longer matters, but popups, pickers, and focus rendering still come from the browser, and they follow the scheme whether you styled the closed control or not.
+
+## Automatic darkening and what only really stops
+
+Automatic darkening is the browser feature that makes the `only` keyword necessary, and it is worth understanding on its own terms. When a user has chosen a dark theme at the system or browser level and visits a page that declares no dark support, some browsers, most prominently Chrome on Android, may algorithmically transform the page's colors to produce a dark rendering the author never designed. The transformation analyzes the page's colors and darkens backgrounds, lightens text, and adjusts images and other elements with heuristics. For a plain article page that simply never shipped a dark theme, the result is often more comfortable than a blinding white page at night. For a page where color carries information, the same heuristics can be destructive.
+
+The author controls this feature through the declaration. A page that declares `color-scheme: light dark` is never auto-darkened, because it has stated it handles dark itself. A page that declares `color-scheme: dark` needs no transformation. A page that declares `color-scheme: light` without `only` is stating a preference the browser may still override with auto-darkening for a dark-preferring user, on the theory that the author merely has not designed dark yet. And a page that declares `color-scheme: only light` is issuing an instruction: render this light, and do not apply automatic adjustments. That four-way distinction is the entire reason the grammar has both a bare scheme name and an `only` modifier.
+
+Where should `only light` actually be used? The strongest cases are subtrees where recoloring destroys meaning or legibility: data visualizations whose series colors are a legend, maps, syntax-highlighted code whose token colors were chosen as a set, brand identity blocks, product imagery presented on a designed background, and documents such as scanned forms or certificates reproduced faithfully. Applying it to a subtree rather than the whole page is usually the right granularity: the article around the chart can follow the user's scheme while the chart itself stays as designed. The weakest case is applying `only light` to an entire site to avoid building a dark theme. That overrides an explicit user preference for the whole experience, and users who need dark rendering for medical or low-vision reasons will simply leave. If a full dark theme is genuinely out of scope, declaring `light` and letting auto-darkening help those users is usually kinder than forbidding it, unless testing shows the transformation breaks the content.
+
+## Forced-colors mode: the override above all overrides
+
+Forced-colors mode is a different mechanism from everything discussed so far, and confusing it with dark mode is a category error. It is an operating-system-level accessibility feature, best known through Windows high contrast themes, in which the user selects a limited palette of system colors and the browser forces web content to use that palette. Author colors for text, backgrounds, borders, links, and controls are replaced with system color values chosen by the user for maximum legibility. A page does not opt into forced colors with `color-scheme`, cannot opt out of it with `only`, and does not get to keep its brand palette. When forced colors are active, the user has the final word, by design.
+
+The browser exposes the mode to authors through the `forced-colors` media query:
+
+```css
+@media (forced-colors: active) {
+  .card {
+    border: 1px solid CanvasText;
+  }
+}
+```
+
+Inside forced-colors mode, the user agent overrides a defined set of properties. Text color becomes `CanvasText`, backgrounds become `Canvas` with background images generally removed, link colors become `LinkText`, button backgrounds and text become `ButtonFace` and `ButtonText`, disabled text becomes `GrayText`, and highlight colors become `Highlight` and `HighlightText`, among others. Box shadows and text shadows are forced to none, because shadow-based depth cues do not survive a two-color palette. Crucially, `light-dark()` does not rescue author colors here: whichever argument the scheme selects is still an author color, and author colors are what the mode replaces. A theme architecture built on semantic tokens adapts gracefully, not because the tokens survive, but because borders, focus indicators, and structure that do not depend on background color alone remain visible when the palette is swapped.
+
+System color keywords are the author's vocabulary for cooperating with the mode. Keywords such as `Canvas`, `CanvasText`, `LinkText`, `VisitedText`, `ActiveText`, `ButtonFace`, `ButtonText`, `ButtonBorder`, `Field`, `FieldText`, `Highlight`, `HighlightText`, `SelectedItem`, `SelectedItemText`, `Mark`, `MarkText`, `GrayText`, and `AccentColor` name roles in the user's palette rather than fixed hues. Used in ordinary styles, they also adapt to light and dark schemes, which makes them useful beyond forced colors. Used inside a `forced-colors: active` block, they let the author repair the specific things the automatic override breaks: giving a card a visible border when its background distinction disappears, restoring a focus outline, or ensuring a custom control still reads as a control. The general principle is to design so that meaning never rides on background color alone; then forced colors mostly work without intervention, and the media query is reserved for targeted repairs.
+
+The one escape hatch is `forced-color-adjust: none`, which exempts an element from the forced palette and keeps its author colors. It exists for cases where the colors themselves are the content and forcing them would destroy information: a color picker swatch that must show the actual color, a data visualization whose series must remain distinguishable, or a palette preview. The specification and browser vendors are explicit that this should be rare and surgical, applied to the smallest element that needs it, ideally paired with a border in a system color so the exempted element remains delineated against the forced background. Using `forced-color-adjust: none` on large regions to preserve a design against the user's chosen palette defeats an accessibility feature the user deliberately enabled, and it should be treated as a defect in review. The hierarchy is intentional: author declarations override user preference only where the author supports a single scheme, `only` overrides automatic darkening, and forced colors override the author.
+
+<Callout title="Forced colors are not dark mode" tone="green">
+Dark mode is a scheme your page supports and the user selects; your colors still apply. Forced-colors mode is a user-selected system palette that replaces your colors entirely. Test both: a theme can be perfect in light and dark and still collapse in forced colors if borders, focus rings, or status indicators depended on background color alone. Reach for system color keywords and the `forced-colors` media query to repair, and reserve `forced-color-adjust: none` for tiny elements whose colors are the content itself.
+</Callout>
+
+## Override architectures: toggles, panels, and embeds
+
+With the mechanisms clear, the practical architectures assemble themselves. The foundation is always the same: declare `color-scheme: light dark` on the root, mirror it in the meta tag, define palette tokens as `light-dark()` pairs, and let components consume tokens. That foundation follows the user's system preference with zero JavaScript and correct native surfaces. Everything else is an override layered on top by changing the declaration in a narrower scope.
+
+A manual theme toggle changes the declaration on the root. The standard pattern maps a data attribute or class to a pinned scheme, treats the absence of the attribute as "follow the system," persists an explicit choice in local storage, and applies it with a small inline script in the document head before first paint so returning visitors never see a flash of the wrong theme:
+
+```html
+<script>
+  const saved = localStorage.getItem('theme');
+  if (saved === 'light' || saved === 'dark') {
+    document.documentElement.dataset.theme = saved;
+  }
+</script>
+```
+
+```css
+:root { color-scheme: light dark; }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+```
+
+Offering a three-way choice of light, dark, and system makes the model honest: an explicit choice pins the scheme, and the system option removes the pin so future operating-system changes are followed. When a toggle overrides the system, remember the surfaces outside the token system: update the `theme-color` meta tag to match the chosen scheme, and if the page embeds scheme-aware widgets or iframes, notify them through whatever channel they expose. The great advantage of this architecture is that the toggle touches exactly one property; there is no second copy of the palette to keep in sync, because the pairs were written once.
+
+Forced panels are the subtree version of the same idea. A dark marketing band inside a light page, a light document viewer inside a dark application, or a code block that is always dark each take a one-line declaration, `color-scheme: dark` or `color-scheme: light`, and every token and native control inside follows. Because custom properties resolve at the point of use, the panel needs no token redefinitions. Two cautions apply. First, images and illustrations do not flip with the scheme; a light-background illustration inside a forced-dark panel needs its own treatment, whether that is a deliberate card background, a scheme-specific asset swapped by a class on the panel, or the newer image form of `light-dark()` behind a feature query. Second, a forced panel should be a deliberate design decision visible to the user, not an accident of a component hard-coding a scheme; components that pin their own scheme prevent the page-level toggle from reaching them, which surprises users who just asked for light everywhere.
+
+## Testing overrides without fooling yourself
+
+Color scheme bugs survive because developers test the state they are in. A reliable routine exercises the matrix deliberately: system light and system dark, each with no manual choice, with a manual light choice, and with a manual dark choice, plus forced colors on top. Browser developer tools make this practical without changing operating-system settings. Chrome DevTools can emulate `prefers-color-scheme` and `forced-colors` from the Rendering panel, Firefox offers similar emulation in its developer tools, and both let you inspect the computed `color-scheme` value of any element to confirm which declaration won. Automated tests can set the emulated media features as well, and screenshot comparisons in both schemes catch the muted-text and border regressions that manual checks miss.
+
+## Common mistakes and how to avoid them
+
+The recurring failures are few enough to list. Forgetting the declaration entirely is the first: dark author colors with light native surfaces, or `light-dark()` stuck on its light argument, because `color-scheme` was never declared. The fix is the root declaration plus the meta tag, treated as part of the theme's foundation rather than an optional extra. The second is expecting the property to supply colors: declaring `color-scheme: dark` and waiting for a dark background that no rule ever painted. The property governs the browser's surfaces and scheme-dependent values; the palette is still yours to write.
+
+Third is mixing mechanisms incoherently: colors switched by a `prefers-color-scheme` media query while a toggle pins `color-scheme`, so toggling flips native controls and `light-dark()` values but not the media-query colors, or the reverse. Choose one source of truth for colors, ideally tokens with `light-dark()` driven by the declaration, and demote the media query to non-color differences. Fourth is reaching for `only` as a site-wide opt-out from dark mode, overriding users who need dark rendering, when a plain `light` declaration with auto-darkening, or an actual dark theme, would serve them better. Fifth is the opposite neglect: shipping data visualizations and brand blocks with no `only` protection, then watching auto-darkening mangle colors that carried meaning.
+
+Sixth is ignoring forced-colors mode until a user reports an unusable page. The repair is usually small, a border here, a system-color focus ring there, provided meaning was never carried by background color alone. Seventh is scattering scheme pins through components, so the page toggle flips most of the interface while a few stubborn panels stay behind. Centralize declarations, review new ones, and search for them when a component will not flip. Each of these mistakes is a layer confusion: acting as if one mechanism controlled rendering that another mechanism actually owned. Naming the layers, preference, declaration, used scheme, native surfaces, auto-darkening, forced colors, is most of the cure.
+
+## Frequently asked questions
+
+### What is the difference between color-scheme: light and color-scheme: only light?
+
+Both render the element in the light scheme regardless of the user's dark preference. The difference is automatic darkening. With plain `light`, a browser that offers an auto-dark feature may still algorithmically darken the page for a dark-preferring user, treating the declaration as "dark not designed yet." With `only light`, the author explicitly forbids that transformation, and the browser must leave the colors as designed. Use `only light` where recoloring would destroy meaning, such as charts, maps, or brand blocks, ideally scoped to that subtree rather than the whole site.
+
+### Why are my scrollbars and form controls still light in dark mode?
+
+Because the used color scheme is still light, which almost always means `color-scheme` was never declared, or was declared as light only. Browser-drawn surfaces follow the used scheme, not your background color. Add `color-scheme: light dark` on the root element and the matching meta tag in the head, and scrollbars, inputs, selects, pickers, and the overscroll canvas will switch with the user's preference. If only one component is affected, check whether it or an ancestor pins `color-scheme: light`.
+
+### Does color-scheme override the user's preference or follow it?
+
+It depends on what you declare. Declaring both schemes, `light dark`, delegates the choice to the user's system or browser preference. Declaring a single scheme pins that scheme for the element and its subtree, overriding the preference, which is how forced panels and manual toggles work. A toggle is best understood as the user giving the site a more specific instruction than the system setting, so the site pins the scheme the user picked there and returns to following the system when they choose the system option.
+
+### How does forced-colors mode interact with color-scheme and light-dark()?
+
+Forced-colors mode sits above both. When it is active, the browser replaces author colors with the user's system palette, so whichever `light-dark()` argument the scheme selects is overridden anyway, and `only` cannot prevent it. Authors cooperate through the `forced-colors` media query and system color keywords such as `CanvasText`, `ButtonFace`, and `Highlight`, repairing borders and focus indicators that depended on background color. The `forced-color-adjust: none` property exempts an element, but it should be reserved for tiny elements whose colors are the content, like color swatches.
+
+### Can I force dark mode on one section of an otherwise light page?
+
+Yes. Set `color-scheme: dark` on that section. Every `light-dark()` value inside it resolves to its dark variant, including design tokens defined on the root, because custom properties resolve in the context of the element using them, and native controls inside the section render dark as well. The reverse works with `color-scheme: light`, and `only light` additionally protects the section from automatic darkening. Remember that images do not flip with the scheme, so illustrations inside a forced panel may need their own treatment.
+
+## Conclusion
+
+CSS color scheme overrides are a layered negotiation over who chooses the palette. The user states a preference, the author declares which schemes are supported with the `color-scheme` property and its meta tag, and the browser resolves a used scheme for every element that drives native surfaces and `light-dark()` values alike. Declaring both schemes follows the user; declaring one pins an override for a toggle or a panel; adding `only` forbids automatic darkening from second-guessing the design; and forced-colors mode, an accessibility feature, overrides author colors altogether with the user's system palette.
+
+Building on this system well is mostly a matter of keeping the layers straight. Declare support early and in both places, pair colors once in semantic tokens, let a toggle change a single property, scope forced panels and `only` protections narrowly and deliberately, and test the full matrix of system preference, manual choice, and forced colors with contrast measured in each state. Done that way, overrides stop being a source of half-dark pages and stubborn components, and become what they were designed to be: precise control over scheme, exercised exactly where the design needs it and nowhere else.
+
+## Free tools to try
+
+- [Color Picker](https://meridianparagon.com/color-picker)
+- [Palette Generator](https://meridianparagon.com/palette-generator)
+- [Gradient Maker](https://meridianparagon.com/gradient-maker)
+- [CSS Minifier](https://meridianparagon.com/css-minifier)
+- [Code Beautifier](https://meridianparagon.com/code-beautifier)

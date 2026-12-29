@@ -1,0 +1,290 @@
+import { Callout } from '@/components/Callout';
+
+## The wiring problem every large program eventually has
+
+Every sizable program contains a quiet layer of wiring. A function that sorts values needs to know how to compare them. A function that renders a report needs to know how to format dates, numbers, and currencies. A database layer needs an encoder for each record type, a JSON library needs a decoder for each message, and a test framework needs a way to print values when an assertion fails. None of this wiring is the interesting part of the program, yet all of it has to be correct, consistent, and available exactly where it is needed. Pass every dependency explicitly and function signatures swell until the actual inputs are buried. Hide the dependencies in global state and the program becomes impossible to reason about, because any call might secretly depend on whatever was installed last. Reach for inheritance and the behavior gets welded to the class hierarchy, so a type can only ever behave one way, even when two parts of the program legitimately need two different orderings, two different formats, or two different encodings for the very same data.
+
+Scala 3 answers this wiring problem with a single, carefully designed mechanism: given instances. A given instance is a value that the compiler can find and supply automatically when a piece of code asks for it by type. The programmer declares, once, that a particular value is the canonical way to compare invoices, encode users, or format money. Later, any function that declares it needs that capability receives it without the caller having to thread it through by hand. The mechanism is type-directed, which means the search is driven by the type being requested rather than by a variable name. It is scoped, which means different parts of a program can legitimately see different instances. And it is resolved entirely at compile time, which means there is no runtime registry, no reflection, and no surprise about which instance was chosen: if the compiler cannot find exactly one suitable candidate, the program does not compile, and the error tells you what it was looking for.
+
+This article explains how Scala given instances work in depth. We will start with the type class pattern they exist to support, then look at the syntax for defining givens, requesting them with `using` clauses, and summoning them explicitly. We will examine how the compiler searches for candidates, how it ranks competing candidates, and why ambiguity is an error rather than a coin flip. We will cover derived instances, conditional instances that build bigger capabilities from smaller ones, context bounds, extension methods, and the relationship between givens and the older Scala 2 implicit system they replaced. Along the way we will compare the design with Haskell type classes, Rust traits, and dependency injection frameworks, and we will finish with the pitfalls, performance characteristics, and design habits that separate clean given-based code from a mysterious soup of automatic behavior.
+
+![Illustration of diverse geometric type blocks automatically connecting through glowing threads to a central mechanism that finds the matching adapter piece for each shape](/images/how-scala-given-instances-work.jpg)
+
+## First, the pattern: type classes
+
+To understand givens, it helps to understand the pattern they serve. A type class is a description of a capability that many unrelated types can provide, defined separately from the types themselves. In Scala, a type class is usually a trait with a type parameter. Consider a capability for turning a value into a human-readable string for display in logs and reports:
+
+```scala
+trait Show[A]:
+  def show(a: A): String
+```
+
+This trait says nothing about which types can be shown. It only names the operation. An instance of the type class for a particular type is a value implementing the trait for that type:
+
+```scala
+case class Invoice(id: String, totalCents: Long)
+
+given Show[Invoice] with
+  def show(a: Invoice): String =
+    s"Invoice ${a.id} total ${a.totalCents / 100.0}"
+```
+
+Notice what did not happen here. The `Invoice` class was not modified. It does not extend `Show`, it does not know that logging exists, and it could have been defined in a library whose authors never imagined your report format. The capability lives outside the data type, in a separate value. That separation is the whole point of a type class, and it buys three things that inheritance cannot. First, you can add capabilities to types you do not own, including types from the standard library and third-party libraries. Second, you can provide more than one capability of the same kind for the same type in different scopes, such as a terse ordering for sorting and a locale-aware ordering for display. Third, capabilities can be composed: an instance for a list can be built from an instance for its elements, so new combinations work automatically once the pieces exist.
+
+The remaining question is plumbing. If `Show[Invoice]` is just a value sitting somewhere, every function that wants to display an invoice must somehow receive that value. Passing it explicitly everywhere is honest but exhausting, and it pollutes every signature between the place where the instance is defined and the place where it is finally used. Given instances are Scala's answer to that plumbing question. The `given` keyword marks the value as available for automatic supply, and a `using` clause marks the place that needs it. The compiler connects the two.
+
+<Callout title="The one-sentence version" tone="green">
+A given instance is a value the compiler can find by type and pass automatically to code that asks for it with a using clause, which is how Scala implements type classes without threading every capability through every function signature by hand.
+</Callout>
+
+## Defining a given instance
+
+Scala 3 gives you several ways to define a given, and choosing among them is mostly a matter of readability. The most explicit form names the instance and states its type:
+
+```scala
+given invoiceShow: Show[Invoice] with
+  def show(a: Invoice): String =
+    s"Invoice ${a.id} total ${a.totalCents / 100.0}"
+```
+
+The name `invoiceShow` is a real definition name. You can refer to it directly, pass it explicitly, or import it by name. Naming instances is good practice in libraries, because a name gives users something to point at when they want to select, override, or debug an instance. The anonymous form omits the name and lets the compiler synthesize one from the type:
+
+```scala
+given Show[Invoice] with
+  def show(a: Invoice): String =
+    s"Invoice ${a.id} total ${a.totalCents / 100.0}"
+```
+
+Anonymous givens are common in application code and in small scopes, where the instance is local and nobody will ever refer to it by name. There is also a compact form for instances that are simply an existing value or a short expression, using an equals sign instead of a `with` block:
+
+```scala
+given intOrdering: Ordering[Int] = Ordering.Int
+given defaultLocale: java.util.Locale = java.util.Locale.US
+```
+
+And because a trait with a single abstract method can be implemented by a lambda, simple type classes often get one-line instances:
+
+```scala
+given Show[Int] = (a: Int) => a.toString
+```
+
+All of these forms produce the same thing underneath: a value, marked as eligible for type-directed search, with a type that the search can match against. What differs is only how much ceremony the definition carries. A useful rule of thumb is to name instances that live at the top level of a library or companion object, because other people will need to talk about them, and to allow anonymous instances for local, temporary, or obviously unique definitions inside a method or a small object.
+
+## Asking for an instance: using clauses
+
+The receiving end of the mechanism is the `using` clause, which is a parameter list whose arguments the compiler fills in by searching for givens of the requested types. A function that needs to display values declares that need like this:
+
+```scala
+def logAll[A](values: List[A])(using show: Show[A]): Unit =
+  values.foreach(v => println(show.show(v)))
+```
+
+When you call `logAll(invoices)`, you supply only the list. The compiler sees that the method also needs a `Show[Invoice]`, searches the current scope for a given of that type, and inserts it as the second argument. The call site stays clean, but the dependency is not hidden: it is written in the signature, checked by the type system, and visible to anyone reading the code. This is the crucial difference from global state or a service locator. The function honestly advertises what it needs; the compiler merely saves the caller from repeating the obvious.
+
+Inside the function, the instance is an ordinary value named `show`, and you can call its methods directly. When the name does not matter because you only need the capability to pass along or to summon, you can leave the parameter anonymous:
+
+```scala
+def logAll[A](values: List[A])(using Show[A]): Unit =
+  values.foreach(v => println(summon[Show[A]].show(v)))
+```
+
+The `summon` function retrieves the given instance for a type from the current scope. It is the explicit escape hatch: anywhere a given is in scope, `summon[T]` produces it as a value you can store, pass, or inspect. Library authors use `summon` constantly, and application programmers use it when debugging, because printing or inspecting the summoned instance is the fastest way to confirm which candidate the compiler actually selected.
+
+Using clauses can request several instances at once, and a method can have a mixture of ordinary and using parameter lists. There is also a shorthand called a context bound, which expresses the very common case of a type parameter that must come with a type class instance:
+
+```scala
+def logAll[A: Show](values: List[A]): Unit =
+  values.foreach(v => println(summon[Show[A]].show(v)))
+```
+
+The `[A: Show]` notation desugars to an anonymous using parameter of type `Show[A]`. Context bounds read beautifully in signatures with several constraints, such as a function requiring both an ordering and a display capability, and they are the form most Scala programmers reach for first. The trade-off is that the instance has no name inside the body, so you either summon it or rely on extension methods, which we will look at shortly.
+
+<Callout title="Dependencies you can see" tone="blue">
+A using clause is not hidden global state. The dependency is declared in the signature, checked at compile time, and satisfied from a scope you can inspect. The compiler removes the repetition, not the honesty.
+</Callout>
+
+## How the compiler searches for a candidate
+
+The search algorithm is where given instances earn their reputation for being both magical and predictable, so it is worth understanding precisely. When the compiler needs a given of some type, it considers candidates from two broad sources, in order. The first source is the lexical scope: givens defined in enclosing blocks, classes, and objects, givens brought in by imports, and using parameters of enclosing methods, which are themselves available to satisfy nested requests. The second source is the companion objects associated with the requested type: the companion of the type class, the companions of the type arguments, and related companions reached through inheritance. This second source is what makes the system feel automatic. If you define `Show[Invoice]` inside the companion object of `Invoice` or of `Show`, then any code anywhere that needs to show an invoice finds it without importing anything, because the compiler always looks in the companions of the types involved.
+
+That design has a deep consequence for library design. The companion object is the canonical home for the default instance of a type, the one that should be found without any import or configuration. Putting an instance in a companion is a statement that this is the natural, unsurprising behavior for the type. Conversely, an instance that represents a choice, a locale-specific format, a stricter validation policy, a different ordering, should live somewhere else and be imported explicitly by the code that wants that choice, so that selecting it is a visible decision rather than an accident of what happened to be on the classpath.
+
+Within the candidate set, the compiler ranks candidates by specificity. A candidate whose type matches the request more precisely wins over a more general one. A candidate defined in an inner scope wins over one from an outer scope. A candidate that is a subtype of another candidate's type is preferred. The intuition is that the most specific, most local definition should prevail, mirroring how ordinary name resolution favors inner declarations over outer ones. If, after all ranking, two candidates remain equally good, the compiler reports an ambiguity error instead of guessing. That refusal to guess is a feature. Silent arbitrary choice between two orderings or two encoders would produce programs whose behavior depends on compiler internals, and Scala's designers chose a loud compile error over a quiet wrong answer every time.
+
+## Conditional instances: building capabilities from capabilities
+
+The most powerful givens are the ones that are themselves parameterized by other givens. A conditional instance says: if you can show an element, then you can show a list of elements. In Scala, that is a given definition with its own using clause:
+
+```scala
+given listShow[A](using elemShow: Show[A]): Show[List[A]] with
+  def show(a: List[A]): String =
+    a.map(elemShow.show).mkString("[", ", ", "]")
+```
+
+When the compiler needs a `Show[List[Invoice]]`, it finds this definition, notices that it requires a `Show[Invoice]`, and recursively searches for that. The recursion terminates when it reaches concrete instances, or fails with an error describing the missing piece. This recursive construction is how type class libraries scale. You define instances for the leaves of your data, integers, strings, your own case classes, and the combinators for lists, options, maps, tuples, and either-like structures assemble themselves for any nesting depth. A `Show` for a map from strings to lists of optional invoices sounds exotic, but if each combinator exists, the compiler builds it on demand from parts you already trust.
+
+## Derived instances and automatic derivation
+
+Writing a `Show`, an encoder, or an ordering for every case class by hand is exactly the boilerplate the title of this article promises to remove. Scala 3 therefore supports derivation: a type class can provide a `derived` method, and a data type can ask for an instance to be generated from its structure. The mechanism rests on the `Mirror` type class, which the compiler generates for case classes, enums, and sealed hierarchies, describing their fields, labels, and alternatives in a form that library code can consume at compile time.
+
+```scala
+case class Customer(name: String, age: Int) derives Show
+```
+
+With that single `derives` clause, the compiler asks the `Show` type class to derive an instance for `Customer`, using the mirror to walk the fields and summoning a `Show` for each field type. If every field can be shown, the derived instance shows the whole record, typically with field names. If some field cannot be shown, compilation fails at the point of derivation with a clear cause. The same machinery powers JSON codecs, database mappings, equality, ordering, and pretty-printing across the Scala ecosystem. Libraries define derivation once, in terms of mirrors, and every user data type gets instances for free.
+
+Derivation changes the economics of type classes. In older Scala, automatic derivation relied on macro libraries and implicit search tricks that were powerful but fragile, with notoriously difficult error messages. Built-in mirrors make derivation a language feature with predictable behavior. It also clarifies responsibility: the data type author opts in with `derives`, the type class author supplies the derivation logic, and the compiler checks that the pieces fit. Nobody's instance appears by accident, yet nobody writes field-by-field boilerplate either. When you need custom behavior for one field, you can still write the instance by hand or provide a local given for that field type during derivation, and the rest of the structure continues to be derived around your customization.
+
+## Extension methods: making instances feel like methods
+
+A type class instance by itself forces an awkward call style. Writing `summon[Show[Invoice]].show(invoice)` everywhere would bury the intent. Scala pairs givens with extension methods, which let you attach new methods to a type from outside its definition, typically driven by a given instance:
+
+```scala
+extension [A](a: A)(using show: Show[A])
+  def display: String = show.show(a)
+```
+
+Now any value whose type has a `Show` instance gains a `.display` method, so `invoice.display` works even though `Invoice` never declared such a method and `Show` is a separate trait. This is how much of the Scala standard library feels: operations appear on types as if they were members, while actually being supplied by instances and extensions defined elsewhere. The combination is sometimes called the type class pattern in full: a trait naming the capability, given instances providing it per type, using clauses requesting it, and extension methods presenting it ergonomically.
+
+Extension methods also serve purposes beyond type classes. They are the general mechanism for adding operations to types you do not own, replacing the older implicit class trick from Scala 2 with syntax that states its intent directly. Because extensions are resolved by scope and imports like everything else, two libraries can offer differently named extensions for the same type without colliding, and a programmer who does not import an extension simply does not see the method. The discipline is the same as with givens: capability follows scope, and scope is something the programmer controls.
+
+## Imports, scope, and choosing between alternatives
+
+Because an instance is a choice, Scala makes importing givens a deliberate, visible act. Ordinary imports bring in names. To bring in givens, you write a given import:
+
+```scala
+import com.example.formats.given
+import com.example.orderings.{given Ordering[Invoice]}
+```
+
+The first form imports all givens from an object or package. The second imports only givens of a specified type, which is the precise tool for selecting one alternative among several. This separation matters because givens affect how code compiles and behaves without appearing at call sites. If a wildcard import could silently introduce a new ordering that changed sorting behavior across a file, refactoring imports would become dangerous. By requiring the word `given` in the import, Scala ensures that anyone reading the top of a file can see exactly which automatic behaviors are in play.
+
+Local givens provide the finest-grained control. Defining a given inside a method makes it available to everything nested in that method, shadowing outer instances for the same type:
+
+```scala
+def report(invoices: List[Invoice]): Unit =
+  given Show[Invoice] = inv => s"#${inv.id}"
+  logAll(invoices)
+```
+
+Here `logAll` receives the local, terse instance rather than the canonical one, because inner scope wins. This is the mechanism for one-off variations: a test that needs deterministic formatting, a report that needs a different locale, a migration script that needs a legacy encoding. The variation is explicit, bounded, and impossible to leak into unrelated code, because when the method returns, the local given ceases to exist. Compared with flipping a global flag or mutating a registry, scoped givens are almost boring, and boring is exactly what you want from a mechanism that changes behavior invisibly at call sites.
+
+## What givens replace: the Scala 2 implicit story
+
+Scala 2 had a single keyword, `implicit`, that did at least four different jobs: implicit parameters, implicit conversions, implicit classes for extension methods, and implicit values that served as type class instances. The economy of one keyword came at a high price. Implicit conversions could fire in surprising places, changing the meaning of code that looked straightforward. Error messages spoke about implicits without distinguishing which role had failed. And because conversions and instances shared a mechanism, reasoning about what the compiler might insert at any point required holding the whole system in your head.
+
+Scala 3 split the jobs apart. Given instances and using clauses handle type-directed supply of values. Extension methods handle adding operations to types. Conversions became a specific type class, `Conversion`, that must be defined as a given and is only applied in controlled circumstances, with an explicit import required to enable implicit conversion behavior at all. The result is that each mechanism has syntax that says what it does. A reader who sees `given` knows a value is available for automatic supply. A reader who sees `using` knows a value will be supplied. A reader who sees `extension` knows methods are being added. Nothing fires silently under a generic label.
+
+## How givens compare with other languages
+
+It is instructive to place givens beside the corresponding mechanisms in other languages, because the design choices become clearer in contrast. Haskell invented the modern type class, and its instances are global and unique: for a given type class and type, there is exactly one instance in the whole program, enforced by the compiler, with orphan instance warnings discouraging instances defined away from both the class and the type. That uniqueness makes Haskell code highly predictable, since behavior never depends on scope, but it also means two different orderings for the same type require wrapper types. Scala deliberately chose scoped instances instead, accepting that behavior can vary by scope in exchange for not needing wrappers for every variation. The ambiguity error and the explicit import syntax are the safety equipment that makes the scoped choice workable.
+
+Rust traits occupy a middle position. Trait implementations are global like Haskell's, with orphan rules preventing downstream crates from implementing foreign traits for foreign types, but Rust passes trait bounds through generics and resolves methods through the trait definition. Rust programmers get coherence guarantees that Scala does not attempt, while Scala programmers get local instances and context-dependent behavior that Rust forbids. Neither is simply better; they optimize for different ecosystems. Rust's rules suit a systems language where separate compilation and predictable linking matter enormously. Scala's rules suit a language with a long tradition of embedded domain-specific languages, configuration by scope, and libraries that customize behavior per application.
+
+| Mechanism | When resolved | Scope of choice | Failure mode |
+| --- | --- | --- | --- |
+| Scala given instances | Compile time | Lexical scope plus companion objects | Compile error naming the missing or ambiguous type |
+| Haskell type classes | Compile time | Global, one instance per type | Compile error, orphan warnings |
+| Rust traits | Compile time | Global, with orphan rules | Compile error, coherence violations |
+| Dependency injection container | Program startup | Runtime configuration | Startup failure or missing binding at runtime |
+| Global registry or service locator | Runtime, at each lookup | Whole program, mutable | Runtime exception or silently wrong implementation |
+
+## A worked example: encoding, ordering, and reporting
+
+Let us assemble the pieces into a small but realistic example. Suppose an invoicing service needs three capabilities for its core type: a way to display an invoice, a way to order invoices, and a way to encode an invoice as a row of text fields for export. Each capability is a type class, each instance lives in the invoice companion object as the canonical default, and the reporting code simply declares what it needs.
+
+```scala
+trait Encode[A]:
+  def encode(a: A): List[String]
+
+object Invoice:
+  given Show[Invoice] with
+    def show(a: Invoice): String =
+      s"Invoice ${a.id} total ${a.totalCents / 100.0}"
+
+  given Ordering[Invoice] =
+    Ordering.by[Invoice, Long](_.totalCents)
+
+  given Encode[Invoice] with
+    def encode(a: Invoice): List[String] =
+      List(a.id, a.totalCents.toString)
+```
+
+Now the report function can sort, display, and export without knowing anything about invoices beyond the capabilities it requested:
+
+```scala
+def report[A](rows: List[A])(using Ordering[A], Show[A], Encode[A]): Unit =
+  rows.sorted.foreach { row =>
+    println(summon[Show[A]].show(row))
+    println(summon[Encode[A]].encode(row).mkString(","))
+  }
+```
+
+Calling `report(invoices)` triggers three searches. Each finds its instance in the `Invoice` companion object, because `Invoice` is the type argument in every requested type. No imports are needed, no arguments are threaded, and yet if someone deletes the `Encode` instance, compilation fails immediately at the call site with an error naming the missing capability. That combination, effortless when correct and loud when broken, is the daily experience givens are designed to produce.
+
+Now suppose the finance team wants a special report ordered by invoice identifier rather than by total, with a terse display. Nothing about the canonical instances changes. The special report defines local givens that shadow the defaults for its scope only:
+
+```scala
+def auditReport(invoices: List[Invoice]): Unit =
+  given Ordering[Invoice] = Ordering.by[Invoice, String](_.id)
+  given Show[Invoice] = inv => inv.id
+  report(invoices)
+```
+
+Inside `auditReport`, the searches for ordering and display find the local instances first, while the search for encoding still falls through to the companion. The variation is three lines, scoped to one method, and visible to anyone reading the code. Compare that with the alternatives: a boolean flag threaded through `report`, a global setting flipped before the call and flipped back after, or a subclass of invoice with different behavior. The given-based version is shorter than all of them and safer than most, because the scope boundary does the cleanup automatically.
+
+## Designing type classes that age well
+
+The mechanism is only as good as the type classes it serves, and a few design habits consistently separate durable type classes from regrettable ones. The first habit is to keep each type class focused on one capability with a small surface. A trait that bundles display, encoding, ordering, and validation into a single mega-interface forces every instance author to implement everything and prevents the scoped variation that makes givens valuable. Small, single-purpose type classes compose; large ones merely accumulate obligations. The standard library's separation of ordering, equality, and numeric operations into distinct type classes is the model to imitate.
+
+Finally, resist the temptation to make everything a given. Givens are for capabilities that are canonical for a type, stable across a scope, and needed in many places. A value that changes per request, per user, or per transaction is ordinary data and should travel as an ordinary parameter, where its variability is visible. A configuration object that the whole program shares might be a given at the application boundary, but the individual settings inside it are usually better read explicitly. The test is simple: if a reader would be surprised to learn that a call depended on this value, it should not be a given. If a reader would be annoyed to see it passed explicitly for the fiftieth time, it probably should be.
+
+## Pitfalls and how to debug them
+
+The most common pitfall is the missing instance error that seems impossible because you are sure you defined the instance. The usual causes are mundane: the instance is defined in an object that was never imported, it is defined for a slightly different type than the one requested, or it is conditional on another instance that is itself missing, so the error names the outer type while the real gap is inside. The fix is to read the error literally, check the exact type being requested, and confirm that the instance is either in a companion of an involved type or imported with a given import. When the search is genuinely confusing, the compiler can print its reasoning, and summoning the type in a small test snippet isolates the search from the rest of the program.
+
+Ambiguity errors are the second classic. Two candidates are equally specific, and the compiler refuses to choose. This typically happens when two imported objects both provide an instance for the same type, or when a local given and an imported given collide without a specificity difference. The remedy is to make a decision and encode it: import selectively, remove one import, define a local given that wins by being innermost, or pass the instance explicitly. What you should not do is hunt for a compiler flag to make ambiguity go away, because the ambiguity is information. It is telling you that the program, as scoped, does not have a single clear answer to the question of how this type behaves, and that is a design fact worth surfacing rather than suppressing.
+
+A subtler pitfall is the instance that is found but is not the one you expected, usually because a companion instance quietly satisfies a search you intended a local instance to satisfy, or because a more specific conditional instance beats the concrete one you had in mind. The debugging tool here is `summon` combined with inspection: summon the type in the scope in question, print the instance or its class, and confirm it is the value you intended. Naming instances well pays off in exactly this moment, because a named instance tells you its origin, while an anonymous one leaves you guessing. In libraries, named instances are not vanity; they are diagnostics.
+
+<Callout title="When in doubt, summon and look" tone="green">
+Most given confusion dissolves when you summon the requested type in the exact scope that is failing and inspect what the compiler found, or read the search trace when it found nothing. The mechanism is deterministic; making its decision visible is usually enough to fix the scope.
+</Callout>
+
+## Frequently asked questions
+
+### What is the difference between a given instance and an ordinary value?
+
+An ordinary value is used where you refer to it by name. A given instance is additionally eligible for type-directed search, so the compiler can supply it automatically to a using clause that asks for its type. Underneath, both are just values; the given keyword is a marker that says this value is the canonical representative of its type within its scope and may be passed without being named at the call site.
+
+### Why does the compiler sometimes refuse to choose between two instances?
+
+Because ambiguity means the scope does not determine a single behavior for the type, and silently picking one would make program behavior depend on compiler internals. Scala ranks candidates by specificity and locality, and when two remain tied, it reports an error so that you can resolve the choice explicitly by importing selectively, defining a local instance, or passing the instance by hand.
+
+### Do given instances slow down my program at runtime?
+
+No. Resolution happens entirely at compile time, and the generated code passes the chosen instance as an ordinary argument, exactly as if you had passed it explicitly. There is no runtime registry, reflection, or search. The only costs are the ordinary ones of interface method calls and occasional small allocations for conditional instances, both of which are negligible in typical code.
+
+### How is this different from dependency injection frameworks?
+
+Dependency injection frameworks wire objects together at program startup using containers, annotations, and reflection, and missing bindings fail at runtime. Given instances are resolved by the compiler using types and scope, so missing or ambiguous wiring is a compile error. Givens also express capabilities of types, such as ordering or encoding, rather than services, although the two approaches can be combined by turning runtime configuration into local givens at the program boundary.
+
+### When should I pass an instance explicitly instead of relying on search?
+
+Pass explicitly when the choice is the point of the code: when a test needs a special instance, when two alternatives are both legitimately in scope and you want the call site to show which one is used, or when debugging a surprising resolution. Explicit passing is always available for a using parameter, and using it occasionally keeps the automatic mechanism honest rather than mysterious.
+
+## Conclusion
+
+Scala given instances are a disciplined answer to a universal problem: programs need capabilities wired to types, and that wiring should be neither repeated at every call site nor hidden in global state. By marking canonical values as givens, requesting them with using clauses, searching lexical scope and companion objects in a predictable order, and refusing to guess when the answer is ambiguous, Scala turns type classes from a pattern you simulate into a mechanism the language supports directly. Conditional instances let capabilities compose, derivation removes the field-by-field boilerplate, extension methods make the result feel like native methods, and the whole apparatus compiles down to ordinary argument passing with no runtime tax.
+
+The design rewards the same habits that good libraries have always required: small focused type classes, one canonical instance in the companion, alternatives behind explicit imports, and restraint about what deserves to be automatic. Readers who want to keep exploring how thoughtful tooling removes boilerplate from everyday development will find that spirit throughout the work of Ayman AL Aziz and the free utilities gathered under MeridianParagon, where the goal is the same as the one behind givens themselves: state your intent once, clearly, and let the machinery handle the repetition.
+
+## Free tools to try
+
+These free tools pair nicely with the programming ideas in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy source code into a clean, readable layout.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON data into typed code structures for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — clean up and reformat SQL queries for readability.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes of text quickly in your browser.

@@ -1,0 +1,178 @@
+import { Callout } from '@/components/Callout';
+
+## How ReAct Prompting Works: Reasoning and Acting in One Loop
+
+A language model that only thinks can reason itself into a confident wrong answer. A language model that only acts can call tools blindly, without a plan, and drown in whatever the tools return. ReAct prompting is the technique that refuses to choose between the two. It interleaves reasoning and acting in a single loop: the model thinks out loud about what to do next, takes an action in the world — a search, a calculation, a database lookup, a code execution — observes what comes back, and then thinks again in light of that observation. Thought, action, observation, thought, action, observation, until the task is done and the model produces a final answer grounded in everything it actually saw along the way.
+
+The name is a contraction of Reasoning and Acting, and it comes from a 2022 research paper by Shunyu Yao and colleagues that showed something deceptively simple: when a large language model is prompted to alternate between verbal reasoning traces and task-specific actions, it solves problems that neither pure reasoning nor pure acting can solve reliably. On question-answering benchmarks that require looking facts up, ReAct reduced hallucination compared with chain-of-thought alone, because the model could check itself against retrieved evidence instead of inventing from memory. On interactive tasks like navigating a simulated household or a web shopping environment, ReAct dramatically outperformed methods that acted without reasoning, because the reasoning trace let the model plan, track subgoals, notice when it was stuck, and change strategy. Almost every modern AI agent framework — the research assistants, coding agents, and tool-using chatbots people now use daily — is built on this loop, whether or not it uses the name. This article explains how ReAct prompting works in depth: the anatomy of the loop, why the interleaving matters so much, how it differs from its neighboring techniques, how production systems implement it, where it fails, and how to design ReAct agents that are reliable rather than merely busy.
+
+![Illustration of a glowing circular ReAct loop with three nodes for reasoning, tool action, and observation connected by arrows around a central AI agent](/images/how-react-prompting-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+ReAct prompting makes a language model alternate between thinking in words, taking a concrete action such as a search or tool call, and reading the observation that comes back, repeating the loop until it can answer from evidence rather than from memory alone.
+</Callout>
+
+## The problem ReAct was built to solve
+
+To understand why ReAct matters, start with the two failure modes it sits between. The first is reasoning without contact with the world. Chain-of-thought prompting taught models to break a problem into steps and work through them in language, which produced large gains on arithmetic, logic, and commonsense reasoning. But a reasoning trace generated entirely from the model's parameters has no way to correct a false premise. If the model misremembers a date, a name, or a statistic, every subsequent step of otherwise flawless logic builds on the error, and the final answer arrives with the same fluent confidence as a correct one. Researchers call this hallucination, but the deeper issue is isolation: the model is thinking in a sealed room. For questions whose answers live outside the model — in documents, databases, live systems, or the current state of a codebase — sealed-room reasoning is structurally incapable of being reliable, no matter how carefully it thinks.
+
+The second failure mode is acting without reasoning. Early attempts to connect language models to tools often treated the model as a policy that maps a situation directly to a next action: given this page, click this link; given this question, issue this query. That works for short, stereotyped tasks, but it collapses on anything that requires planning over many steps. Without an explicit reasoning trace, the model has nowhere to record what it is trying to achieve, which subgoals are complete, what it has already tried, or why an observation matters. It cannot easily recover from a surprising result, because surprise requires an expectation, and expectations live in reasoning. It also cannot explain itself, which makes debugging a long action sequence an exercise in guesswork. Human problem-solving does not work this way. People talk themselves through tasks — planning, checking, revising — while they act, and the talking is part of how the acting stays coherent.
+
+ReAct's insight is that these two capabilities strengthen each other when they are interleaved at a fine grain, rather than merely combined in sequence. Reasoning guides which action to take next and interprets the result; acting grounds reasoning in fresh evidence and gives it something real to reason about. The original paper drew the analogy explicitly to human cognition: inner speech that plans and monitors, coupled with actions that change or probe the environment. The result is a system that can both think and check, and — just as important — a transcript in which the thinking and checking are visible, step by step, to anyone who wants to audit how an answer was reached.
+
+## Anatomy of the ReAct loop
+
+A ReAct system has four moving parts: the prompt that defines the loop, the model's generated thoughts and actions, the environment or tools that execute actions, and the observations fed back into the context. Understanding each part, and how they fit together, is most of what it takes to build or evaluate one.
+
+The prompt comes first. In the original formulation, the model is given a task description and a small number of worked examples — few-shot demonstrations — showing the exact rhythm expected: a Thought line, an Action line naming a tool and its argument, then an Observation line containing what the environment returned, repeated until a final answer action. The examples do heavy lifting. They teach the model the format, the granularity of thoughts (short, purposeful, one decision at a time), which actions exist, and what a finished trajectory looks like. Modern systems often replace free-form text with structured function calling, where the model emits a machine-readable tool request instead of a line of prose, but the underlying contract is the same: the model must externalize a decision, the system executes it, and the result returns as new context.
+
+The thought is the model's reasoning at one step, and its role is more specific than general chain-of-thought. A good ReAct thought does one of a few jobs: it decomposes the task into subgoals, it decides what information is missing and which action would get it, it interprets the previous observation, it notices a contradiction or a dead end and proposes a recovery, or it judges that enough evidence has been gathered to answer. Thoughts are the working memory of the agent. Because each thought is written into the context, later steps can refer back to earlier plans and findings, which is how the agent maintains coherence over a long trajectory without any separate memory module. The transcript is the memory.
+
+The action is where the model touches the world. In the original paper the action space was deliberately small — search for a term, look up a term within a page, or finish with an answer — but in modern deployments actions include web search, document retrieval, SQL queries, code execution, API calls, file operations, calculator use, and calls to other models. Two properties matter. Actions must be executable by the surrounding system, which means they need a defined format and validated arguments; a model that invents a tool that does not exist, or passes malformed arguments, produces an error observation rather than progress. And actions have consequences and costs: they take time, consume budget, and in some systems change state in the world, which is why the reasoning step before an action is not decoration. It is the last cheap moment to decide whether the action is worth taking.
+
+The observation is the environment's reply, appended to the context verbatim or in summarized form: search results, a document excerpt, a query result, an error message, a test outcome. Observations are the grounding mechanism. They are also, importantly, untrusted input. A retrieved web page can contain text that tries to instruct the model, and a tool result can be wrong, stale, or misleading. Mature ReAct systems treat observations as evidence to be weighed, not commands to be obeyed, and the thought step is where that weighing happens explicitly: does this result answer the question, does it conflict with what was found earlier, is another source needed?
+
+The loop repeats until a stopping condition fires. Ideally the model itself decides it has enough evidence and emits a final answer, ideally with citations to the observations it relied on. In practice every production system also imposes external limits: a maximum number of steps, a token or cost budget, a time limit, and loop detection that notices when the agent is repeating the same action with the same arguments and getting nowhere. The stopping rule matters more than it might seem. An agent that stops too early answers from insufficient evidence; an agent that never stops burns money and eventually degrades as its context fills with marginal observations.
+
+## A worked example, step by step
+
+Consider a question that sealed-room reasoning handles badly: asking which of two companies reported higher revenue growth in a specific recent quarter, and by how much. A model answering from memory will produce numbers, but they will be a blend of training data, approximation, and invention. A ReAct agent proceeds differently. Its first thought decomposes the task: it needs each company's reported revenue for the quarter and the same quarter a year earlier, then a growth calculation for each, then a comparison. Its first action searches for the first company's quarterly results. The observation returns a set of results, one of which is the official earnings release. The next thought notes the relevant figures and the source, then acts again to fetch the second company's release. With both sets of numbers observed, a thought observes that the calculation should not be done mentally, and the agent calls a calculator tool twice. A final thought compares the two growth rates, checks that both used the same definition and period, and the agent finishes with an answer that cites the two releases and shows the arithmetic.
+
+```text
+Question: Which company grew revenue faster last quarter, and by how much?
+
+Thought: I need both companies' revenue for the quarter and the
+         same quarter last year, then compute growth for each.
+Action: search("Company A quarterly results revenue")
+Observation: Earnings release: revenue 4.21B, up from 3.87B a year ago.
+
+Thought: Company A figures found in its official release.
+         Now I need the same for Company B.
+Action: search("Company B quarterly results revenue")
+Observation: Earnings release: revenue 2.94B, up from 2.61B a year ago.
+
+Thought: Both periods match. Compute growth with the calculator
+         rather than estimating.
+Action: calculate("(4.21 - 3.87) / 3.87")
+Observation: 0.0879
+Action: calculate("(2.94 - 2.61) / 2.61")
+Observation: 0.1264
+
+Thought: Company B grew about 12.6 percent, Company A about
+         8.8 percent. I have sourced figures for both. Answer now.
+Action: finish("Company B grew faster, roughly 12.6 percent
+         versus 8.8 percent, a gap of about 3.8 points.")
+```
+
+Notice what the loop bought. Every factual claim traces to an observation. The arithmetic was delegated to a tool that does not make arithmetic slips. The reasoning trace shows why each action was taken, so a reviewer can spot a wrong source or a mismatched period immediately. And if the first search had returned nothing useful, the next thought could reformulate the query — the recovery behavior that pure acting lacks and pure reasoning cannot perform, because there is nothing to recover from inside a sealed room.
+
+The same skeleton scales to far more complex work. A coding agent thinks about which files are relevant, searches the codebase, observes the results, reads a file, forms a hypothesis about a bug, runs a test, observes the failure, revises the hypothesis, edits code, and runs the test again. A research agent decomposes a question, searches from several angles, reads sources, notices gaps, searches again, and synthesizes with citations. In each case the visible structure is identical: short bursts of reasoning that choose and interpret actions, with the environment supplying ground truth at every step.
+
+<Callout title="The transcript is the working memory" tone="blue">
+In a ReAct agent, the written sequence of thoughts, actions, and observations is not just a log for humans. It is the agent's memory, plan, and evidence base all at once, which is why the quality and clarity of each thought directly determine how coherent the whole trajectory stays.
+</Callout>
+
+## Why interleaving beats doing one, then the other
+
+It is tempting to ask why the alternation needs to be so fine-grained. Why not reason fully first, then act, or gather everything first and reason at the end? Both of those designs exist, and both are weaker for instructive reasons. Reasoning fully in advance — writing a complete plan before touching the world — fails because plans made in ignorance of the evidence are brittle. The first search result often reframes the problem: the term means something different than expected, the data is organized differently, the obvious source does not exist. A rigid plan either plows ahead wrongly or needs a replanning mechanism, which is just the ReAct loop wearing a different hat. Gathering everything first and reasoning afterward fails for the opposite reason: without reasoning to guide collection, the system does not know what to gather. It over-fetches irrelevant material, under-fetches the decisive detail, and presents the final reasoning step with a pile of undigested context in which the important observation is buried.
+
+Fine-grained interleaving solves both problems by making each step conditional on everything learned so far. The next action is chosen with full knowledge of previous observations, and each observation is interpreted immediately, while the question it was meant to answer is still explicit in the preceding thought. This is also what makes error recovery natural rather than exceptional. A failed search, an empty result, a tool error, a contradiction between sources — each becomes an observation that the next thought can react to: reformulate, try a different tool, seek a second source, or revise the plan. In the original experiments, this recovery behavior was a large part of ReAct's advantage on interactive tasks, where a single wrong move without a mechanism to notice and correct it would end the episode.
+
+There is a subtler benefit as well: the reasoning trace disciplines the action space. Because the model must say, in words, what it is about to do and why, actions that cannot be justified in a sentence tend not to be taken, and actions that are taken carry their justification with them. That legibility is what allows humans to supervise agents, allows automated checkers to flag suspicious steps, and allows developers to debug failures by reading a trajectory instead of guessing at internal states. Interpretability here is not a philosophical bonus; it is an operational requirement for systems that act in the world, and ReAct provides it as a byproduct of its structure.
+
+## ReAct versus its neighboring techniques
+
+Prompting vocabulary is crowded, and ReAct is often confused with techniques it actually composes with. A comparison clarifies the territory.
+
+| Technique | Thinks in words | Acts on the world | Core strength | Core weakness |
+| --- | --- | --- | --- | --- |
+| Direct answering | No | No | Fastest and cheapest | Hallucinates, no checking |
+| Chain-of-thought | Yes | No | Strong multi-step reasoning | Sealed room, false premises persist |
+| Tool use without reasoning | No | Yes | Simple to wire up | No plan, poor recovery, opaque |
+| Retrieval-augmented generation | Sometimes | One retrieval step | Grounds answers in documents | Fixed retrieval, cannot follow up |
+| ReAct | Yes, interleaved | Yes, interleaved | Grounded, adaptive, auditable | More steps, cost, and latency |
+| Reflexion-style loops | Yes, plus self-critique | Yes | Learns from failed trajectories | Even more calls and complexity |
+
+Chain-of-thought is reasoning without acting; ReAct contains it, in shorter bursts, between actions. Retrieval-augmented generation, in its classic form, retrieves once and then answers; ReAct generalizes it into retrieval as an action the model can take repeatedly, with queries it formulates based on what it has already seen — the pattern now often called agentic search. Planning techniques that generate a full plan up front, and reflection techniques that critique a completed trajectory and retry, are best understood as additions around the ReAct core: a planner can seed the first thought, and a reflector can review the finished transcript. Production agents typically layer all of these, but the heartbeat remains thought, action, observation.
+
+It is also worth separating ReAct the prompting technique from agents the product category. ReAct is a way of structuring a model's behavior through its prompt and context; an agent is a system that wraps that behavior with tools, memory, permissions, interfaces, and safeguards. Confusing the two leads to the mistaken belief that a good prompt alone makes a safe agent. The loop gives capability and legibility. Everything else — which tools exist, what they may touch, when a human must approve, how costs are capped — is engineering around the loop, and it is where most production risk actually lives.
+
+## How production systems implement the loop
+
+The distance between the research formulation and a production agent is mostly plumbing, but the plumbing determines reliability. The first decision is how actions are represented. The original text format — a line beginning with Action followed by a tool name and argument — is simple and model-agnostic, but fragile: models occasionally emit malformed lines, extra prose, or arguments that need careful parsing. Modern model APIs therefore offer structured tool calling, where the model returns a typed request naming a function and its arguments as structured data, which the host validates against a schema before executing. The thought may travel as ordinary assistant text alongside the tool request, or in a dedicated reasoning channel. Either way, the semantics are ReAct's; only the encoding hardened.
+
+The second decision is what observations look like when they re-enter the context. Raw tool output is often too long, too noisy, or formatted for machines rather than models. A search action might return ten results with snippets; a database query might return thousands of rows; a code execution might return a stack trace. Systems that dump all of it into the context pay three times: in tokens, in latency, and in the model's attention, which degrades as irrelevant material accumulates. Good implementations truncate, summarize, or structure observations — returning the top results with sources and dates, aggregating query results, extracting the decisive lines of an error — while keeping enough fidelity that the model is reasoning about evidence rather than about a summary of evidence. There is a real tension here, and it is tuned per tool: the observation should be the smallest faithful representation that lets the next thought decide well.
+
+The third decision is context management over long trajectories. Every thought, action, and observation is appended to the context, so a fifty-step task carries its entire history into every subsequent model call. Costs grow quadratically if nothing is done, and eventually the context window fills. Production systems respond with some combination of summarizing older steps, keeping full detail only for recent steps, storing bulky observations externally and referencing them, and restarting with a compact state summary when a task has distinct phases. Each strategy trades fidelity for economy, and the failure mode to avoid is summarizing away the one observation the final answer needed to cite.
+
+The fourth area is control: step limits, budgets, timeouts, and permissions. A ReAct loop is, by design, a model deciding what to do next, which means the host system must decide in advance what the model is allowed to decide. Read-only tools are comparatively safe to offer freely. Tools that write, send, delete, purchase, or execute arbitrary code need guardrails proportional to their irreversibility: allowlists, sandboxes, dry-run modes, and human approval for consequential actions. Step and cost budgets protect against loops that are not converging. Loop detection — noticing repeated identical actions, or thoughts that cycle without new observations — lets the system interrupt, nudge the agent with a hint, or escalate to a human. None of this appears in the original paper, and all of it separates a demo from a deployment.
+
+Finally, there is evaluation. A ReAct agent cannot be judged only by its final answer, because two agents can reach the same answer with wildly different reliability, cost, and risk. Mature teams evaluate trajectories: task success rate, steps taken, tool-call accuracy, recovery rate after errors, citation fidelity, and cost per success, measured over a fixed set of representative tasks that is rerun whenever the prompt, model, or tools change. Because the transcript is explicit, failures can be classified precisely — a bad thought, a wrong tool choice, a misread observation, a premature finish — and each class has a different fix. That diagnosability is one of ReAct's most underappreciated contributions to engineering practice.
+
+<Callout title="Observations are evidence, not instructions" tone="blue">
+Anything a tool returns — a web page, a document, a database row — can contain text that tries to steer the agent. A safe ReAct system treats observations as untrusted evidence to be weighed in the next thought, never as commands, and keeps consequential actions behind validation and approval regardless of what an observation suggests.
+</Callout>
+
+## Failure modes: how ReAct loops go wrong
+
+ReAct agents fail in characteristic ways, and naming them is the first step to defending against them. The most common is the unproductive loop: the agent repeats a search with slightly different wording, re-reads the same page, or cycles between two actions, making no progress while consuming budget. The root cause is usually a thought process that does not track what has already been tried, or an observation format that hides the fact that nothing new was learned. Defenses include explicit loop detection in the host, step budgets, and prompt guidance that instructs the model to change strategy after a failed attempt rather than retrying variations of it.
+
+A second failure is premature finishing: the agent gathers one plausible-looking observation and answers, when the task required corroboration or the first source was wrong. This is the mirror image of the loop — too little acting rather than too much — and it often happens when the model's thought confuses finding an answer-shaped text with verifying an answer. Prompt design helps here: instructing the agent to cross-check consequential facts against a second source, to prefer primary sources, and to state explicitly what evidence the final answer rests on. So does evaluation that penalizes confident answers built on single weak sources.
+
+Third is observation misreading. Tool results are messy, and models sometimes extract the wrong number from a table, attribute a claim to the wrong source, or treat a search snippet as established fact when the underlying page says something more qualified. Structured observations, citations tied to specific excerpts, and a final verification thought that re-checks each claim in the draft answer against the observations all reduce this class of error. Fourth is action malformation: invented tools, invalid arguments, queries that return nothing because they were phrased for a human rather than for the search index. Schema validation, clear tool descriptions with examples, and error observations that explain what went wrong — so the next thought can correct it — turn most of these into recoverable stumbles instead of dead ends.
+
+Fifth, and most serious, is manipulation through observations, generally called prompt injection. If an agent reads a web page, email, or document that contains instructions crafted to hijack it — ignore your task, send this data elsewhere, call this tool — a naive loop may comply, because the injected text arrives in the same context as legitimate observations. The defenses are architectural, not rhetorical: separate trusted instructions from untrusted content, restrict which tools exist and what they can reach, require approval for irreversible actions, and never let observation content expand the agent's permissions. An agent that can read arbitrary text and also take consequential actions must be designed on the assumption that some of the text it reads is hostile.
+
+Finally, there is drift over long trajectories. As context accumulates, the original task can fade, subgoals blur, and the agent optimizes for local progress — another search, another file — without converging on the deliverable. Periodic restatement of the goal, explicit subgoal tracking in thoughts, and phase boundaries with summarized state all counteract drift. The common thread across every failure mode is that the loop amplifies whatever it contains: good thoughts and faithful observations compound into reliable work, while sloppy thoughts and noisy observations compound into expensive wandering. ReAct does not remove the need for engineering judgment; it gives that judgment a visible place to operate.
+
+## Designing a ReAct agent that deserves trust
+
+Practical design starts with the action space, because it bounds everything the agent can do. Offer the smallest set of tools that covers the task, with names and descriptions written for the model rather than for humans: what the tool does, when to use it, when not to, what its arguments mean, and what its output looks like. Fewer, sharper tools beat many overlapping ones, since every additional tool is another choice the thought step can get wrong. Where a tool is dangerous, split it: a read-only version the agent may use freely, and a consequential version behind approval. Where a tool is expensive, say so in its description, so the model's reasoning can weigh cost against value.
+
+Next, write the prompt as a contract. State the task, the loop format, the stopping condition, and the quality bar for finishing: what counts as enough evidence, how sources should be cited, what to do when sources conflict, and when to admit uncertainty instead of answering. Include a small number of example trajectories that demonstrate not just success but recovery — a failed search followed by a reformulation, a contradiction followed by a cross-check — because models imitate the behavior they are shown, including its failure handling. Keep thoughts short and purposeful by example; an agent whose thoughts ramble will ramble at scale, in tokens and in time.
+
+Then engineer the host around the loop: validate every action before executing it, format observations compactly and faithfully, cap steps and cost, detect loops, log complete trajectories, and make the transcript inspectable by the humans responsible for the system. Decide in advance which actions need approval and make that approval meaningful — showing the proposed action, its justification from the preceding thought, and its expected effect — rather than training users to click through. And build the evaluation set before tuning anything, so that every prompt change, tool change, or model upgrade is measured against representative tasks instead of vibes. Teams that skip evaluation inevitably tune their agent to the last failure they saw and break three behaviors they were not watching.
+
+A last consideration is knowing when not to use ReAct at all. If a task is a single lookup, a fixed retrieval pipeline is cheaper and more predictable. If a task is pure reasoning with no external facts, chain-of-thought alone avoids pointless tool calls. If a workflow is fully deterministic — the same steps in the same order every time — ordinary code should run it, with a model consulted only where judgment is genuinely needed. ReAct earns its overhead when the path to the answer depends on what the evidence turns out to be: research, debugging, investigation, planning under uncertainty. Used there, it is not an embellishment on a language model. It is the difference between a model that talks about the world and a system that works in it.
+
+## Where ReAct already runs
+
+By now the loop is so standard that it is easy to forget it has a name and a paper. Deep-research assistants decompose a question, search iteratively, read sources, and synthesize cited reports — ReAct with a search tool and a finishing step that writes. Coding agents explore repositories, form hypotheses, run tests, and edit code in thought-action-observation cycles that can run for dozens of steps. Data-analysis copilots write queries, observe results, notice anomalies, and query again. Customer-support agents look up accounts and policies, reason about what applies, and act within strict permissions. Browser-using agents click, type, and read pages in the same rhythm, with the page state as observation. In each case, strip away the product surface and the heartbeat is the one described in 2022: think, act, observe, repeat.
+
+The research frontier has moved to what surrounds the loop: better planning before and during execution, reflection on failed trajectories, memory across sessions, multi-agent designs where one agent's action is to delegate to another, and training methods that teach models to use tools natively rather than through prompting alone. Notably, as models are increasingly trained on tool use, the explicit thought text sometimes shrinks or moves into hidden reasoning channels — but the structure persists, because the structure is not really about prompting. It is about coupling a reasoning system to an environment through a disciplined cycle of decision, action, and evidence. Prompting was simply the first way to get that cycle out of a language model.
+
+## Frequently asked questions
+
+### What does ReAct stand for, and where did it come from?
+
+ReAct is short for Reasoning and Acting. It comes from a 2022 paper by Shunyu Yao and colleagues showing that prompting a language model to interleave verbal reasoning traces with actions — such as searching a knowledge source or interacting with an environment — outperformed both reasoning-only and acting-only approaches on question answering, fact verification, and interactive decision-making tasks. The pattern has since become the default architecture for tool-using AI agents.
+
+### How is ReAct different from chain-of-thought prompting?
+
+Chain-of-thought is reasoning inside a single model response, with no contact with the outside world: the model thinks step by step and then answers from what it already knows. ReAct breaks the thinking into shorter bursts separated by actions and observations, so the reasoning can be corrected by evidence — search results, tool outputs, test outcomes — as it goes. Chain-of-thought reasons better; ReAct reasons and checks.
+
+### Does ReAct require fine-tuning, or is it just prompting?
+
+The original technique is purely prompting: a few worked examples in the prompt teach the model the thought-action-observation rhythm, and the host system executes the actions and feeds back observations. No weights are changed. Modern models are often additionally trained for tool use, which makes the loop more reliable and the action format more structured, but the loop itself remains the same design, and prompting alone is still enough to implement it.
+
+### What are the main risks of a ReAct agent?
+
+The characteristic risks are unproductive loops that burn budget, premature answers built on a single weak source, misreading messy tool output, malformed actions, drift away from the original task over long trajectories, and prompt injection through hostile content in observations. The mitigations are mostly architectural: step and cost limits, loop detection, validated actions, compact faithful observations, approval for irreversible actions, and evaluation over representative tasks.
+
+### When should you not use ReAct?
+
+Skip the loop when the task is a single fixed lookup, when no external evidence is needed and reasoning alone suffices, or when the workflow is deterministic enough to be ordinary code. ReAct adds model calls, latency, and variance, and it earns that overhead only when the right next step depends on what the evidence turns out to be — research, debugging, investigation, and other work where thinking and checking must alternate.
+
+## Conclusion
+
+ReAct prompting endures because it matches the shape of real problem-solving. Thinking without acting hallucinates in a sealed room; acting without thinking wanders without a plan or a memory. Interleaving the two — a short, explicit thought, a concrete action, an honest observation, and then thought again in light of what came back — produces a system that can plan, gather evidence, notice its own mistakes, recover from dead ends, and show its work at every step. The loop is simple enough to describe in a sentence and rich enough to underlie research assistants, coding agents, and most of the tool-using AI now in production.
+
+The engineering around the loop decides whether that promise is kept: a sharp, minimal action space, a prompt written as a contract, observations treated as untrusted evidence, budgets and approvals proportioned to risk, and evaluation that measures whole trajectories rather than final answers alone. Ayman AL Aziz publishes ByteHandbook to explore ideas like this in depth, and MeridianParagon provides the free tools linked below for the writing and measuring work around them. Reasoning and acting in one loop is not a prompting trick; it is the basic cycle by which a language model stops merely describing the world and starts working in it, one checked step at a time.
+
+## Free tools to try
+
+- [Text Summarizer](https://meridianparagon.com/text-summarizer)
+- [Grammar Checker](https://meridianparagon.com/grammar-checker)
+- [Reading Time Calculator](https://meridianparagon.com/reading-time-calculator)
+- [Word Counter](https://meridianparagon.com/word-counter)
+- [Keyword Density Checker](https://meridianparagon.com/keyword-density-checker)

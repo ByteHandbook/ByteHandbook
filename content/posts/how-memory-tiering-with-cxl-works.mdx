@@ -1,0 +1,144 @@
+import { Callout } from '@/components/Callout';
+
+## How Memory Tiering with CXL Works: Hot Pages in DRAM, Cold Pages in the Pool
+
+For decades, server memory followed a simple rule: the DRAM attached to a processor was the memory that processor could use, and if a workload needed more, you bought a bigger server or added more DIMMs to the same machine. That rule is now breaking down. Modern data centers are full of servers whose processors are busy while their memory sits half empty, and other servers that run out of memory long before they run out of compute. DRAM is also one of the most expensive and power-hungry components in a server, so over-provisioning every machine with enough local memory for its worst day is a costly habit. Memory tiering with Compute Express Link, usually shortened to CXL, is the industry's answer: keep the data a program touches constantly in fast local DRAM, and move the data it rarely touches into a larger, slower, shared pool of memory connected over a high-speed link. The hot pages stay close. The cold pages live in the pool.
+
+This article explains how that actually works. We will look at what CXL is, why memory became stranded in the first place, how an operating system decides which pages are hot or cold, how pages move between tiers without stopping the application, what the performance trade-offs look like in practice, and where the technology is heading as CXL switches and pooled memory appliances move from conference demos into production racks. Along the way we will also cover the software stack, from firmware and kernel memory management to hypervisors and database engines, because tiering is as much a software problem as a hardware one. A pool of memory nobody can place data into intelligently is just expensive furniture.
+
+![Illustration of server processors connected by glowing CXL links to a shared pool of memory modules, with warm orange hot pages near the CPUs and cool blue cold pages in the distant pool](/images/how-memory-tiering-with-cxl-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Memory tiering with CXL keeps frequently accessed memory pages in fast local DRAM and migrates rarely accessed pages to a larger pool of memory attached over the CXL link, so a server can use far more memory than its own DIMM slots hold while paying the latency penalty only on data it seldom touches.
+</Callout>
+
+## Why memory got stranded
+
+The problem tiering solves is often called memory stranding, and it comes from the way servers are built. A typical two-socket server has a fixed ratio between compute cores and memory capacity, set by the number of DIMM slots on the motherboard. Workloads, however, do not respect that ratio. A virtual machine running a small web service may need plenty of CPU but little RAM. A caching tier or an in-memory database may need enormous RAM but modest CPU. When an operator packs many virtual machines onto a host, the binding constraint is whichever resource runs out first, and everything else is stranded: cores idle because memory is full, or memory idle because cores are saturated. Studies of large fleets have repeatedly found that a substantial fraction of installed DRAM is unused at any given moment, not because operators are careless, but because the fixed compute-to-memory ratio of a server cannot match the varied ratios of real workloads.
+
+There is a second, quieter form of stranding inside a single machine. Even when a server's memory is nominally allocated, much of it holds data that is almost never read: heap objects that survived garbage collection and then went quiet, file cache pages for files nobody opens, virtual machine memory reserved but untouched, database buffer pool pages for tables that were popular last week. Measurements across production fleets consistently show that a large share of allocated pages are cold, sometimes the majority. That cold data still occupies the most expensive memory in the building. If it could live somewhere cheaper and slightly slower, the same DRAM budget could serve far more useful work, or the same work could be done with far less DRAM. Tiering is built on that observation: access frequency is extremely skewed, so placement should be skewed too.
+
+DRAM economics sharpen the point. Memory has become one of the largest line items in a server's bill of materials, and its price per gigabyte falls much more slowly than logic costs. At the same time, the capacity of a single DIMM grows slowly, and adding more channels to a processor package is limited by pins, power, and signal integrity. The result is a squeeze: datasets, model weights, and working sets keep growing, while local memory capacity per core grows slowly or even shrinks. Something has to give, and the industry's answer is to stop insisting that all memory be local, uniform, and equally fast.
+
+## What CXL actually is
+
+Compute Express Link is an open interconnect standard built on the physical layer of PCI Express. That choice matters: CXL reuses PCIe lanes, connectors, and electrical signaling, so it can ride the same slots and cabling infrastructure the industry already manufactures at scale, while adding new protocols on top. A CXL link carries three protocols. CXL.io is essentially PCIe-style input and output, used for discovery, configuration, and device management. CXL.cache lets a device cache host memory coherently, which matters for accelerators. CXL.mem is the one this article cares about: it lets the host processor load and store data in memory attached to a CXL device, with cache coherence maintained by the hardware. To software, that remote memory can appear as additional system memory, presented through the normal address map, even though it physically sits on a card, in a memory expander box, or across a switch in a shared pool.
+
+The generations matter. CXL 1.1, built on PCIe 5.0, introduced memory expansion: a single host attaching extra memory through a CXL device, which is enough for simple tiering within one server. CXL 2.0 added switching and pooling, allowing multiple hosts to share a pool of memory devices through a CXL switch, with portions of the pool assigned to different hosts as needs change. CXL 3.0 and 3.1, built on PCIe 6.0, doubled bandwidth again, added fabric features, multi-level switching, and shared memory semantics that let multiple hosts access the same memory coherently in defined ways. Each generation roughly doubles link bandwidth, which steadily narrows the gap between local DRAM and pooled memory. The direction of travel is clear: memory is becoming a fabric resource, more like storage or networking, and less like a private possession of one motherboard.
+
+A useful mental model is to think of CXL memory as a new rung on the memory hierarchy. Registers, caches, and local DRAM remain where they were. Below DRAM, where the next stop used to be a disk or an SSD with microsecond-to-millisecond latency, there is now CXL-attached memory with latency measured in a few hundred nanoseconds. That is slower than local DRAM, which responds in roughly eighty to one hundred nanoseconds, but it is orders of magnitude faster than any storage device, and crucially it is byte-addressable and load-store accessible: the CPU can read a single cache line from pooled memory without involving a filesystem, a block layer, or a page fault. That combination, capacity at near-DRAM speed with ordinary memory semantics, is what makes tiering practical rather than merely possible.
+
+## The tiers, side by side
+
+It helps to see the numbers. The table below gives representative figures for a modern server; exact values vary by generation, vendor, and topology, but the shape of the trade-off is stable.
+
+| Tier | Typical latency | Bandwidth character | Capacity character | Cost character |
+| --- | --- | --- | --- | --- |
+| CPU caches | A few nanoseconds | Enormous, on-chip | Kilobytes to tens of megabytes | Included with the processor |
+| Local DRAM | Roughly 80 to 100 ns | Highest, many channels | Limited by DIMM slots | Expensive per gigabyte |
+| CXL memory expander | Roughly 150 to 250 ns | High, link-limited | Large, card or box based | Cheaper capacity, shareable |
+| CXL pooled memory via switch | Roughly 200 to 350 ns | High, shared across hosts | Very large, fleet level | Best utilization, assignable |
+| NVMe SSD swap | Tens of microseconds | Moderate | Huge | Cheap, but not memory semantics |
+
+Two facts in that table drive everything else. First, CXL memory is only about two to three times slower than local DRAM in latency, not a hundred times slower like storage. A workload that touches pooled memory occasionally will barely notice; even a workload that touches it often may run acceptably if bandwidth holds up. Second, the capacity and cost story is where pooling wins: memory in a pool can be assigned to whichever host needs it this hour and reassigned later, so utilization rises and stranded capacity falls. Tiering software exists to exploit the first fact while harvesting the second, by making sure the accesses that land in the slow tier are the ones that matter least.
+
+Bandwidth deserves a word of its own. A single CXL link has finite width, and pooled memory behind a switch is shared. If every host suddenly hammers the pool at once, queues form and latency climbs. Good tiering therefore cares about bandwidth as well as latency: streaming, bandwidth-hungry data may belong in local DRAM even if it is accessed in a predictable, infrequent pattern, while latency-tolerant cold data is the ideal pool resident. Placement policy is a two-dimensional problem, and the best systems track both access frequency and bandwidth demand per page or per region.
+
+## How the system knows what is hot and cold
+
+Tiering stands or falls on one question: which pages are hot? A page, typically four kilobytes, or a huge page of two megabytes, is the unit the operating system moves. The kernel cannot watch every load and store; that would be far too expensive. Instead it samples. The classic technique uses page table accessed bits: the hardware sets a bit when a page is touched, and the kernel periodically scans page tables, notes which bits were set, and clears them. Pages touched in many recent scans are hot; pages untouched for a long time are cold. Modern processors offer richer tools. Intel's page-table entry monitoring and AMD's equivalents can report access counts in hardware. Processor event sampling, such as Intel PEBS or AMD IBS, can record a sample of actual load instructions together with the addresses they touched, giving a statistical picture of the true access pattern, including which tier each access landed in and how long it took.
+
+Each method has a trade-off. Accessed-bit scanning is cheap and covers all pages, but it is coarse: it tells you a page was touched at least once in an interval, not whether it was touched once or a million times, and scanning huge page tables itself costs CPU. Hardware sampling is precise about frequency and latency but sees only a sample, and samples can be biased toward certain access patterns. Practical tiering systems combine signals: sampling to find hot regions quickly, accessed bits to confirm coldness over time, and heuristics about page age, allocation site, and process behavior. They also work at different granularities, tracking huge pages where possible to reduce overhead, and splitting them only when part of the region is hot and part is cold.
+
+There is also a subtlety about writes versus reads. A page that is written once and then read rarely behaves differently from a page in constant read-write churn. Dirty pages cost more to migrate because their contents must be copied and kept coherent during the move. Some systems therefore weight write activity more heavily when deciding what deserves local DRAM. Others consider the identity of the owner: pages belonging to a latency-critical service may be pinned in DRAM regardless of measured temperature, while pages belonging to a batch job can be demoted aggressively. Temperature is a measurement; placement is a policy, and policy always involves priorities the hardware cannot know.
+
+<Callout title="Cold does not mean useless" tone="blue">
+A cold page is not dead data. It may hold a rarely used code path, a standby replica, a checkpoint, or the long tail of a dataset that becomes hot during a monthly job. Tiering works precisely because cold data still needs to be reachable at memory speed when it is finally touched, just not at the price of prime local DRAM every minute of every day.
+</Callout>
+
+## How pages move between tiers
+
+Once the system has a temperature map, it promotes hot pages found in the pool up to local DRAM and demotes cold pages found in DRAM down to the pool. The mechanism is page migration, a capability operating systems have had for NUMA balancing for years, now pointed at CXL tiers. In outline, the kernel allocates a fresh page in the destination tier, copies the contents, updates the page tables to point at the new location, and frees the old page. Done carefully, the application notices at most a brief hiccup on the pages being moved. Modern kernels can migrate pages in batches, use copy offload where available, and throttle migration so that the cure does not become worse than the disease: copying gigabytes of pages consumes memory bandwidth and CPU that the workload itself wants.
+
+The interesting design questions are about when and how much to move. Demotion usually happens under pressure: when free local DRAM runs low, the kernel reclaims cold pages by pushing them to the pool instead of dropping cache or swapping to disk. Promotion happens when sampling shows a pooled page being touched repeatedly; the kernel pulls it back into DRAM, possibly evicting a colder page to make room. This creates a feedback loop that must be damped. If thresholds are too eager, pages ping-pong between tiers, burning bandwidth on migration and never settling. If thresholds are too lazy, hot pages languish in the pool and the application pays remote latency on its critical path. Production systems use hysteresis, cooldown periods, and migration budgets, and they measure success not by how much they move but by how few slow accesses the workload suffers.
+
+An alternative to migration is worth naming: some designs treat CXL memory as a cache-like tier managed in hardware, or interleave addresses across local and pooled memory so that capacity simply adds up and every access is a coin flip between fast and slow. Interleaving is simple and needs no software intelligence, but it gives up the whole point of tiering, which is to make the common case fast. The industry has largely settled on explicit tiering with software placement, sometimes called tiered memory or memory tiering in kernel documentation, with CXL memory exposed as a distinct NUMA node or a distinct memory tier that the kernel's placement logic understands. On Linux, for example, CXL memory can appear as a CPU-less NUMA node, and the kernel's tiering and NUMA balancing machinery, together with userspace daemons that apply fleet policy, decide what lives where.
+
+```text
+every few seconds:
+    sample accesses and scan accessed bits
+    update hotness estimate for each region
+    if local DRAM is under pressure:
+        demote the coldest DRAM pages to the CXL pool
+    if pooled pages are being touched often:
+        promote the hottest pooled pages to local DRAM
+    respect migration budget and per-workload pinning rules
+```
+
+That loop, running continuously and quietly, is the heart of the system. Everything else, the links, switches, and expanders, exists to give the loop somewhere good to put things.
+
+## Pooling across servers
+
+Tiering within one server, where a CXL expander card adds capacity to a single host, is only the first act. The larger prize is pooling: a set of memory devices attached through CXL switches, shared among many hosts, with capacity assigned dynamically. In a pooled design, a host that needs an extra two hundred gigabytes for a memory-hungry job can be granted that capacity from the pool for the duration, then release it. A host whose workload shrinks returns memory for others to use. The fleet's total DRAM is provisioned for aggregate demand rather than the sum of every server's individual peak, which is the same statistical multiplexing trick that made cloud computing economical for compute, now applied to memory.
+
+Pooling changes failure and management thinking. Memory in a pool is a shared resource with its own health monitoring, error correction, and replacement story, independent of any one host's lifecycle. A failing memory device can be drained and replaced without retiring a whole server. Capacity can be upgraded by adding memory blades to the pool rather than opening every chassis. And because CXL memory devices can implement their own media choices, the pool is where alternative memory technologies, denser or cheaper than mainstream DRAM, can be introduced behind a standard interface, with the tiering software hiding the differences from applications. The pool becomes the place where the fleet's memory economics are managed as a portfolio.
+
+There are real constraints. A CXL switch adds latency and cost, and the pool must be physically close to its hosts, typically within a rack or a small group of racks, because cable reach and signal integrity limit distance. Bandwidth per host is bounded by its links, so pooling suits capacity expansion far better than it suits replacing local bandwidth. Security and isolation must be enforced so one tenant's assigned memory is never visible to another, and the management plane that assigns capacity becomes critical infrastructure. None of these are showstoppers; they are the normal engineering price of turning a private resource into a shared one, and the same price was paid for shared storage and shared networking before it.
+
+## What applications see, and what they should do
+
+The happiest property of CXL tiering is that applications do not have to change. The pooled memory is ordinary memory; pointers work, page faults are rare, and the kernel handles placement. A database, a JVM, or a Python service can simply be given a larger memory limit and run, with the tiering layer quietly keeping its working set in DRAM. For many operators this transparency is the entire selling point: capacity expands, utilization rises, and nobody rewrites code.
+
+Transparency has limits, though, and sophisticated software can do better by cooperating. Databases know which buffer pool pages are precious and which are scan fodder; they can hint placement or manage their own tiers explicitly. Virtual machine monitors know which guests are latency-sensitive. Runtimes with garbage collectors know object ages and can segregate long-lived, rarely touched objects into memory the kernel will happily demote. Operating systems expose interfaces for this cooperation, from memory policy system calls that bind allocations to tiers, to hints that mark regions as cold or hot. The pattern repeats across systems design: a transparent default that works for everyone, plus explicit controls for those who know more than the kernel can measure.
+
+There is also a sizing question every adopter faces: how much local DRAM to keep. If local DRAM is too small, the hot set does not fit, promotion and demotion churn, and performance falls off a cliff. If it is too large, the savings evaporate. The sweet spot depends on the workload's access skew. Workloads with a compact hot set and a vast cold tail, which describes a surprising amount of production software, can run with a modest fraction of their footprint in local DRAM and the rest in the pool, at close to full speed. Workloads that sweep uniformly over their whole dataset, like some analytics and graph processing jobs, have no cold tail to demote and gain little; for them CXL is capacity expansion at a latency cost, useful only if the alternative was not fitting at all. Honest capacity planning starts by measuring the hot set, not by hoping.
+
+## Failure modes and hard problems
+
+Tiering introduces failure modes that uniform memory never had. The most obvious is the performance cliff: if a workload's hot set suddenly grows, because a cache expires, a failover lands, or a query pattern changes, pages that were correctly cold become hot while sitting in the pool, and the application pays remote latency until promotion catches up. Mitigations include keeping headroom in local DRAM, promoting aggressively on repeated remote access, and using hardware sampling that detects hot remote pages quickly. The cliff is manageable, but it must be managed; a tiering system tuned only for steady state will embarrass itself during incidents, which is exactly when performance matters most.
+
+A second problem is noisy neighbors in the pool. Shared bandwidth means one host's memory storm can slow another host's pooled accesses. Switches and devices need quality-of-service controls, and fleet schedulers need to account for pool bandwidth as a schedulable resource, not just pool capacity. A third problem is error handling: memory errors in a pooled device must be reported, contained, and recovered from without corrupting the host that happens to be using that capacity, and poisoned pages need the same careful handling the kernel already gives local DRAM errors. A fourth is the sheer software maturity curve: firmware that enumerates CXL devices correctly, kernels that tier well, hypervisors that expose tiers to guests sensibly, and observability tools that can answer the operator's first question, which is always some version of where is my memory and why is it slow.
+
+Security deserves its own paragraph. Pooled memory crosses trust boundaries that local DRAM never did. Assignment must be airtight, data must be scrubbed when capacity changes hands, and the management interface that controls the pool becomes a high-value target. CXL includes integrity and encryption features for the link, and platform firmware and device attestation play roles familiar from other disaggregated hardware. The lesson from shared storage applies: isolation is a feature you design in from the start and test adversarially, not a patch you apply after the first incident.
+
+## Where this is heading
+
+The trajectory is toward more disaggregation, not less. CXL fabrics with multiple switch levels point at rack-scale and eventually pod-scale memory pools. Shared memory semantics raise the possibility of hosts cooperating through coherent shared regions, blurring the line between memory pooling and a new kind of interconnect for distributed systems. Accelerator memory, GPU and otherwise, joins the same fabric, so a pool might serve CPUs and accelerators alike. At the same time, tiering software is getting smarter, using learned models of access patterns and fleet-level optimization rather than fixed thresholds. The end state looks like a memory hierarchy managed as deliberately as storage tiers are today, with placement as a continuous, automated decision.
+
+For working engineers, the practical takeaways are concrete. Measure your hot set before you buy capacity. Treat local DRAM as the performance tier and pooled memory as the capacity tier, and size each for its job. Prefer systems whose tiering you can observe, with counters for promotions, demotions, and remote access rates, because unobservable tiering is untrustworthy tiering. And remember that the goal was never to make memory slower; it is to stop wasting the fastest memory on the data that needs it least. When hot pages live in DRAM and cold pages live in the pool, everybody's data is exactly as close as it deserves to be.
+
+## Frequently asked questions
+
+### What is memory tiering with CXL in simple terms?
+
+It is a way of splitting a server's memory into a fast local tier made of ordinary DRAM and a larger, slightly slower tier attached over a Compute Express Link connection, possibly shared among several servers as a pool. The operating system tracks which memory pages are accessed often and which are rarely touched, keeps the hot pages in local DRAM, and moves the cold pages into the CXL pool. Applications see one big memory space and need no changes, while the operator gets more usable capacity and better utilization of expensive DRAM.
+
+### How much slower is CXL memory than local DRAM?
+
+Local DRAM typically responds in roughly eighty to one hundred nanoseconds. CXL-attached memory, depending on whether it sits on an expander card or behind a switch in a shared pool, typically responds in roughly one hundred fifty to three hundred fifty nanoseconds, about two to three times slower. That is far faster than any SSD, and because tiering ensures most accesses still land in local DRAM, the average slowdown for a well-tiered workload is usually small. Bandwidth is also lower than local DRAM and shared in pooled designs, which matters for streaming workloads.
+
+### Does software need to be rewritten to use CXL pooled memory?
+
+No. CXL memory is byte-addressable and load-store accessible, so it appears to the operating system as additional system memory, often as a CPU-less NUMA node or a distinct memory tier. Existing applications run unchanged while the kernel handles placement. Software that knows its own access patterns, such as databases or virtual machine monitors, can optionally cooperate through memory policy interfaces and placement hints to get better results, but cooperation is an optimization, not a requirement.
+
+### What kinds of workloads benefit most from memory tiering?
+
+Workloads with a compact hot set and a large cold tail benefit most: caches, in-memory databases with skewed access, virtual machine hosts with many partly idle guests, and services whose heap is mostly long-lived, rarely touched objects. These can keep a modest fraction of their footprint in local DRAM and the rest in the pool at close to full speed. Workloads that sweep uniformly over their entire dataset have little cold data to demote, so for them CXL mainly offers extra capacity at a latency cost rather than a free lunch.
+
+### What is the difference between memory expansion and memory pooling?
+
+Memory expansion attaches extra CXL memory to a single host, for example through an expander card, giving that one server more capacity than its DIMM slots allow. Memory pooling places CXL memory devices behind switches so capacity can be assigned dynamically among many hosts and reassigned as demand shifts. Expansion is simpler and available earlier; pooling delivers the larger fleet-level win, because total DRAM is provisioned for aggregate demand instead of the sum of every server's peak, and stranded memory can be put to work wherever it is needed.
+
+## Conclusion
+
+Memory tiering with CXL is the data center admitting something it always knew: not all memory accesses are equal, so not all memory should be equal either. Stranded capacity, skewed access patterns, and the stubborn cost of DRAM made uniform local memory an increasingly poor fit for real workloads. CXL supplies the missing rung in the hierarchy, byte-addressable memory a few hundred nanoseconds away, expandable within a server and poolable across a rack, while operating system tiering logic supplies the judgment about what belongs where. Hot pages earn their place in DRAM by being touched; cold pages wait in the pool, reachable at memory speed when their moment comes, without squatting on the most expensive real estate in the machine.
+
+The hard parts are real: detecting hotness without excessive overhead, migrating pages without churn, damping feedback loops, isolating tenants in a shared pool, and surviving the day the hot set suddenly grows. But these are tractable engineering problems, and each CXL generation narrows the latency and bandwidth gap that makes them matter. Ayman AL Aziz publishes ByteHandbook to explain systems ideas like this in depth, and MeridianParagon provides the free tools linked below for the everyday conversions that surround work with memory sizes, number bases, and binary data. The pool is not a compromise; used well, it is how a fleet stops paying DRAM prices for data that barely wakes up.
+
+## Free tools to try
+
+- [Data Size Converter](https://meridianparagon.com/data-size-converter)
+- [Number Base Converter](https://meridianparagon.com/number-base-converter)
+- [Binary Hex Text Converter](https://meridianparagon.com/binary-hex-text-converter)
+- [Unicode ASCII Converter](https://meridianparagon.com/unicode-ascii-converter)
+- [Text to Binary Converter](https://meridianparagon.com/text-to-binary-converter)

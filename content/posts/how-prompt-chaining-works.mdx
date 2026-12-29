@@ -1,0 +1,155 @@
+import { Callout } from '@/components/Callout';
+
+## How Prompt Chaining Works: Pipelines of Small, Checkable Model Calls
+
+Ask a language model to do a complicated job in one prompt and you often get something that looks finished but is hard to trust: a summary that quietly drops a key fact, an analysis whose conclusion does not follow from its evidence, a document whose middle sections contradict its opening. Prompt chaining takes the opposite approach. Instead of one large prompt that asks for everything at once, the task is broken into a sequence of smaller prompts, each with a narrow job, where the output of one step becomes the input of the next. Extract the facts, then classify them, then draft from the classification, then check the draft against the facts. Each call is small enough to specify precisely, test independently, and retry or repair when it goes wrong.
+
+This article explains how prompt chaining works in depth: the basic pipeline pattern and why it improves reliability, the main chain shapes from linear sequences to branching and looping designs, how intermediate outputs should be formatted so later steps and ordinary code can consume them, where validation gates belong, and how chaining relates to agents, retrieval, and single-prompt techniques like chain-of-thought. It also covers the honest costs — latency, token spend, and error propagation — and the design disciplines that keep a chain from becoming a fragile line of dominoes. If you build anything serious on language models, chaining is one of the first architectural ideas you will reach for, and one of the easiest to do badly.
+
+![Illustration of a pipeline of five glowing AI processing nodes connected in sequence, data cards flowing through validation gates between extraction, classification, drafting and checking stages](/images/how-prompt-chaining-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Prompt chaining decomposes a task into a sequence of small, focused model calls where each step's output feeds the next, so every stage can be specified, validated, retried, and improved independently instead of trusting one large prompt to do everything at once.
+</Callout>
+
+## What prompt chaining is, precisely
+
+A prompt chain is a program whose steps include calls to a language model. Each step has a prompt template with slots for the original input and for outputs produced by earlier steps. The program runs step one, captures its output, inserts that output into step two's template, runs step two, and so on until a final step produces the result. The connective tissue — deciding what runs next, transforming outputs between steps, checking them, branching on them — is ordinary deterministic code. That division is the heart of the pattern: the model supplies judgment and language at each stage, while code supplies control flow, validation, and memory between stages.
+
+Three properties distinguish a chain from a single elaborate prompt. First, decomposition is explicit and external. In one big prompt, the model must internally decide what the sub-tasks are, in what order to do them, and how to keep intermediate results straight, all inside one generation. In a chain, the developer decides the decomposition in advance, and each model call sees only the sub-task it is responsible for. Second, intermediate results are visible artifacts. They can be logged, inspected, measured, and fed to non-model tools such as parsers, databases, search indexes, or business rules. Third, each step is independently replaceable. A step can move to a smaller and cheaper model, gain few-shot examples, or be swapped for deterministic code entirely, without disturbing the rest of the pipeline.
+
+It helps to contrast chaining with chain-of-thought, since the names collide. Chain-of-thought happens inside one call: the model reasons step by step in its own output before answering. Prompt chaining happens across calls: separate generations, separate prompts, with code in between. The two compose well — a single link in a chain can itself use chain-of-thought reasoning — but they solve different problems. Chain-of-thought improves the quality of reasoning within a step. Chaining improves the architecture around the steps: checkability, modularity, and control.
+
+## Why small steps beat one big prompt
+
+The case for chaining rests on how language models fail. A model asked to do five things at once tends to do the salient ones well and the quiet ones badly. It will write fluent prose while skipping a required field, summarize confidently while omitting the one number that mattered, or follow the format for the first half of a long output and drift by the end. These are attention and specification problems. A narrow prompt, by contrast, can state one job completely: here is the input, here is exactly what to extract, here is the format, here are examples, here is what to do when the information is absent. Narrow jobs are also the ones where smaller, cheaper, faster models perform nearly as well as frontier models, which changes the economics of the whole system.
+
+Decomposition also creates natural checkpoints. When a single prompt produces a bad final answer, you know only that something went wrong somewhere inside an opaque generation. When a chain produces a bad answer, you can inspect each intermediate artifact and find the first step whose output went wrong. That localizability is what makes chains debuggable and improvable in production. You can build an evaluation set for the extraction step alone, tune its prompt until extraction is solid, and know that improvements there will not silently break the drafting step. Reliability engineering for model systems is mostly this: turning one unmeasurable behavior into several measurable ones.
+
+There is a subtler benefit as well. Intermediate representations force commitment. When step one must output an explicit list of facts, a classification, or an outline, the later steps work from that committed artifact rather than from a vague internal impression. The drafting step cannot hallucinate a fact that is not in the extracted list if it is instructed and checked to use only that list. The outline step fixes the structure before prose generation begins, so the final document inherits a deliberate shape. Much of what looks like model unreliability in single prompts is really underspecification, and chains are a way of specifying the work in stages the model can actually follow.
+
+## A worked example: from document to checked brief
+
+Consider a system that turns long vendor contracts into a one-page brief for a procurement team. A single prompt asking for the brief would have to find the parties, dates, renewal terms, termination clauses, and liability limits, judge which matter, and write clearly, all at once, with no way to verify the numbers. A chain decomposes it into stages that mirror how a careful analyst would work.
+
+```text
+Step 1  Extract:  read the contract, output structured fields
+                  (parties, start date, term, renewal, notice period,
+                   liability cap, governing law) with quoted evidence
+Step 2  Validate: code checks every field is present or marked absent,
+                  dates parse, and each quote appears in the source text
+Step 3  Flag:     given only the extracted fields, list unusual or
+                  risky terms against a fixed checklist
+Step 4  Draft:    write the one-page brief from the fields and flags,
+                  using no information beyond them
+Step 5  Check:    compare every claim in the brief against the fields;
+                  return pass, or the list of unsupported claims
+```
+
+Each step earns its place. Extraction is a narrow, testable job, and requiring quoted evidence makes it auditable. Validation is deterministic code, not a model, because checking that a quote appears verbatim in the source is a string operation, not a judgment call. Flagging works from the small structured record rather than the full contract, so it is cheap and focused. Drafting is constrained to the record, which sharply limits hallucination. The final check is a separate model call with a single adversarial job: find claims the record does not support. If the check fails, the system can re-draft with the unsupported claims named, or route the brief to a human with the problem highlighted. No single prompt can offer these guarantees, because no single prompt has anywhere to put them.
+
+## The main chain shapes
+
+Linear chains, where each step feeds the next in a fixed sequence, are the default and cover most production uses: extract then transform then format, outline then draft then polish, translate then localize then check terminology. Their virtue is predictability. The number of calls, the latency, and the cost are known in advance, and every run follows the same path, which makes behavior easy to reason about and to test.
+
+Branching chains add a routing step whose output decides which subsequent chain runs. A classifier reads an incoming support message and routes it to a billing chain, a technical chain, or a human, each with prompts specialized for that case. Routing is where chaining meets classification, and it is often the highest-value step in the system, because specialized downstream prompts outperform one general prompt that tries to cover every case. The router itself should usually be the most constrained step in the design, outputting one label from a fixed set, validated by code before anything else runs.
+
+Parallel chains fan out: several steps run independently on the same input, and a later step combines their outputs. A document might be summarized for executives, for engineers, and for lawyers in parallel from one shared extraction. Or the same question might be answered from several retrieved sources in parallel, with a synthesis step reconciling them. Parallelism buys latency back, since independent steps run concurrently, and it buys diversity, since different prompts or models surface different aspects. Its cost is the combine step, which must be designed carefully so it reconciles rather than merely concatenates.
+
+Looping chains repeat a step until a condition is met: draft, critique, revise, critique again, stopping when the critique passes or a round limit is reached. Loops are powerful for quality, because critique is often easier than generation and a fresh call can spot problems the generating call was blind to. They are also where cost and latency can run away, so production loops always carry a hard iteration cap, a clear pass condition checked by code where possible, and logging of every round. A loop without a cap is not an architecture; it is a hope.
+
+<Callout title="Code between the calls is the point" tone="blue">
+The model calls are only half of a prompt chain. The other half is the deterministic code between them: parsing outputs, validating schemas, checking quotes against sources, branching on labels, enforcing budgets, and deciding whether to retry, repair, or escalate. If your chain has no code between calls, you have a longer prompt, not a pipeline.
+</Callout>
+
+## Designing the interfaces between steps
+
+The most consequential design decisions in a chain are the formats of the intermediate outputs, because those formats are the contracts between steps. Free prose is the worst interface: the next step must re-interpret it, and code cannot validate it. Structured output is the best: fields with names, types, and allowed values, emitted as JSON or a similarly parseable form, so code can check completeness and types before the next model call spends a token. When a step's output is genuinely prose, such as a draft, constrain what surrounds it: a fixed set of sections, explicit markers, or a short structured header summarizing the prose for downstream steps.
+
+Good intermediate formats share several traits. They are minimal, carrying only what later steps need, which keeps prompts short and focused. They include evidence or provenance where correctness matters, such as quoted spans for extracted facts, so validation can check claims against sources mechanically. They represent absence explicitly, with a null or a not-found marker, because a model forced to fill every field will invent values for the missing ones. And they are versioned like any other interface, since changing step one's output shape silently breaks step two in ways that surface only as degraded final quality.
+
+Prompt templates for each step deserve the same care as the formats. Each template should state the step's single job, define its input, specify its output format with an example, and say what to do with edge cases: missing information, ambiguous input, input that does not fit the expected kind at all. Few-shot examples are especially valuable at interface boundaries, because they teach format more reliably than instructions alone. Keep templates in version control, treat changes as code changes, and re-run step-level evaluations when they change. A chain is software, and its prompts are source code with unusually fuzzy semantics, which argues for more discipline, not less.
+
+## Validation gates, retries, and repair
+
+A chain without validation is just a sequence of hopes. Validation gates sit between steps and answer one question: is this output fit to pass onward? The cheapest gates are deterministic. Does the output parse? Are required fields present and of the right type? Are labels within the allowed set? Do quoted spans appear in the source? Are numbers within plausible ranges? These checks cost nothing, run instantly, and catch the most common failure class, which is malformed or incomplete output. Only after deterministic gates pass is it worth spending a model call on judgment-level checks, such as whether a summary covers the source's main points or whether a draft's claims are supported.
+
+When a gate fails, the chain needs a defined response, and there are three useful ones. Retry asks the same step again, perhaps with a reminder of the format or a lower temperature, which fixes transient malformation. Repair sends the failed output back with the specific problem named — this field is missing, this quote does not appear in the source — and asks for a corrected version, which fixes more stubborn failures because the model can see what was wrong. Escalation stops the chain and hands the case, with all intermediate artifacts, to a human or a stronger model. Escalation is not failure; for high-stakes work it is the designed path for the hardest inputs, and a chain that escalates five percent of cases cleanly is far more trustworthy than one that forces an answer on everything.
+
+Retries need budgets. Each step gets a small number of attempts, the chain as a whole gets a token and time budget, and exceeding either triggers escalation rather than another loop. This sounds obvious and is routinely omitted in prototypes, which then discover in production that a pathological input can make the system spin. The discipline is the same as in any distributed system: timeouts, caps, and circuit breakers, applied to model calls.
+
+## How chaining relates to agents and retrieval
+
+Prompt chaining sits between single prompts and full agents on the spectrum of autonomy. In a chain, the developer fixes the sequence of steps in advance; the model fills in each step but does not choose the path, except where a routing step offers a bounded choice. In an agent, the model itself decides what to do next, which tools to call, and when to stop. Chains are more predictable, cheaper to test, and easier to bound; agents are more flexible for open-ended tasks whose steps cannot be enumerated in advance. Many production systems are hybrids: a chain for the well-understood spine of the workflow, with an agentic step where exploration is genuinely needed, and validation gates on both sides of it.
+
+Retrieval-augmented generation is naturally a chain. Rewrite the user's question into search queries, retrieve documents, filter or rerank them for relevance, then generate an answer grounded in the survivors, then check the answer's citations. Each of those is a step with its own prompt or tool, and the quality of the whole depends on the intermediate artifacts: the queries, the retrieved set, the filtered set. Teams that treat retrieval as one opaque prompt struggle to improve it; teams that expose the chain can measure recall at the retrieval step and faithfulness at the generation step separately, and fix the one that is actually broken.
+
+Chaining also combines with the other classic techniques. Few-shot examples strengthen individual links. Chain-of-thought improves reasoning inside a link. Self-consistency, sampling several outputs and voting, can harden a classification link. Fine-tuning can replace a prompted link with a specialized model once the chain has proven which steps matter and gathered the data to train on. In that sense a chain is often the scaffolding from which a mature system evolves: first decompose and measure, then optimize or replace the links that dominate cost or error.
+
+## Costs, latency, and error propagation
+
+Honest accounting matters, because chaining is not free. Every additional call re-reads context, so token consumption grows with the number of steps, especially when early outputs are pasted into later prompts. Latency is the sum of the steps on the critical path, which for a five-step chain can mean several seconds even when each call is fast. For interactive products that budget may be unacceptable for the full chain, which is why real systems mix synchronous chains for the response path with asynchronous chains for background enrichment, and parallelize independent steps aggressively.
+
+Error propagation is the deeper risk. A mistake in step one becomes the premise of every later step, and later steps, instructed to trust their inputs, will faithfully build on the error. The extracted field is wrong, so the flags are wrong, so the brief is confidently wrong, and the final check passes because the brief matches the record. This is the chain's characteristic failure mode, and the defenses are the ones already described, applied with intent: evidence requirements and source checks at extraction, validation gates that catch implausible values, and at least one step that looks back at the original input rather than only at intermediates. A chain where no step after the first ever sees the source is a chain that cannot catch its own first mistake.
+
+There is also a complexity cost that grows with chain length. Every step is a prompt to maintain, an interface to version, and a behavior to evaluate. Past a certain point, adding steps yields diminishing reliability and rising maintenance, and the right move is to simplify: merge steps whose separation buys no checkability, or replace a step with deterministic code when the task turns out to be mechanical. The goal is not the longest chain but the shortest chain whose every link is specified, validated, and earning its keep.
+
+## Comparing approaches
+
+The table below places prompt chaining among its neighbors, in terms of who controls the steps, what can be checked, and where each approach fits.
+
+| Approach | Who decides the steps | Intermediate artifacts | Checkability | Best fit |
+| --- | --- | --- | --- | --- |
+| Single prompt | The model, internally | None visible | Final output only | Simple, low-stakes tasks |
+| Chain-of-thought | The model, in one call | Reasoning text | Weak, prose only | Reasoning within one step |
+| Prompt chaining | The developer, in advance | Structured, logged | Per step, with gates | Multi-stage production tasks |
+| Routing plus chains | Developer, with bounded model choice | Labels plus artifacts | Per step and per route | Varied inputs, specialized handling |
+| Agent loop | The model, at runtime | Tool calls and observations | Hardest, path varies | Open-ended exploration |
+
+Read the table as a control-versus-flexibility trade. Moving down buys adaptability and pays with predictability and testability. Most production value sits in the middle rows: chains, possibly with routing, where the developer keeps control of the path and the model supplies judgment at well-defined points. Agents earn their place when the path genuinely cannot be known in advance, and even then they work best inside guardrails that look a lot like chain steps with validation gates.
+
+## Designing a chain that stays reliable
+
+Practical design starts from the output and works backward. Define the final artifact precisely, then ask what committed intermediate would make producing it easy and checkable, then what intermediate would make that one easy, until you reach the raw input. This backward pass usually yields fewer, better steps than brainstorming forward from the input. For each step, write the contract before the prompt: inputs, output schema, edge cases, and the gate that validates it. If you cannot state a step's contract, the step is not yet a step; it is a wish.
+
+Choose models per step, not per system. Extraction, classification, and formatting usually run well on small fast models; drafting and judgment-heavy checking may deserve stronger ones. Per-step selection is one of chaining's economic advantages, and it is only available because the steps are separate calls. Similarly, set generation parameters per step: near-deterministic settings for extraction and classification, where consistency matters, and more freedom for drafting, where variety is harmless or welcome.
+
+Build evaluation alongside the chain, not after it. Collect representative inputs, label the expected intermediate outputs for the steps where correctness is definable, and measure each step separately as well as the whole. When quality regresses after a model update or a prompt change, step-level measurements tell you which link moved. Log every intermediate artifact with the input that produced it; in production, those logs are the difference between diagnosing a bad output in minutes and guessing. Finally, keep the human path designed rather than improvised: decide in advance which gate failures escalate, what the reviewer sees, and how their corrections feed back into evaluation data. A chain with a designed escalation path improves over time, because every escalation is a labeled example of a hard case.
+
+One last discipline ties the others together: resist adding a step to fix a problem you have not localized. When final quality disappoints, inspect intermediates first and find the first step whose output is wrong. Fix that step's prompt, format, model, or gate. Adding a downstream correction step to compensate for an upstream error usually entrenches the error and adds cost, while fixing the source improves everything after it. Chains reward this kind of fault localization precisely because they make it possible.
+
+## Frequently asked questions
+
+### What is prompt chaining in simple terms?
+
+Prompt chaining means splitting a task into a sequence of smaller prompts, where each step does one narrow job and its output becomes the next step's input, with ordinary code between the calls to parse, validate, and route the results. Instead of asking a model to extract, analyze, draft, and check in one generation, a chain does those as separate calls, so each stage can be specified precisely, tested on its own, and retried or repaired when it fails.
+
+### How is prompt chaining different from chain-of-thought?
+
+Chain-of-thought happens inside a single model call: the model writes out intermediate reasoning before its answer. Prompt chaining happens across multiple calls, with separate prompts and deterministic code between them. Chain-of-thought improves reasoning within a step; chaining provides architecture around steps, including structured intermediate artifacts, validation gates, branching, and retries. The two combine well, since any individual link in a chain can use chain-of-thought internally.
+
+### When is prompt chaining worth its extra cost?
+
+It earns its overhead when the task has natural stages, when correctness matters enough to check intermediate results, when inputs vary and specialized handling helps, or when different stages suit different models. For simple, homogeneous, low-stakes tasks, a single well-written prompt is cheaper and faster. The deciding factors are whether you need checkability and control between stages, and whether the latency of several sequential calls fits your product.
+
+### What are the main risks of prompt chaining?
+
+The characteristic risk is error propagation: an early mistake becomes the premise for every later step, which faithfully builds on it. Cost and latency also grow with each call, and long chains accumulate prompts and interfaces to maintain. Defenses include structured intermediate formats, validation gates between steps, evidence requirements checked against the source, at least one later step that re-examines the original input, and hard budgets on retries and loop iterations.
+
+### How do I choose the steps in a chain?
+
+Work backward from the final artifact. Ask what committed intermediate would make the final step easy and checkable, then what intermediate would make that step easy, until you reach the raw input. For each candidate step, define its contract: inputs, output schema, edge cases, and how its output will be validated. Keep the chain as short as possible while every link remains specified and measurable, and merge or remove steps whose separation buys no checkability.
+
+## Conclusion
+
+Prompt chaining is the recognition that a language model is best used the way good software uses any powerful but fallible component: behind narrow interfaces, with validated inputs and outputs, inside a control flow that deterministic code owns. Decomposing a task into small calls, each with one job, a structured output, and a gate that checks it, converts one opaque behavior into a pipeline of measurable ones. Extraction can be tested, routing can be bounded, drafts can be checked against committed facts, and failures can be localized to the first step that went wrong instead of guessed at from a bad final answer.
+
+The costs are real and should be paid deliberately: more calls, more tokens, more latency, and the ever-present risk that an early error propagates through trusting downstream steps. The design disciplines in this article — structured interfaces, deterministic validation before model judgment, retry and repair with budgets, escalation as a designed path, per-step models and evaluation — are what separate a reliable pipeline from a line of dominoes. Ayman AL Aziz publishes ByteHandbook to explore architectures like this in depth, and MeridianParagon provides the free tools linked below for the text preparation and measurement work around them. Build the chain, check every link, and the system earns trust one small, verifiable step at a time.
+
+## Free tools to try
+
+- [Case Converter](https://meridianparagon.com/case-converter)
+- [Slug Generator](https://meridianparagon.com/slug-generator)
+- [Word Counter](https://meridianparagon.com/word-counter)
+- [Keyword Density Checker](https://meridianparagon.com/keyword-density-checker)
+- [Text Summarizer](https://meridianparagon.com/text-summarizer)

@@ -1,0 +1,205 @@
+import { Callout } from '@/components/Callout';
+
+## How Go Interfaces Work Internally: itab, Dynamic Types, and Dispatch
+
+Go interfaces are famous for feeling almost too simple. You declare a set of methods, any type that happens to have those methods satisfies the interface automatically, and you never write an explicit implements clause anywhere. A function that accepts an io.Reader will happily take a file, a network connection, a bytes buffer, a gzip stream, or a test double you invented five minutes ago, and none of those types needed to know about io.Reader when they were written. This structural, implicit satisfaction is one of the design decisions that gives Go its particular flavor: small interfaces, loose coupling, and composition over inheritance. But the simplicity at the surface rests on a concrete runtime mechanism, and understanding that mechanism pays off every time you debug a surprising nil comparison, wonder why a value escaped to the heap, or try to decide whether an interface or a generic type parameter is the right tool for a job.
+
+Under the hood, a Go interface value is not a pointer to an object with a vtable attached, as it might be in a language with class-based inheritance. It is a two-word struct that pairs a description of the dynamic type stored inside it with a pointer to the data itself. For interfaces with methods, that type description takes the form of a structure called an itab, short for interface table, which bundles together the interface type, the concrete type, and the function pointers needed to dispatch method calls. For the empty interface, historically spelled interface{} and now usually written any, the representation is a leaner cousin called an eface, which needs only the concrete type and the data pointer because there are no methods to dispatch. Almost everything interesting about interface behavior, from the cost of a method call to the notorious typed-nil trap, follows from those two words and from how the compiler and runtime fill them in.
+
+This article walks through that machinery in depth. It starts with what an interface value actually contains, distinguishes iface from eface, and opens up the itab to see its fields and how it is created, cached, and shared. It then follows a method call from source code to indirect jump, explains how type assertions and type switches recover concrete types, and dissects why an interface holding a nil pointer is not itself nil. From there it covers escape analysis and allocation costs that surprise people in performance-sensitive code, compares interfaces with generics as of Go 1.18 and later, and closes with practical guidance on designing interfaces that stay cheap and clear. The goal is not to memorize runtime struct layouts for their own sake, but to build a mental model accurate enough that interface behavior stops being mysterious.
+
+![Isometric illustration of a two-part interface capsule connected on one side to a glowing method table grid and on the other side to a concrete data cube, with diverse geometric types plugging into the same socket](/images/how-go-interfaces-work-internally.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A Go interface value is a two-word pair: a pointer to an itab that describes the concrete type and holds its method function pointers for that interface, plus a pointer to the data; method calls dispatch indirectly through the itab, and the interface is nil only when both words are nil.
+</Callout>
+
+## Interfaces as contracts, not hierarchies
+
+To appreciate the runtime design, it helps to recall what Go interfaces are for. In languages built around class hierarchies, an interface or abstract base class is usually part of a type's declared ancestry. A type opts in explicitly, the compiler records the relationship in the type's metadata, and dispatch tables can be laid out once per class because the set of interfaces a class implements is known when the class is defined. Go rejects that model. Satisfaction is structural and implicit: a type satisfies an interface if its method set includes every method the interface requires, with identical signatures. The type's author may never have heard of the interface, and the interface may be declared in a package that did not exist when the type was written.
+
+That freedom has a direct consequence for implementation. The runtime cannot precompute, for every concrete type, a fixed table of every interface it might ever be used as, because the combinations are open-ended. Any package can declare a new interface tomorrow and start storing existing types in it. The implementation therefore needs a way to manufacture, on demand or at compile time where possible, an adapter structure for each pairing of a concrete type with an interface type. That adapter is the itab. When you assign a value of a concrete type to an interface variable, the compiler or runtime must produce an itab for that specific pair, cache it so the work is done once, and store a pointer to it alongside the data. Everything else in this article is elaboration on that single requirement.
+
+The method set rules determine which pairings are even legal. A value of type T has the methods declared with receiver T; a value of type *T has methods declared with either T or *T. So a type whose String method has a pointer receiver satisfies fmt.Stringer only as *T, not as T, and the compiler will reject the assignment with an error that now makes sense in implementation terms: there is no valid itab for the pair (Stringer, T) because one of the required method slots could not be filled. Interfaces can also embed other interfaces, as io.ReadWriter embeds io.Reader and io.Writer, which simply unions the method sets. And since Go 1.18, interfaces can contain type elements as well as methods, which turns them into constraints for generics; that development gets its own section later, because it changed what an interface can mean without changing how ordinary interface values are represented.
+
+## The two-word representation: iface and eface
+
+In the Go runtime source, in the file runtime/runtime2.go, the two representations are declared roughly as follows. An eface, used for the empty interface, pairs a pointer to a runtime type descriptor, called an rtype, with an unsafe pointer to the data. An iface, used for every interface with at least one method, pairs a pointer to an itab with the same data pointer. On a 64-bit platform each interface value is therefore 16 bytes: two machine words. Passing an interface as a function argument passes those two words, typically in registers under the register-based calling convention introduced in Go 1.17. Storing an interface in a struct costs 16 bytes. Comparing two interface values compares both words, with the important subtlety, covered below, that the data comparison may need to dereference and compare the underlying values when the dynamic type is not directly comparable by pointer.
+
+```go
+// Simplified from the Go runtime (runtime/runtime2.go)
+type eface struct {
+    _type *_type          // descriptor of the dynamic (concrete) type
+    data  unsafe.Pointer  // pointer to the value
+}
+
+type iface struct {
+    tab  *itab            // interface table for (interface type, concrete type)
+    data unsafe.Pointer   // pointer to the value
+}
+```
+
+The data word deserves attention, because it explains both allocation behavior and the nil trap. The data word is always a pointer. If the concrete value is itself a pointer, such as a *os.File stored in an io.Reader, the data word is simply that pointer, and conversion is essentially free. If the concrete value is not a pointer, such as an int stored in an any, or a struct value stored in an interface it satisfies, then the runtime needs somewhere for that value to live so that a pointer to it can be stored. The compiler arranges for the value to be copied into memory, sometimes a static location for small constants, sometimes the stack, and very often the heap, which is where escape analysis enters the story. There are optimizations for values that fit in a word and contain no pointers: since Go 1.4, the runtime has used special handling so that converting a small integer or a similar direct-interface type does not necessarily allocate, by storing the value itself in the data word and marking the type descriptor accordingly. The type descriptor carries flags, including a flag indicating whether values of the type can be stored directly in the data word. These optimizations matter for performance but do not change the conceptual model: an interface value is a type description plus a pointer to data, or in the direct case, the data itself reinterpreted.
+
+The distinction between the static type and the dynamic type of an interface value follows naturally. The static type is the interface type known at compile time, which determines which methods you may call. The dynamic type is the concrete type recorded in the itab or eface, which determines which implementations actually run and what a type assertion will find. An interface variable can hold values of many different dynamic types over its lifetime, and each assignment rewrites both words. When people say an interface value is a pair of a type and a value, this is exactly what they mean, and keeping the pair in mind dissolves most confusion about interface semantics.
+
+## Inside the itab
+
+The itab structure, defined in runtime/runtime2.go and mirrored by the compiler, contains more than just method pointers. Its first field points to the interface type descriptor, which describes the interface itself: its method list, sorted by name, with signatures. The second field points to the concrete type descriptor, the rtype of the dynamic type. Then comes a hash field, copied from the concrete type's hash, which exists to make type switches fast: instead of comparing type descriptors directly in every case, the generated code can first compare a 32-bit hash and only confirm equality on a match. Next is a small padding and flag area, including a flag that records whether the concrete type's values are stored directly in the data word. Finally comes the variable-length array of function pointers, one per method in the interface, in the order the interface type descriptor lists them. Calling the third method of an interface is, mechanically, loading the third function pointer from the itab and calling it with the data pointer as the receiver.
+
+```go
+// Simplified itab layout
+type itab struct {
+    inter *interfacetype // the interface type
+    _type *_type         // the concrete (dynamic) type
+    hash  uint32         // copy of _type.hash, for type switches
+    _     [4]byte        // padding / flags
+    fun   [1]uintptr     // method function pointers, variable length
+}
+```
+
+Two details of this layout have visible consequences. First, the method function pointers in the itab are not always the raw methods of the concrete type. When a value type T is stored in an interface but a method has receiver T, the function in the table may be a compiler-generated wrapper that dereferences the data pointer and passes the value by copy, because the interface machinery always hands over a pointer. Similarly, when a pointer type is stored but a method has a value receiver, the wrapper dereferences before calling. These wrappers are generated by the compiler as needed and are one reason interface method calls can cost slightly more than direct calls even before considering inlining: there may be an extra layer of argument shuffling, although the compiler works hard to make wrappers thin and sometimes eliminates them entirely.
+
+Second, the itab is shared and immutable once created. Every interface value in the program that pairs the same interface type with the same concrete type points to the same itab. That sharing is what makes interface equality cheap in the common case: if the itab pointers differ, the dynamic types differ, and the values cannot be equal. It also means the memory cost of interfaces is not per value but per pairing, which is negligible. And it means the runtime needs a reliable way to find or create the itab for a pairing exactly once, even under concurrent use, which is the subject of the next section.
+
+<Callout title="Why two words beat a vtable pointer" tone="blue">
+In class-based languages the dispatch table usually lives inside the object, so the object carries its type identity with it. Go keeps the object untouched and carries the type description beside the pointer instead. That is what allows a plain int, a struct from another package, or a type written before the interface existed to be stored in an interface without modification: the adapter lives in the interface value, not in the value itself.
+</Callout>
+
+## How itabs are created and cached
+
+When the compiler can see both the concrete type and the interface type at a conversion site, which is the common case for assignments like var r io.Reader = file, it emits a reference to a statically generated itab. The linker lays these itabs out in the binary's read-only data, fully populated with method function pointers, and the conversion at run time is just loading the itab pointer and pairing it with the data pointer. No lookup, no allocation, no synchronization. This static path is why ordinary interface conversions in Go are so cheap, and why the itab mechanism rarely shows up in profiles for straightforward code.
+
+The dynamic path is needed when the pairing is not known at compile time. The classic cases are conversions from one interface type to another, such as asserting that an io.Reader is also an io.Writer, reflection-driven conversions through the reflect package, and conversions where the concrete type arrives via an existing interface value. In these cases the runtime function getitab is called with the interface type and the concrete type. It first checks a global hash table of existing itabs, protected by locks and designed for fast concurrent reads. On a hit, it returns the cached itab. On a miss, it allocates a new itab, fills in the method pointers by searching the concrete type's method list for each method the interface requires, and inserts the result into the cache. If a required method is missing, which can happen with a failed assertion path, the runtime records that outcome too, so repeated failed assertions do not repeat the search; the itab is marked as not implementing the interface, and callers check that marker.
+
+It is worth pausing on how much of this the compiler proves statically. When you assign a concrete value to an interface, the compiler checks satisfaction at compile time and emits the static itab, so the runtime search never happens. When you perform a type assertion to another interface, the compiler emits a call that checks the cache, because success depends on the dynamic type. And when you perform a type assertion to a concrete type, no itab is involved at all: the generated code compares the dynamic type descriptor in the existing itab against the target type descriptor and either extracts the data pointer or reports failure. The runtime cost model of each operation falls directly out of which of these paths it takes.
+
+## Method dispatch, step by step
+
+Consider a small example. A Shape interface requires an Area method, a Circle type implements it with a value receiver, and a function accepts a Shape and calls Area. At the call site, the compiler knows only the static type. It loads the itab pointer from the interface value, loads the function pointer at the offset corresponding to Area in the itab's function array, loads the data pointer to serve as the receiver, and makes an indirect call. There is no name lookup, no hash, and no search at call time; all of that was settled when the itab was built. The cost over a direct call is the indirection itself, the loss of inlining in most cases, and the fact that the target is unknown to the branch predictor until it has seen the call site behave consistently. Modern processors predict indirect branches well when a call site sees one or a few concrete types repeatedly, which is the usual situation, so in practice interface dispatch in Go is fast: a few nanoseconds, dominated by the call itself rather than the table lookup.
+
+```go
+package main
+
+import "fmt"
+
+type Shape interface {
+    Area() float64
+}
+
+type Circle struct{ R float64 }
+
+func (c Circle) Area() float64 { return 3.14159 * c.R * c.R }
+
+func describe(s Shape) {
+    // Dispatch: load itab, load fun[0], call with data pointer.
+    fmt.Println("area:", s.Area())
+}
+
+func main() {
+    describe(Circle{R: 2}) // conversion builds (itab, &data) pair
+}
+```
+
+The compiler also performs devirtualization in favorable cases. If it can prove the dynamic type at a call site, for example because the interface value was just constructed from a known concrete type in the same function and does not escape in between, it may replace the indirect call with a direct call to the concrete method, and then possibly inline it. Profile-guided optimization, available since Go 1.21, extends this idea using runtime profiles: if a call site overwhelmingly sees one concrete type in production, the compiler can emit a guarded direct call with a fallback to the itab path. These optimizations are worth knowing about because they explain why microbenchmarks of interface dispatch sometimes show near-zero overhead: the benchmark may have been devirtualized. In genuinely polymorphic code, where the dynamic type varies, you pay the honest indirect-call cost, which remains modest.
+
+
+## Type assertions and type switches
+
+Type assertions are how Go programs recover concrete types from interface values, and their implementation is a direct read of the two-word representation. Asserting to a concrete type, as in v, ok := x.(Circle), compares the dynamic type descriptor recorded in the itab or eface against the descriptor for Circle. If they match, the data pointer is dereferenced or reinterpreted to produce the value; if not, the comma-ok form yields the zero value and false, while the single-value form panics with a message naming both types. Asserting to another interface type, as in w, ok := x.(io.Writer), is more involved: the runtime must determine whether the dynamic type satisfies the target interface, which means finding or building the itab for the new pairing through the cached getitab path described earlier, and then constructing a fresh interface value from that itab and the same data pointer. The data does not move; only the type-description word changes.
+
+Type switches generalize assertions across many cases. The generated code typically extracts the dynamic type's hash from the itab, the very field stored there for this purpose, and uses it to jump quickly to candidate cases, confirming with a full descriptor comparison before committing. For switches with many concrete cases, the compiler may build a hash-based dispatch that keeps the cost roughly constant instead of linear in the number of cases. Cases that name interface types are tested in source order relative to other interface cases, because a dynamic type might satisfy several of them, and the language specifies that the first matching case wins. The nil case matches only when the interface value itself is nil, meaning both words are zero, which leads directly to the most famous trap in the language.
+
+## The nil interface trap
+
+An interface value is nil only when both of its words are nil: no itab, no data. That happens for a declared but unassigned interface variable, or when you explicitly assign nil. The trap arises when a typed nil pointer is stored in an interface. Consider a function that returns an error, implemented by returning a *MyError that happens to be nil on the success path. The conversion to the error interface fills in the itab for the pairing (error, *MyError) and stores the nil pointer as the data word. The resulting interface value is not nil, because its itab word is non-nil, even though the pointer inside it is nil. A caller checking err != nil sees true and proceeds down the error path, often panicking when it calls a method that dereferences the nil receiver, or printing a confusing message.
+
+```go
+type MyError struct{ msg string }
+
+func (e *MyError) Error() string { return e.msg }
+
+func doWork() error {
+    var err *MyError // nil
+    // BUG: returns a non-nil interface holding a nil *MyError.
+    return err
+}
+
+func main() {
+    if err := doWork(); err != nil {
+        // This branch runs, even though nothing went wrong.
+        println("failed:", err.Error()) // may panic
+    }
+}
+```
+
+Once you hold the two-word model, the behavior is not a quirk but a necessity. The interface value genuinely contains type information: it knows it holds a *MyError, a type assertion to *MyError will succeed and yield nil, and a method call will dispatch to MyError.Error with a nil receiver, which is perfectly legal in Go if the method handles it. Erasing that information just because the pointer is nil would break type assertions and method dispatch. The standard defenses are well known: return the nil literal directly on success paths rather than a typed nil variable, declare error variables with the interface type from the start, and be careful when a function returns a concrete pointer type that callers immediately store in an interface. Linters such as the nilness checks in staticcheck catch many of these cases. The deeper lesson is that nil in Go is typed, and interfaces make the type half of a value explicit and observable.
+
+## Escape analysis, allocation, and the cost of boxing
+
+Storing a non-pointer value in an interface is sometimes called boxing, borrowing the term from other languages, and it raises the question of where the boxed value lives. Because the data word is a pointer, the value needs an address. If the compiler's escape analysis can prove the interface value does not outlive the current stack frame, the boxed copy can live on the stack and conversion is cheap. If the interface value escapes, for example by being returned, stored in a heap object, or passed to a function the compiler cannot analyze, the boxed value is allocated on the heap and eventually reclaimed by the garbage collector. This is the mechanism behind a classic Go performance surprise: a function that accepts any or an interface parameter can cause its arguments to allocate, even though the source code contains no obvious allocation.
+
+The fmt package is the canonical example. Passing values to fmt.Println boxes each argument into an any, and while the compiler has special optimizations for common cases, including avoiding allocation for certain argument patterns in Printf-style calls, formatting in a hot loop can still allocate more than expected. The same applies to logging libraries that accept variadic interface arguments, error wrapping that stores values in interfaces, and generic-looking container code written before generics existed, where every element was boxed into an any and unboxed on retrieval. The direct-interface optimization mentioned earlier helps for word-sized, pointer-free values such as small integers, booleans, and single-pointer types, which can ride in the data word without allocation. Structs larger than a word, or containing multiple fields, generally need real storage.
+
+You can observe all of this with the compiler's escape analysis diagnostics, enabled by building with the -gcflags=-m flag, which reports lines such as moved to heap or escapes to heap with reasons. In performance-critical code, the fixes follow from the model. Accept concrete types or type parameters instead of interfaces when the set of types is known. Pass pointers when the value already lives on the heap, so boxing reuses the existing pointer. Reuse buffers and avoid interface conversions inside inner loops. And measure before optimizing: for most programs, interface conversion costs are noise compared with I/O, and the clarity of a small interface is worth far more than the nanoseconds saved by avoiding it. The point of understanding boxing is not to fear interfaces, but to predict where allocations will appear when they do matter.
+
+## Interfaces and generics: constraints versus values
+
+Go 1.18 added generics, and with them a second role for interfaces: as type constraints. An interface used as a constraint can list methods, as before, but it can also list types, using type elements and the tilde operator to mean all types whose underlying type is a given type. A constraint such as interface with a type element ~int or ~string describes a set of types, and a type parameter constrained by it can be instantiated with any type in that set. Crucially, an interface containing type elements cannot be used as an ordinary value type; you cannot declare a variable of a constraint interface that lists types, because there would be no single method table or representation for values drawn from different underlying types. The compiler enforces this distinction, sometimes with error messages that confuse newcomers, but the reason is exactly the representation story told in this article: value interfaces need an itab, while constraint interfaces describe sets for compile-time instantiation.
+
+For code that compiles to interface values at run time, generics offer an alternative with different trade-offs. A generic function is instantiated for specific type arguments, using an implementation strategy often described as GC shape stenciling: types with the same shape, meaning the same underlying representation and pointer layout, share a compiled instantiation, with dictionaries passed to supply type-specific information such as method implementations and type descriptors where needed. The result is that generic code over concrete types usually avoids boxing, allows inlining, and keeps values in their natural representation, at the cost of some code duplication across shapes and more complex compile-time machinery. Interface-based code, by contrast, compiles once, accepts types unknown at compile time, and pays indirection and possible boxing.
+
+| Aspect | Interface value | Generic type parameter |
+| --- | --- | --- |
+| Representation | Two words: itab plus data pointer | Natural representation of the type argument |
+| Dispatch | Indirect call through itab function array | Direct call, often inlined |
+| Boxing | Non-pointer values may allocate when escaping | No boxing for concrete instantiations |
+| Flexibility | Accepts types unknown at compile time | Types fixed at each instantiation site |
+| Code size | One compiled body for all dynamic types | Shared per GC shape, some duplication |
+| Best for | Behavior variation, I/O, test doubles | Containers, algorithms over known types |
+
+## Designing interfaces that stay cheap and clear
+
+The implementation details suggest design habits that the Go community has converged on, often summarized as accept interfaces, return concrete types. Accepting a small interface at a function boundary costs the caller one conversion, usually static and allocation-free for pointer types, and buys decoupling. Returning a concrete type avoids forcing callers into assertions and avoids the typed-nil trap, since a nil concrete pointer returned as itself is unambiguous. Small interfaces, ideally one or two methods, are easier to satisfy, easier to fake in tests, and produce smaller itabs; the standard library's io.Reader, io.Writer, and fmt.Stringer are the models. Defining interfaces at the point of use, in the consuming package, rather than alongside the implementation, keeps the contract minimal and lets the same concrete type satisfy many unrelated interfaces without its author coordinating anything.
+
+Performance hygiene follows the same lines. Do not store large struct values in interfaces inside hot loops if a pointer or a concrete type would do. Be aware that variadic interface parameters box every argument. Prefer concrete types in the innermost loops of numeric code, where inlining and register allocation matter most, and reserve interfaces for the boundaries between components, where their cost is amortized over substantial work. When profiling shows interface dispatch or boxing as a real cost, the escape analysis output and allocation profiles will point at the exact conversions responsible, and the fixes are usually local: change a signature, pass a pointer, or introduce a type parameter.
+
+<Callout title="The mental model to keep" tone="blue">
+Whenever interface behavior surprises you, ask two questions: what is in the itab word, and what is in the data word? Nil comparisons, assertions, dispatch, equality, boxing, and garbage collection are all answers about those two words. If you can state both words for a given value, you can predict its behavior.
+</Callout>
+
+## Frequently asked questions
+
+### What exactly is an itab in Go?
+
+An itab, or interface table, is a runtime structure created for each pairing of an interface type with a concrete type that satisfies it. It points to the interface type descriptor and the concrete type descriptor, carries a copy of the concrete type's hash for fast type switches, and holds an array of function pointers, one for each method of the interface, in sorted order. Every interface value with that pairing shares the same itab, and method calls dispatch by loading a function pointer from it and calling it with the data pointer as the receiver.
+
+### What is the difference between iface and eface?
+
+Both are the two-word representation of an interface value. An iface is used for interfaces with methods and pairs an itab pointer with a data pointer, because dispatch needs the method table. An eface is used for the empty interface, any, and pairs a pointer to the concrete type descriptor with a data pointer, because there are no methods to dispatch and only the dynamic type identity matters for assertions, reflection, and garbage collection.
+
+### Why is an interface holding a nil pointer not equal to nil?
+
+Because an interface value is nil only when both of its words are nil. Storing a typed nil pointer, such as a nil *MyError, in an interface fills the itab word with the pairing for that type and stores the nil pointer in the data word. The value still carries type information, type assertions against *MyError succeed, and method calls dispatch with a nil receiver, so the comparison against nil is false. Returning the nil literal directly, instead of a typed nil variable, avoids the trap.
+
+### Do interface method calls cost much more than direct calls?
+
+Usually not much. Dispatch is a load of a function pointer from the itab plus an indirect call, with no searching at call time, and branch predictors handle stable call sites well. The larger costs, when they appear, are loss of inlining and boxing allocations when non-pointer values are converted to interfaces and escape to the heap. The compiler can devirtualize some call sites, and profile-guided optimization can guardedly specialize hot ones, so measure with realistic workloads before redesigning around dispatch cost.
+
+### Should I use interfaces or generics in new Go code?
+
+Use interfaces when behavior varies at run time or the concrete type is not known at compile time, such as I/O abstractions, plugins, and test doubles. Use generics when one algorithm should work over types known at compile time, such as containers and slice utilities, because instantiation avoids boxing and permits inlining. The two compose well: generic code can be constrained by method interfaces, and interface-based boundaries can wrap generic internals.
+
+## Conclusion
+
+Go interfaces look like a language-level convenience, but they are a precise runtime mechanism built from two words. The itab captures everything needed to treat a concrete value as an interface: which interface, which concrete type, a hash for fast switches, and the function pointers for dispatch. The data word points at the value itself, or holds it directly when it fits. Static itabs make ordinary conversions nearly free, the runtime cache manufactures pairings on demand for assertions and reflection, and the same representation explains the nil trap, equality and its panics, boxing allocations, and garbage-collector scanning. Generics did not replace this mechanism; they added a compile-time alternative for cases where types are known, while interfaces remain the tool for run-time flexibility.
+
+Keeping the two-word model in mind turns interface behavior from a list of special cases into a single coherent story. When a comparison surprises you, check both words. When an allocation appears, ask where the boxed value had to live. When choosing between an interface and a type parameter, ask whether the type is known at compile time and whether behavior truly varies. Go's design rewards that kind of clarity: small interfaces, defined where they are used, satisfied implicitly by types that never heard of them, all resting on an adapter table the runtime builds once and shares everywhere.
+
+## Free tools to try
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier)
+- [JSON to Code](https://meridianparagon.com/json-to-code)
+- [Regex Tester](https://meridianparagon.com/regex-tester)
+- [SQL Formatter](https://meridianparagon.com/sql-formatter)
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator)

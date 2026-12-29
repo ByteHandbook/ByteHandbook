@@ -1,0 +1,240 @@
+import { Callout } from '@/components/Callout';
+
+## How Kotlin Generics Variance Works: out, in, and Type-Safe Collections
+
+Generics let you write one collection, one repository, or one result type that works for many element types without giving up compile-time checking. Variance answers the next question, and it is the question that decides whether generic code is actually pleasant to use: when one type is a subtype of another, how does that relationship carry over to containers of those types? If a `Dog` is an `Animal`, is a list of dogs a list of animals? Can you pass a consumer of animals where a consumer of dogs is expected? Kotlin's answer is expressed with two small keywords, `out` and `in`, and understanding them is the difference between fighting the compiler with casts and designing APIs that accept exactly what they safely can.
+
+This article explains Kotlin generics variance from first principles. It starts with the subtype problem that makes naive answers unsound, then builds up covariance with `out`, contravariance with `in`, and invariance as the default. It covers declaration-site variance, which Kotlin borrowed and refined from C# and Scala, and use-site variance through type projections, which covers the cases Java handles with wildcards. Along the way it works through producers and consumers, the classic `List` and `MutableList` split in the Kotlin standard library, function types, star projections, reified type parameters, and the practical rules for designing your own generic APIs. By the end, compiler errors about variance should read as precise statements about safety rather than as arbitrary restrictions.
+
+![Illustration of abstract type containers with shapes flowing outward from a producer and inward into a consumer, nested subtype shapes showing safe substitution](/images/how-kotlin-generics-variance-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Variance describes how subtyping lifts to generic types: `out` means a container of a subtype can be used where a container of the supertype is expected because it only produces values, `in` means the reverse because it only consumes values, and no modifier means the type must match exactly because it does both.
+</Callout>
+
+## The problem variance solves
+
+Start with a simple hierarchy. Suppose `Animal` is an open class and `Dog` extends it. Everywhere an `Animal` is required, a `Dog` is acceptable, because a dog can do everything the `Animal` contract promises. That is ordinary subtyping, and it is uncontroversial. The trouble begins when the types are wrapped. Consider a mutable list. If a `MutableList` of `Dog` were treated as a `MutableList` of `Animal`, then code holding the animal view could add a `Cat` to it, since a cat is an animal. The original list, which other code believes contains only dogs, would now contain a cat, and the next read expecting a `Dog` would fail or, worse, silently misbehave. The container's ability to accept new elements breaks the substitution.
+
+Now consider a read-only list. If code can only take elements out, then viewing a list of dogs as a list of animals is perfectly safe: every element read really is an animal. Nothing can be inserted through the wider view, so the narrower guarantee is never violated. The difference is not the element type; it is the direction of data flow. Producers can safely widen. Consumers can safely narrow, as the next sections show. Containers that do both can do neither, and must match exactly.
+
+This is why variance exists at all. Without it, a language must choose between two bad options. It can make all generic types invariant, which is safe but forces awkward workarounds: a function that merely prints a list of animals could not accept a list of dogs, even though printing is obviously safe. Or it can make arrays covariant anyway and check writes at runtime, which is the path Java took with arrays, trading compile-time safety for a runtime exception when the bad store happens. Kotlin, like C# and Scala, takes the third path: the programmer declares, for each type parameter, which direction values flow, and the compiler verifies that the declaration is honest and then permits exactly the safe substitutions.
+
+## Covariance: out and producers
+
+A type parameter marked `out` is covariant: if `Dog` is a subtype of `Animal`, then a `Source` of `Dog` is a subtype of a `Source` of `Animal`. The keyword is a promise that the parameter is used only in out positions, meaning positions where values flow out of the object to the caller: return types of functions, and the types of read-only properties. In exchange for keeping that promise, the compiler allows the widening substitution.
+
+```kotlin
+open class Animal(val name: String)
+class Dog(name: String) : Animal(name)
+class Cat(name: String) : Animal(name)
+
+interface Source<out T> {
+    fun next(): T
+}
+
+fun printFirst(source: Source<Animal>) {
+    println(source.next().name)
+}
+
+val dogs: Source<Dog> = TODO()
+printFirst(dogs) // Allowed: Source<Dog> is a subtype of Source<Animal>
+```
+
+The example works because `printFirst` only ever receives animals from the source. Whatever the source produces is at least an animal, so the function is safe. Notice what the compiler forbids in return: `Source` cannot declare a function that accepts a `T` as a parameter, because that would be an in position, and a `Source` of `Dog` viewed as a `Source` of `Animal` could then be handed a cat. The restriction is not bureaucratic. It is exactly the condition that makes the substitution sound, and the compiler checks it mechanically across every member of the class.
+
+The most familiar covariant type in Kotlin is `List`. The read-only `List` interface is declared with `out`, so a `List` of `Dog` can be passed wherever a `List` of `Animal` is expected. This is why everyday Kotlin code rarely needs casts when handing collections to functions that only read them. The same holds for `Set`, `Collection`, `Iterable`, and `Sequence`: all are producers, all are covariant in their element type, and all can be widened freely. When you design an API that only reads from a collection, accepting the read-only covariant interface is what makes your function maximally reusable.
+
+## Contravariance: in and consumers
+
+Contravariance is the mirror image. A type parameter marked `in` is used only in in positions: function parameters, where values flow into the object. If `Dog` is a subtype of `Animal`, then a consumer of `Animal` can be used wherever a consumer of `Dog` is expected, because anything that can handle every animal can certainly handle a dog. The subtyping direction flips relative to the element types, which is what the prefix contra means.
+
+```kotlin
+interface Sink<in T> {
+    fun accept(value: T)
+}
+
+fun feedDogs(sink: Sink<Dog>) {
+    sink.accept(Dog("Rex"))
+}
+
+val animalSink: Sink<Animal> = TODO()
+feedDogs(animalSink) // Allowed: Sink<Animal> is a subtype of Sink<Dog>
+```
+
+The standard library example is `Comparable`. A comparator that can compare animals can compare dogs, so `Comparable` is declared contravariant in its type parameter, and sorting a list of dogs with an animal comparator type-checks. Function types encode the same idea: a function type is contravariant in its parameter types and covariant in its return type. A function that accepts an `Animal` and returns a `Dog` can stand in for a function that accepts a `Dog` and returns an `Animal`, because callers will only pass dogs, which it accepts, and will only expect animals back, which the returned dog satisfies.
+
+Contravariance feels backwards the first time you meet it, so it helps to anchor it in the consumer intuition. Widening what a consumer can accept is always safe for the caller, because the caller only ever supplies the narrower type. The caller of `feedDogs` promises to provide dogs; a sink prepared for any animal is more capable than required, never less. Whenever an API takes a callback, a handler, a validator, or a comparator, contravariance is what lets callers supply a general-purpose implementation where a specific one was requested.
+
+## Invariance: the default, and why MutableList needs it
+
+A type parameter with no modifier is invariant: a container of `Dog` and a container of `Animal` are unrelated types, and neither can substitute for the other. Invariance is the correct choice whenever values flow in both directions. `MutableList` is the canonical case. It produces elements through reads and consumes them through writes, so neither widening nor narrowing is sound, and Kotlin declares it invariant.
+
+```kotlin
+val dogs: MutableList<Dog> = mutableListOf(Dog("Rex"))
+val animals: MutableList<Animal> = dogs // Compile error: type mismatch
+animals.add(Cat("Tom")) // This is what the error prevents
+```
+
+That compile error is variance doing its job. In Java, the equivalent array code compiles and throws at runtime; in Kotlin, the mutable list case never compiles at all. The read-only and mutable split in the Kotlin collections hierarchy is precisely a variance design: `List` is covariant because it only produces, `MutableList` is invariant because it also consumes, and `MutableList` extends `List` so a mutable list can always be viewed read-only. The same pattern appears in `Map`, which is invariant in its key type and covariant in its value type, since values are only produced by lookups while keys are both consumed by lookups and produced by iteration over entries. Checking the variance annotations in the standard library is one of the fastest ways to build intuition, because every annotation there is a small proof about data flow.
+
+<Callout title="Producer extends, consumer super" tone="blue">
+Java programmers know the PECS rule: producer extends, consumer super. Kotlin expresses the same rule more directly. If a type parameter only produces values, mark it out. If it only consumes values, mark it in. If it does both, leave it invariant. The mnemonic and the keywords describe one idea: substitution is safe exactly when the direction of flow cannot smuggle a wrong type across the boundary.
+</Callout>
+
+## Declaration-site variance versus use-site variance
+
+Kotlin supports variance in two places, and knowing which to reach for matters. Declaration-site variance is what the previous sections described: the modifier sits on the type parameter where the class or interface is declared, and it applies everywhere the type is used. This is the right tool when the data-flow direction is an intrinsic property of the abstraction. A `Source` is always a producer; a `Sink` is always a consumer; a read-only `List` is always covariant. Declaring the variance once, at the source, means every call site benefits without writing anything extra.
+
+Use-site variance, called a type projection in Kotlin, applies the modifier at a single usage of a type whose declaration is invariant. It exists for types that do both jobs in general but are used in only one direction at a particular call site. The classic example is a copy function over mutable lists: the source list is only read and the destination list is only written, even though `MutableList` itself is invariant.
+
+```kotlin
+fun copyAll(from: MutableList<out Animal>, to: MutableList<in Animal>) {
+    for (item in from) to.add(item)
+}
+
+val dogs = mutableListOf(Dog("Rex"))
+val animals = mutableListOf<Animal>()
+copyAll(dogs, animals) // from is projected out, to is projected in
+```
+
+The projection `MutableList` of `out Animal` means: some specific subtype of `Animal`, unknown but fixed, and the compiler consequently allows reads as `Animal` while forbidding writes, since the exact element type is not known. The projection with `in` means some supertype of `Animal`, so writes of `Animal` are allowed while reads come back as the top type `Any?`, since nothing narrower is guaranteed. These are exactly Java's wildcards with extends and super, respelled to match the declaration-site keywords, and they carry the same restrictions. Prefer declaration-site variance when you own the type and the direction is inherent; reach for projections when you are consuming an invariant type in a one-directional way at a specific call.
+
+## Star projections and unknown types
+
+Sometimes you do not care about the element type at all. You want to ask a list for its size, check whether it is empty, or print whatever it holds. Kotlin's star projection, written as an asterisk in place of the type argument, means the type argument is unknown but safely bounded. For a covariant parameter, reading through a star projection yields the parameter's upper bound. For a contravariant parameter, writing is impossible because no value is known to fit. For an invariant parameter, reads yield the upper bound and writes are forbidden, which together make the star projection the safe way to say a container of something.
+
+```kotlin
+fun describe(items: List<*>) {
+    println("Size: " + items.size)
+    val first: Any? = items.firstOrNull()
+    println(first)
+}
+```
+
+Star projections appear constantly in real code, often without being noticed: checking whether a value is a list at runtime, handling heterogeneous collections of callbacks, or writing utility functions over containers of any element type. They are also the honest replacement for raw types from Java. Where Java lets you drop type arguments and lose all checking, Kotlin makes you write the star and keeps the restrictions that follow from not knowing the type. If you find yourself wanting to write through a star projection, that is a signal the function actually needs a named type parameter instead.
+
+## How the compiler checks positions
+
+Variance annotations would be worthless if they were merely advisory, so the compiler verifies that a parameter marked `out` never appears in an in position, and vice versa. The notion of position is recursive, which is where the subtlety lives. A type parameter's position flips each time it passes through a contravariant parameter of another generic type, and stays the same through a covariant one. Function parameters are in positions and return types are out positions, so a parameter that appears as the parameter of a function type stored in a property has effectively flipped twice in some designs, and the compiler tracks all of it.
+
+```kotlin
+class Box<out T>(private val value: T) {
+    fun get(): T = value
+    // fun set(newValue: T) {} // Error: T is declared out but used in in position
+}
+
+class Handler<in T> {
+    fun handle(value: T) { /* consume value */ }
+    // fun current(): T = TODO() // Error: T is declared in but used in out position
+}
+```
+
+Private members are exempt from the position check, because they cannot be reached through the widened view, so a covariant class may store its produced values in a private mutable structure internally. Constructor parameters that are not properties are also fine, since they are consumed once at construction, before any substitution can occur. There is also a deliberate escape hatch: the `UnsafeVariance` annotation suppresses the check for a specific use, and the standard library uses it in a few places where the implementers know a use is safe for reasons the position rules cannot see, such as a contains check on a covariant collection that only compares for equality. It should be treated as exactly what its name says. If you reach for it in your own code, you are claiming a proof the compiler cannot check, and the burden of that proof is on you.
+
+## Variance in function types and callbacks
+
+Function types deserve a closer look because they are where variance pays off daily without being named. As noted, a function type is contravariant in its parameters and covariant in its return type, and Kotlin declares the built-in function interfaces accordingly. This is why a lambda that handles a broad type can be passed where a handler for a narrow type is expected, and why a factory producing a specific subtype satisfies a request for a factory producing the supertype.
+
+```kotlin
+val animalHandler: (Animal) -> String = { it.name }
+val dogHandler: (Dog) -> Animal = animalHandler // Safe in both directions
+
+fun register(handler: (Dog) -> Unit) { /* ... */ }
+register { dog -> println(dog.name) }
+val generalHandler: (Animal) -> Unit = { println(it.name) }
+register(generalHandler) // A general handler fits a specific slot
+```
+
+The practical consequence for API design is that callback parameters rarely need explicit variance annotations from you, because the function type already carries the right variance. What does need care is wrapping callbacks in your own generic types. If you define an event listener interface with a type parameter that only appears as a method parameter, mark it `in`, and callers will be able to register general listeners for specific events. If you define a provider or factory interface whose parameter only appears as a return type, mark it `out`, and specific providers will fit general slots. Getting these two annotations right is most of what makes a generic Kotlin API feel flexible instead of rigid.
+
+## Reified type parameters and erasure
+
+Variance is a compile-time discipline, and it interacts with type erasure in ways worth understanding. On the JVM, generic type arguments are erased at runtime, so a list of dogs and a list of animals are the same class, and a runtime check cannot distinguish them. Kotlin forbids `is` checks against parameterized types for this reason, directing you to star projections instead. Inline functions with reified type parameters are the exception: the compiler copies the function body to each call site with the concrete type substituted, so the type is available at runtime inside that function.
+
+```kotlin
+inline fun <reified T> List<*>.filterIsInstanceOf(): List<T> {
+    val result = mutableListOf<T>()
+    for (item in this) {
+        if (item is T) result.add(item)
+    }
+    return result
+}
+```
+
+Reification and variance solve different problems and compose cleanly. Variance governs which substitutions the compiler permits between parameterized types. Reification recovers a concrete type at runtime inside an inline function. A covariant producer can be consumed by a reified filter, and the result is a list of the filtered subtype, with both mechanisms each doing the half of the work they are suited for. What reification cannot do is resurrect the element type of an arbitrary container passed in from elsewhere; it only knows the type named at the call site. Designs that need runtime element types for stored containers must carry a class reference explicitly, variance annotations notwithstanding.
+
+## A comparison of the three variances
+
+The following table collects the rules in one place. It assumes `Dog` is a subtype of `Animal` and asks, for each variance, which substitutions are permitted and what operations remain available through the substituted view.
+
+| Variance | Keyword | Safe substitution | Reads yield | Writes accept |
+| --- | --- | --- | --- | --- |
+| Covariant | out | Container of Dog as container of Animal | Animal | Nothing through the widened view |
+| Contravariant | in | Container of Animal as container of Dog | Any? at best | Dog |
+| Invariant | none | Only the exact same type argument | The exact type | The exact type |
+| Star projection | asterisk | Any container, type unknown | The upper bound | Nothing |
+
+Read the table as a conservation law. Widening a producer is safe because reads only become less specific. Narrowing a consumer is safe because writes only become more specific. Doing both at once, which is what an invariant container would need, breaks one direction or the other, so the language refuses. Every variance error you will ever see is an instance of this table: some substitution was requested that would let a value of the wrong type cross a boundary, and the annotation that would permit it does not match the direction values actually flow.
+
+## Designing generic APIs with variance
+
+Good variance design starts by asking, for each type parameter, a single question: does this abstraction produce values of the parameter type, consume them, or both? Result and state wrappers, such as a success-or-error type or an observable value holder, usually produce, so their parameter is `out`, which lets a success holding a dog be treated as a success holding an animal. Validators, serializers that only write, comparators, and event handlers consume, so their parameter is `in`. Repositories and caches typically do both, reading and writing the same entity type, so they stay invariant, and callers who need flexibility at a specific call site can use projections.
+
+A few habits prevent most friction. Accept read-only collection interfaces in function parameters unless the function truly mutates the collection, because the covariant read-only type accepts strictly more callers. Return read-only types as well, so callers can widen results freely and your implementation stays free to change. When a class genuinely needs both directions but most uses need one, consider splitting it into a producer interface and a consumer interface, the way the standard library split `List` from `MutableList`; the split costs a little surface area and buys variance for every consumer of the read side. Finally, when the compiler rejects a substitution, resist the cast. The error is usually pointing at a real design question about flow direction, and answering that question with an annotation or an interface split produces code that is both safer and easier to call.
+
+There is one more subtlety worth naming: variance annotations are part of your public API contract. Changing a parameter from invariant to covariant later is generally compatible for callers, since it only permits more substitutions, but the reverse breaks call sites. Adding a member that uses the parameter in the opposite position to a covariant interface is a breaking change in disguise, because it forces the annotation off. Treat the annotation as a promise about the abstraction's future shape, and only make it when the direction of flow is truly intrinsic to what the type is.
+
+## Common errors and how to read them
+
+Variance errors have a recognizable shape, and translating them into flow language makes them quick to fix. An error saying a type parameter is declared as `out` but occurs in an in position means some member accepts the parameter type where callers could supply a wrong value through a widened view; either the member does not belong on this interface, or the annotation is wrong. An error that a list of one type cannot be assigned to a mutable list of another means invariance is blocking a substitution that would allow bad writes; the fix is usually to accept the read-only interface, or to copy into a new mutable list of the wider type. An error that a projected type cannot be written to means the exact element type is unknown at that call site; the fix is a named type parameter so the compiler knows what it is dealing with.
+
+```kotlin
+fun printAnimals(animals: List<Animal>) {
+    for (animal in animals) println(animal.name)
+}
+
+val dogs = listOf(Dog("Rex"), Dog("Fido"))
+printAnimals(dogs) // Works: List is covariant
+
+val mutableDogs = mutableListOf(Dog("Rex"))
+printAnimals(mutableDogs) // Works: MutableList is a List
+```
+
+Notice that both calls succeed because the parameter type is the covariant read-only interface. Had the function demanded a mutable list, both would have failed for no safety benefit, since the function never writes. This small example is the whole design philosophy in miniature: ask for the weakest, most variance-friendly type that supports what you actually do, and the compiler will let the widest range of callers in.
+
+## Frequently asked questions
+
+### What is the difference between out and in in Kotlin?
+
+The `out` modifier marks a type parameter as covariant, meaning it is only produced, so a container of a subtype can be used where a container of the supertype is expected, as with a read-only list of dogs passed as a list of animals. The `in` modifier marks a parameter as contravariant, meaning it is only consumed, so a container of a supertype can be used where a container of a subtype is expected, as with an animal handler used where a dog handler is required. With no modifier the parameter is invariant and the type argument must match exactly.
+
+### Why is MutableList invariant while List is covariant?
+
+Because `MutableList` both produces elements when you read and consumes elements when you write. If a mutable list of dogs could be viewed as a mutable list of animals, code could add a cat through the animal view and corrupt the dog list. The read-only `List` interface only produces elements, so widening it is safe and it is declared covariant. The split between the two interfaces exists largely to make this variance distinction expressible.
+
+### When should I use a type projection instead of declaration-site variance?
+
+Use declaration-site variance when the direction of flow is intrinsic to the type you are declaring, such as a producer interface that is always covariant. Use a type projection at a call site when the type itself is invariant because it does both jobs, but this particular use only reads or only writes. The copy function over mutable lists is the standard example: the source is projected with `out` because it is only read, and the destination with `in` because it is only written.
+
+### What does a star projection mean?
+
+A star projection means the type argument is unknown. You can still use members that do not depend on the exact type, such as asking a list for its size, and reads return the parameter's upper bound, but you cannot write values into the container because no value is known to fit the unknown type. It is the safe Kotlin replacement for Java raw types and the right tool when the element type genuinely does not matter.
+
+### How does variance relate to Java wildcards?
+
+They express the same underlying rule. Java writes the modifier at each use site with wildcards: extends for producers and super for consumers, summarized by the PECS mnemonic. Kotlin additionally lets you declare variance once on the type parameter itself, so call sites need no annotation when the direction is inherent to the type, and it spells use-site projections with the same `out` and `in` keywords. Kotlin code therefore tends to need far fewer annotations at call sites than equivalent Java code.
+
+## Conclusion
+
+Kotlin generics variance is a small mechanism with an outsized effect on how APIs feel. Two keywords capture the direction values flow through a generic type, and from that single fact the compiler derives exactly which substitutions are safe: producers widen, consumers narrow, and containers that do both match exactly. Declaration-site variance puts the fact where it belongs, on the abstraction itself, so call sites stay clean; type projections and star projections handle the cases where a single use is narrower than the type's general contract. The standard library's split between covariant read-only collections and invariant mutable ones shows the philosophy at work in code you use every day.
+
+The practical payoff is APIs that accept what they safely can and reject, at compile time, the substitutions that would smuggle wrong types across a boundary. When a variance error appears, read it as a statement about flow direction and answer it with an annotation, a read-only interface, or a projection rather than a cast. Ayman AL Aziz publishes ByteHandbook to work through ideas like this in depth, and MeridianParagon provides the free tools linked below for the everyday code-formatting and text work around them. Master `out` and `in`, and generic Kotlin stops being a negotiation with the compiler and becomes what it was designed to be: precise, flexible, and safe by construction.
+
+## Free tools to try
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier)
+- [JSON to Code](https://meridianparagon.com/json-to-code)
+- [Regex Tester](https://meridianparagon.com/regex-tester)
+- [SQL Formatter](https://meridianparagon.com/sql-formatter)
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator)
