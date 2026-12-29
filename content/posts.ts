@@ -1,3 +1,13 @@
+import HowNearMemoryComputingWorks from './posts/how-near-memory-computing-works.mdx';
+import HowDistrictHeatingNetworksWork from './posts/how-district-heating-networks-work.mdx';
+import HowSelfAskPromptingWorks from './posts/how-self-ask-prompting-works.mdx';
+import HowVolumetricDisplaysWork from './posts/how-volumetric-displays-work.mdx';
+import HowCssLightDarkFunctionWorks from './posts/how-css-light-dark-function-works.mdx';
+import HowStarjackingAttacksWork from './posts/how-starjacking-attacks-work.mdx';
+import HowRangeTreesWork from './posts/how-range-trees-work.mdx';
+import HowAutomatedSortationSystemsWork from './posts/how-automated-sortation-systems-work.mdx';
+import HowRustTraitObjectsWork from './posts/how-rust-trait-objects-work.mdx';
+import HowEmotionPromptAndPersonaPromptingWork from './posts/how-emotionprompt-and-persona-prompting-work.mdx';
 import HowInMemoryComputingWorks from './posts/how-in-memory-computing-works.mdx';
 import HowAirSourceHeatPumpsWork from './posts/how-air-source-heat-pumps-work.mdx';
 import HowSelfDebateAndSocraticPromptingWork from './posts/how-self-debate-and-socratic-prompting-work.mdx';
@@ -379,6 +389,86 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-near-memory-computing-works',
+    tags: ['near-memory computing','memory wall','hbm','computer architecture'],
+    title: 'How Near-Memory Computing Works: Logic Beside the Memory Stack',
+    description: 'Near-memory computing places processing logic beside or beneath memory stacks, cutting the data-movement cost that dominates modern workloads from AI inference to graph analytics.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-near-memory-computing-works.jpg', popular: 90, Content: HowNearMemoryComputingWorks,
+  },
+  {
+    slug: 'how-district-heating-networks-work',
+    tags: ['district heating','energy networks','heat pumps','cities'],
+    title: 'How District Heating Networks Work: One Plant, a Whole City of Warmth',
+    description: 'District heating networks pipe hot water from central plants and recovered waste heat through insulated underground mains, heating whole neighborhoods more efficiently than individual boilers.',
+    category: 'Technology', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-district-heating-networks-work.jpg', popular: 90, Content: HowDistrictHeatingNetworksWork,
+  },
+  {
+    slug: 'how-self-ask-prompting-works',
+    tags: ['prompting','llm reasoning','self-ask','question decomposition'],
+    title: 'How Self-Ask Prompting Works: Models That Interview Themselves',
+    description: 'Self-ask prompting teaches language models to decompose hard questions into explicit follow-up questions, answer each one, and only then commit to a final answer.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-self-ask-prompting-works.jpg', popular: 90, Content: HowSelfAskPromptingWorks,
+  },
+  {
+    slug: 'how-volumetric-displays-work',
+    tags: ['volumetric displays','3d displays','light field','display technology'],
+    title: 'How Volumetric Displays Work: True 3D Images in Open Space',
+    description: 'Volumetric displays create images that occupy real three-dimensional space, using swept surfaces, layered panels, and plasma points to give every viewer correct parallax without glasses.',
+    category: 'Technology', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-volumetric-displays-work.jpg', popular: 90, Content: HowVolumetricDisplaysWork,
+  },
+  {
+    slug: 'how-css-light-dark-function-works',
+    tags: ['css','light-dark','color-scheme','dark mode'],
+    title: 'How the CSS light-dark() Function Works: One Value, Both Color Schemes',
+    description: 'The CSS light-dark() function returns one color in light mode and another in dark mode, collapsing duplicated theme rules into single declarations driven by color-scheme.',
+    category: 'Web Development', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-light-dark-function-works.jpg', popular: 90, Content: HowCssLightDarkFunctionWorks,
+  },
+  {
+    slug: 'how-starjacking-attacks-work',
+    tags: ['supply chain attacks','starjacking','package security','open source'],
+    title: 'How Starjacking Attacks Work: Borrowed Stars, Malicious Packages',
+    description: 'Starjacking attacks link malicious packages to popular repositories they do not own, borrowing stars and reputation to trick developers into installing attacker-controlled code.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-starjacking-attacks-work.jpg', popular: 90, Content: HowStarjackingAttacksWork,
+  },
+  {
+    slug: 'how-range-trees-work',
+    tags: ['data structures','range trees','computational geometry','algorithms'],
+    title: 'How Range Trees Work: Answering Rectangle Queries in Logarithmic Time',
+    description: 'Range trees nest balanced search trees inside one another to report every point inside a query rectangle in logarithmic time, trading memory for speed in geometric search.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 30, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-range-trees-work.jpg', popular: 90, Content: HowRangeTreesWork,
+  },
+  {
+    slug: 'how-automated-sortation-systems-work',
+    tags: ['warehouse automation','sortation','logistics','conveyors'],
+    title: 'How Automated Sortation Systems Work: Thousands of Parcels an Hour',
+    description: 'Automated sortation systems scan, induct, and divert thousands of parcels per hour using cross-belt, tilt-tray, and shoe sorters orchestrated by warehouse control software.',
+    category: 'Technology', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-automated-sortation-systems-work.jpg', popular: 90, Content: HowAutomatedSortationSystemsWork,
+  },
+  {
+    slug: 'how-rust-trait-objects-work',
+    tags: ['rust','trait objects','dynamic dispatch','vtable'],
+    title: 'How Rust Trait Objects Work: Dynamic Dispatch Without a Runtime',
+    description: 'Rust trait objects pair a data pointer with a vtable pointer, enabling heterogeneous collections and plugin architectures while keeping dynamic dispatch explicit and zero-cost elsewhere.',
+    category: 'Programming', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rust-trait-objects-work.jpg', popular: 90, Content: HowRustTraitObjectsWork,
+  },
+  {
+    slug: 'how-emotionprompt-and-persona-prompting-work',
+    tags: ['prompting','emotionprompt','persona prompting','llm behavior'],
+    title: 'How EmotionPrompt and Persona Prompting Work: Steering Models With Framing',
+    description: 'EmotionPrompt and persona prompting steer language models through emotional stakes and role framing, with measurable gains in some studies and mixed evidence in others.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-emotionprompt-and-persona-prompting-work.jpg', popular: 90, Content: HowEmotionPromptAndPersonaPromptingWork,
+  },
   {
     slug: 'how-in-memory-computing-works',
     tags: ['in-memory computing', 'processing in memory', 'memory wall', 'computer architecture'],
