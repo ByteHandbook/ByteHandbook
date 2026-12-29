@@ -1,0 +1,381 @@
+import { Callout } from '@/components/Callout';
+
+## The animation that could see the scroll, but not reach it
+
+Scroll-driven animations are one of the most satisfying additions to modern CSS. For years, the canonical way to make a reading progress bar, a parallax hero, a header that shrinks as you scroll, or a card that fades in as it enters the viewport was to attach a scroll event listener in JavaScript, read scroll positions on every frame, throttle the work with `requestAnimationFrame`, and then write styles back to the DOM. It worked, but it was fragile, it ran on the main thread where it competed with everything else your page was doing, and it was remarkably easy to get subtly wrong: jank on low-end phones, layout thrashing from reading geometry after writing styles, animations that desynchronized from the actual scroll position during momentum scrolling, and a steady drip of bugs around resize, orientation change, and nested scrollers.
+
+CSS scroll-driven animations replace that entire apparatus with a declarative model. Instead of an animation advancing with the clock, it advances with a **timeline** whose progress is derived from scrolling. A `scroll()` timeline maps the scroll position of a scroller to animation progress. A `view()` timeline maps an element's journey through a scrollport — entering, crossing, and leaving — to animation progress. The browser can run these animations on the compositor thread, perfectly synchronized with scrolling, with no JavaScript at all.
+
+That model is elegant right up until you try to build a real interface with it. Consider the most common scroll-driven effect on the web: a progress bar fixed to the top of the page that fills as you scroll through an article. The element that scrolls is the document. The element that animates is the progress bar. In many layouts those two elements are close relatives, and everything works. But consider a slightly more realistic layout: a two-column app shell where the left sidebar contains navigation and a mini progress indicator, and the right column is the independently scrolling article. The indicator lives in the sidebar. The scroller lives in the main column. They are cousins, not ancestor and descendant. Under the original rules of scroll-driven animations, the indicator simply cannot reference the article's scroll timeline. The timeline exists, the animation exists, but CSS has no way to connect them.
+
+That gap is exactly what **animation timeline scopes** close. The `timeline-scope` property lets an ancestor declare that named scroll and view timelines defined anywhere inside it should be visible to all of its descendants, not just to the element that defines the timeline and its own descendants. It sounds like a small bookkeeping feature. In practice it is the difference between scroll-driven animations being a demo-friendly trick for simple pages and being a reliable tool for component-based interfaces, where the element that scrolls and the element that reacts are routinely in different subtrees.
+
+This article explains how timeline scopes work in depth: what scroll and view timelines are, why named timelines were originally scoped so narrowly, how `timeline-scope` changes name resolution, how to use it for progress indicators, carousels, sticky headers, and section navigation, what happens with duplicate names and shadowing, how it interacts with the cascade and shadow DOM, and how to fall back gracefully in browsers that do not support it yet. If you have ever written a scroll listener just to move a progress bar in a sidebar, this is the feature that lets you delete it.
+
+![Illustration of a browser window with a long scrolling page, a glowing vertical scroll timeline rail with named markers, and floating CSS code cards](/images/how-css-animation-timeline-scopes-work.jpg)
+
+## A short history: from scroll listeners to timelines
+
+To understand why scopes exist, it helps to understand the model they extend. A conventional CSS animation has a timeline based on time. When you write `animation: fade 2s linear`, the browser creates a timeline that starts when the animation is applied and advances in real time; the animation's progress is elapsed time divided by duration, modified by delay, iteration count, direction, and fill mode. The Web Animations API generalizes this: every animation has a timeline, and by default that timeline is the document timeline, which is just the clock.
+
+Scroll-driven animations, standardized in the CSS Scroll-Driven Animations Module Level 1, introduce two new kinds of timeline. A **scroll progress timeline** is tied to a scroll container: its progress is 0% when the scroller is at the start of its scrollable overflow and 100% when it reaches the end. A **view progress timeline** is tied to a subject element's position within a scrollport: its progress describes how far the subject has traveled through the visible region. You attach either kind to an animation with the `animation-timeline` property, and from that moment the animation's progress is scrubbed by scrolling instead of by the clock. Duration becomes mostly irrelevant — the timeline defines the range — and effects like `animation-range` let you say which portion of the timeline the animation should occupy.
+
+There are two ways to reference these timelines. The anonymous forms, `animation-timeline: scroll()` and `animation-timeline: view()`, create a timeline on the spot based on the animated element's own nearest scroller or its own position. They are perfect for self-contained effects: an element fading in as it enters the viewport needs nothing more than `view()`. The named forms use `scroll-timeline-name` and `view-timeline-name` to give a timeline a custom identifier — a name beginning with two dashes, like `--article-scroll` — and then other elements reference it with `animation-timeline: --article-scroll`. Named timelines are what make cross-element effects possible: one element scrolls, another animates.
+
+The catch, and the reason this article exists, is the scoping rule for those names. Originally, a named timeline was only visible to the element that defined it and to that element's descendants. That rule was not arbitrary. CSS identifiers that can be referenced across elements — think of how `anchor-name` works for anchor positioning, or how counters and custom properties behave — generally need some scoping discipline, otherwise any element anywhere could accidentally capture a reference meant for something else, and large pages with repeated components would become a minefield of name collisions. Descendant-only scoping is safe and predictable. It is also, for real layouts, frequently useless.
+
+<Callout title="The one-sentence version" tone="green">
+  `timeline-scope` lets a common ancestor widen the visibility of named scroll and view timelines so that any descendant of that ancestor — including elements in completely different subtrees from the scroller — can animate in response to them.
+</Callout>
+
+## The layout problem in concrete terms
+
+Let us make the problem concrete with the app-shell layout. Imagine a documentation site. The page itself does not scroll; instead, a `main` element with `overflow-y: auto` contains the article and scrolls internally, while a fixed sidebar shows the table of contents with a thin progress track that fills as you read. The markup looks like this:
+
+```html
+<div class="app">
+  <aside class="sidebar">
+    <nav>...</nav>
+    <div class="progress"><div class="progress-fill"></div></div>
+  </aside>
+  <main class="article-scroller">
+    <article>... very long content ...</article>
+  </main>
+</div>
+```
+
+You want `.progress-fill` to scale from 0 to 1 horizontally as `.article-scroller` scrolls from top to bottom. The natural CSS is to name the scroller's timeline and reference it from the fill:
+
+```css
+.article-scroller {
+  overflow-y: auto;
+  scroll-timeline-name: --article;
+  scroll-timeline-axis: block;
+}
+
+.progress-fill {
+  transform-origin: left;
+  animation: grow linear both;
+  animation-timeline: --article;
+}
+
+@keyframes grow {
+  from { transform: scaleX(0); }
+  to   { transform: scaleX(1); }
+}
+```
+
+Under the original scoping rules, this does nothing. The name `--article` is defined on `.article-scroller`, so it is visible to `.article-scroller` and its descendants — the article content — but `.progress-fill` is inside `.sidebar`, a sibling subtree. The reference cannot resolve, the animation has no timeline, and the fill sits at its un-animated state. Developers hitting this wall had three bad options: restructure the DOM so the indicator became a descendant of the scroller (often impossible without breaking layout, accessibility order, or component boundaries), move the scroller up to an ancestor that also contained the indicator (changing the whole page's scrolling behavior), or give up and go back to JavaScript scroll listeners.
+
+`timeline-scope` provides the fourth option. You declare the scope on the common ancestor, `.app`, and the name becomes visible throughout that subtree:
+
+```css
+.app {
+  timeline-scope: --article;
+}
+```
+
+That single declaration is the entire fix. Now `.progress-fill` can resolve `--article` even though it is not a descendant of the scroller, because both the definition and the reference live inside the scope that `.app` establishes. The DOM stays semantic, the components stay decoupled, and the animation runs on the compositor with no script.
+
+Notice what `timeline-scope` does not do. It does not create a timeline. It does not move the timeline. It purely controls **name visibility**: which elements are allowed to resolve a given timeline name to a given timeline definition. That separation — definition on the scroller, visibility granted by an ancestor, consumption anywhere in scope — is the core idea, and everything else in this article is a consequence of it.
+
+## Scroll timelines and view timelines, properly introduced
+
+Before going deeper into scopes, it is worth being precise about the two timeline types, because scopes apply to both and the interesting use cases differ.
+
+A **scroll timeline** measures a scroller. You create one by setting `scroll-timeline-name` on a scroll container, optionally with `scroll-timeline-axis` to choose the block or inline axis (or the physical `x`/`y` axes). The shorthand `scroll-timeline: --name block` sets both. Progress runs from 0% at the start of the scrollable overflow to 100% at the end. If the container does not actually overflow — the content fits — the timeline is inactive and animations attached to it do not progress, which is usually the behavior you want: a progress bar for a page that fits on one screen has nothing to report.
+
+A **view timeline** measures a subject element's passage through a scrollport. You create one with `view-timeline-name` on the subject, again with an optional axis, and optionally `view-timeline-inset` to shrink or grow the effective scrollport — useful when a sticky header covers the top of the viewport and you want "entering" to mean entering the area below the header. View timelines have named ranges that describe phases of the journey: `entry` (the subject is coming into view), `exit` (it is leaving), `cover` (the whole journey from first pixel visible to last pixel gone), `contain` (the subject is fully contained within the scrollport, or fully covering it if larger), plus `entry-crossing` and `exit-crossing` for the moments the subject crosses the scrollport edges. Animations reference these ranges through `animation-range`, for example `animation-range: entry 0% entry 100%` for a fade-in that completes exactly when the element is fully visible.
+
+The anonymous functions mirror these: `scroll()` with optional arguments like `scroll(nearest block)` or `scroll(root)`, and `view()` with optional axis and inset. Anonymous timelines need no names and therefore no scopes; they are inherently local. Scopes only matter for named timelines, which is to say, for effects where the thing that scrolls and the thing that animates are different elements. That is precisely the category of effect that component-based design produces constantly.
+
+| Feature | Scroll timeline | View timeline |
+| --- | --- | --- |
+| Defined by | `scroll-timeline-name` on a scroll container | `view-timeline-name` on a subject element |
+| Progress means | How far the container has scrolled | How far the subject has traveled through the scrollport |
+| Typical use | Progress bars, shrinking headers, parallax tied to page scroll | Reveal-on-enter, exit fades, per-section highlighting |
+| Ranges | Single 0–100% range | `entry`, `exit`, `cover`, `contain`, crossing ranges |
+| Needs a scope when | The animated element is outside the scroller's subtree | The animated element is not a descendant of the subject |
+| Anonymous form | `scroll()` | `view()` |
+
+## How name resolution actually works
+
+With the pieces in place, we can describe the resolution algorithm precisely, because most confusion about `timeline-scope` comes from a fuzzy mental model of it.
+
+Every named timeline definition — a `scroll-timeline-name` or `view-timeline-name` with a value like `--article` — registers that name in a scope. By default, the scope is the defining element and its descendants: a descendant referencing `--article` finds the nearest ancestor-or-self definition with that name. This is analogous to how CSS custom properties inherit, except that timeline names do not inherit as values; instead, the reference is resolved by searching upward through ancestors for a definition.
+
+When an ancestor declares `timeline-scope: --article`, it changes the registration. The definition of `--article` found within that ancestor's subtree is now hoisted, in effect, to the ancestor itself: the name becomes resolvable from any descendant of the ancestor, as if the timeline were defined on the ancestor. The scroller still owns the timeline and still drives its progress; only the visibility changes. If you think in terms of programming languages, `timeline-scope` is like an export declaration: the timeline is defined in one module, and the scope declaration publishes it to a wider namespace.
+
+Several consequences follow. First, the scope must be declared on an ancestor of **both** the defining element and every referencing element. Declaring it on the scroller itself does nothing useful, because the scroller's subtree was already able to see the name. Declaring it on the referencing element does nothing either; visibility is granted from above, not requested from below. The declaration belongs on the lowest common ancestor of definer and consumer, or higher if that is more convenient.
+
+Second, you can scope multiple names at once with a comma-separated list, `timeline-scope: --article, --gallery, --hero;`, and each name is hoisted independently. Third, the special value `all` — `timeline-scope: all;` — hoists every named timeline defined in the subtree. That is convenient for small demos and dangerous in large applications, because it maximizes the chance of accidental collisions; we will return to that trade-off later.
+
+Fourth, and most importantly for component design, scopes nest. If an inner component declares its own `timeline-scope` for a name, definitions inside that component resolve within it and shadow any outer definition of the same name for elements inside the inner scope. This gives you the same encapsulation discipline as lexical scoping in programming: a reusable carousel component can use the name `--carousel` internally, declare a scope on its root, and be instantiated ten times on one page without the instances interfering, because each instance's references resolve to the definition inside its own scope.
+
+<Callout title="Think of it as an export, not a move" tone="blue">
+  `timeline-scope` never changes which element scrolls or which element is the view subject. It only changes where the timeline's name can be resolved. If an effect is not working, check the three roles separately: definition on the scroller or subject, scope on a common ancestor, reference on the animated element.
+</Callout>
+
+## A complete worked example: sidebar progress without JavaScript
+
+Let us build the documentation layout end to end, including the details that separate a demo from production code. The markup keeps the progress indicator in the sidebar for visual and semantic reasons, while the article scrolls independently.
+
+```html
+<div class="docs">
+  <aside class="docs-sidebar">
+    <h2>On this page</h2>
+    <nav aria-label="Table of contents">...</nav>
+    <div class="reading-progress" aria-hidden="true">
+      <span class="reading-progress-fill"></span>
+    </div>
+  </aside>
+  <main class="docs-main">
+    <article>...</article>
+  </main>
+</div>
+```
+
+```css
+.docs {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  height: 100dvh;
+  /* Publish the article's timeline to the whole layout */
+  timeline-scope: --docs-scroll;
+}
+
+.docs-main {
+  overflow-y: auto;
+  scroll-timeline-name: --docs-scroll;
+  scroll-timeline-axis: block;
+}
+
+.reading-progress {
+  height: 4px;
+  background: color-mix(in srgb, currentColor 15%, transparent);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.reading-progress-fill {
+  display: block;
+  height: 100%;
+  background: currentColor;
+  transform-origin: left center;
+  animation: reading-progress linear both;
+  animation-timeline: --docs-scroll;
+}
+
+@keyframes reading-progress {
+  from { transform: scaleX(0); }
+  to   { transform: scaleX(1); }
+}
+```
+
+A few details deserve attention. The `both` fill mode matters: without it, the animation might not apply its first keyframe before the timeline starts or its last after it ends, causing the fill to flash at full width. With scroll timelines, `animation-fill-mode: both` is the safe default for scrubbed effects. The `linear` timing function matters too, because any easing would distort the mapping between scroll position and fill width; a progress bar should be an honest gauge. The `aria-hidden` attribute reflects that the bar is decorative — screen reader users get position information from headings and landmarks, and a constantly changing visual gauge should not become noise in the accessibility tree. And the scope declaration sits on `.docs`, the grid container that is the common ancestor of sidebar and main, which is exactly where the model wants it.
+
+Remove the one `timeline-scope` line and the effect silently dies — no console error, no invalid property warning, just an animation whose timeline reference cannot resolve. That silence is the single most common debugging experience with this feature, and it is why understanding the three roles matters more than memorizing syntax.
+
+## View timelines across subtrees: highlighting the current section
+
+Scroll timelines measure containers; view timelines measure subjects. Scopes are equally valuable for view timelines, and the flagship use case is scrollspy — highlighting the table-of-contents entry for the section currently on screen. Traditionally scrollspy meant an `IntersectionObserver` in JavaScript plus a pile of edge-case handling. With named view timelines and scopes, each section can publish its own view timeline, and the corresponding nav link, living in a completely different subtree, can animate based on it.
+
+```html
+<div class="docs">
+  <aside>
+    <nav>
+      <a class="toc-link toc-link--intro" href="#intro">Introduction</a>
+      <a class="toc-link toc-link--usage" href="#usage">Usage</a>
+    </nav>
+  </aside>
+  <main class="docs-main">
+    <section id="intro" class="section section--intro">...</section>
+    <section id="usage" class="section section--usage">...</section>
+  </main>
+</div>
+```
+
+```css
+.docs {
+  timeline-scope: --section-intro, --section-usage;
+}
+
+.section--intro { view-timeline-name: --section-intro; }
+.section--usage { view-timeline-name: --section-usage; }
+
+.toc-link {
+  animation: toc-active linear both;
+}
+
+.toc-link--intro {
+  animation-timeline: --section-intro;
+  animation-range: entry 0% exit 100%;
+}
+
+.toc-link--usage {
+  animation-timeline: --section-usage;
+  animation-range: entry 0% exit 100%;
+}
+
+@keyframes toc-active {
+  0%, 100% { opacity: 0.55; font-weight: 400; }
+  10%, 90% { opacity: 1; font-weight: 700; }
+}
+```
+
+The keyframes describe a plateau: the link fades up to full emphasis shortly after its section starts entering, stays emphasized while the section crosses the scrollport, and relaxes as the section exits. Because each section publishes a distinctly named timeline and the scope on `.docs` makes all of them visible in the sidebar, the nav needs no JavaScript and stays perfectly synchronized even during fast scrolling, find-in-page jumps, or anchor navigation.
+
+Real scrollspy has subtleties this sketch omits — very tall sections, several short sections visible at once, the last section that can never scroll to the top — and `view-timeline-inset` plus careful `animation-range` choices are how you tune them. Insetting the view timeline by, say, the top 40% of the scrollport makes "active" mean "in the upper portion of the screen," which matches how readers perceive the current section. The important architectural point stands regardless of tuning: without scopes, the nav links could never reference timelines defined on sections in another subtree, and the whole technique collapses back to JavaScript.
+
+## Carousels, galleries, and other horizontal scrollers
+
+Horizontal scrollers are the other place scopes shine, because carousel controls almost never live inside the scrolling track. A typical carousel has a viewport that scrolls horizontally with scroll snapping, and below or beside it, a row of dots or a progress thumb indicating position. The dots are siblings of the scroller, not descendants, so once again the default scoping blocks the connection.
+
+```css
+.carousel {
+  timeline-scope: --carousel-scroll;
+}
+
+.carousel-track {
+  display: flex;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scroll-timeline-name: --carousel-scroll;
+  scroll-timeline-axis: inline;
+}
+
+.carousel-progress-thumb {
+  animation: carousel-thumb linear both;
+  animation-timeline: --carousel-scroll;
+}
+
+@keyframes carousel-thumb {
+  from { transform: translateX(0); }
+  to   { transform: translateX(300%); }
+}
+```
+
+The same pattern drives "scroll for more" hints that fade out once the user starts scrolling, edge shadows that appear when there is more content in a direction, and thumbnail strips that highlight the currently visible slide — the last of these using a view timeline per slide, scoped up to the carousel root so the thumbnail strip can consume them. In each case the component root declares the scope, which is a clean convention: **the component that owns both the scroller and the indicators declares the scope on its root element**. That convention scales from a carousel to a full app shell, and it keeps timeline names as an internal implementation detail of the component.
+
+## Duplicate names, shadowing, and the cascade
+
+Any naming system needs rules for collisions, and timeline scopes follow a principle familiar from CSS itself: the nearest definition wins. When an element references `--article`, resolution searches outward through ancestors, and at each level considers definitions visible there — either defined on that ancestor or hoisted to it by a `timeline-scope` declaration. The first match found is used. If two sibling subtrees each define `--article` and a common ancestor scopes that name, the situation is genuinely ambiguous, and the specification resolves it deterministically but not usefully: you should treat duplicate definitions of the same name within one scope as a bug in your code, the same way duplicate `id` attributes are a bug.
+
+The practical discipline is the same one good CSS architecture already teaches. Use specific names for page-level timelines (`--docs-scroll`, `--gallery-main`) and rely on nested scopes for component-internal names. A component that declares `timeline-scope` on its root creates a boundary: names defined inside resolve inside, and identical names in sibling components do not interfere, because each reference finds its own component's hoisted definition before reaching any outer scope. This is precisely why `timeline-scope: all` on a high-level ancestor like `body` is a bad idea in a large codebase — it flattens every component's internal names into one global namespace and invites exactly the collisions that scoping was designed to prevent. Reserve `all` for prototypes and tiny pages.
+
+There is also an interaction with the cascade worth knowing. `timeline-scope` is an ordinary CSS property: it can be set in any rule, overridden by more specific rules, and animated or transitioned in principle, though doing so would be bizarre. What matters is the computed value on the ancestor. If a design system component sets `timeline-scope` internally and a consumer overrides it, the consumer can break the component's internal animations — another argument for treating the scope declaration as part of the component's private implementation, ideally protected by cascade layers or simply by convention and code review.
+
+Shadow DOM adds one more boundary. Timeline names do not cross shadow boundaries automatically; a timeline defined inside a shadow tree is not visible outside it, and vice versa, which is consistent with how encapsulation is supposed to work. If a web component wants to expose a timeline to its host page, it must do so deliberately through its public API — for example by accepting a timeline name via a custom property pattern or by documenting that the host should apply animations to slotted content. For most component libraries, the right answer is to keep scroll-driven effects self-contained inside the component, with the scope declared on an internal wrapper.
+
+## Performance: why this beats scroll listeners
+
+The performance argument for scroll-driven animations is strong, and scopes do not weaken it. Animations of compositor-friendly properties — `transform`, `opacity`, `filter` in many cases, and custom properties registered with `@property` — can run entirely on the compositor thread, synchronized with the scroll position at display refresh rate, even while the main thread is busy parsing, laying out, or running application JavaScript. A JavaScript scroll listener, by contrast, runs on the main thread, and any style it writes can trigger style recalculation, layout, and paint in the same frame the user is trying to scroll. On a mid-range phone with a busy page, that is the difference between butter and jank.
+
+Two cautions keep the performance story honest. First, animating layout-affecting properties like `width`, `height`, `top`, or `margin` in a scroll-driven animation forces layout work per frame and throws away the compositor advantage; prefer `transform: scaleX()` over animating `width` for progress bars, exactly as in the examples above. Second, a view timeline on every element in a long list means the browser tracks all of those subjects; modern engines handle this efficiently, but thousands of simultaneously animated elements still cost memory and compositing resources. Scope your ambitions to elements the user can actually perceive.
+
+There is also a subtle correctness benefit. Because the browser itself maps scroll position to animation progress, the effect is correct during overscroll, momentum scrolling, scrollbar dragging, keyboard scrolling, find-in-page, and programmatic scrolling, with no special cases. JavaScript implementations routinely miss at least one of those, usually scrollbar dragging or the rubber-band phase on touch devices.
+
+## Accessibility and reduced motion
+
+Scroll-driven motion is still motion, and it must respect `prefers-reduced-motion`. A progress bar that fills as you scroll is generally benign — it moves only when the user scrolls, at the user's speed — but parallax layers, large translations, rotations, and zoom effects tied to scroll can cause real discomfort for people with vestibular disorders. The safe pattern is to gate expressive scroll-driven animation behind a media query and provide a static or minimal alternative:
+
+```css
+@media (prefers-reduced-motion: no-preference) {
+  .hero-media {
+    animation: hero-parallax linear both;
+    animation-timeline: --page-scroll;
+  }
+}
+```
+
+Note that functional indicators like progress bars and current-section highlighting usually should remain, since they convey information rather than decoration; the media query is for the decorative and spatial effects. Also remember that scroll-driven animations must never be the only way information is conveyed. If a section's content is only readable after a reveal animation completes, users in browsers without support, users with reduced motion, and users who jump via anchor links may see missing content. Design the un-animated state to be complete and readable, and let the animation enhance it. That principle doubles as your fallback strategy, which brings us to browser support.
+
+## Browser support and graceful fallback
+
+Scroll-driven animations shipped first in Chromium-based browsers, with Safari adding support in its 26 release line and Firefox following with its own implementation work; as always, check current support tables before shipping, because this area is moving quickly. The good news is that the failure mode is gentle. In a browser without support, `animation-timeline` and `timeline-scope` are simply unknown properties that get ignored, and the animation either does not run or runs as a time-based animation depending on how you wrote it — which is why the writing pattern matters.
+
+The robust pattern is to put the scroll-driven behavior inside an `@supports` block and design the default state to be the finished, readable state:
+
+```css
+.progress-fill {
+  /* Default: no fill shown, or a static neutral state */
+  transform: scaleX(0);
+}
+
+@supports (animation-timeline: scroll()) {
+  .docs { timeline-scope: --docs-scroll; }
+  .docs-main { scroll-timeline-name: --docs-scroll; }
+  .progress-fill {
+    animation: reading-progress linear both;
+    animation-timeline: --docs-scroll;
+  }
+}
+```
+
+With this structure, unsupported browsers show a clean static page, supported browsers get the full effect, and nobody sees a progress bar stuck at full width or content trapped at zero opacity. For reveal-on-enter effects, invert the logic carefully: elements should be visible by default and only start hidden inside the `@supports` block where you know the animation will actually run. The classic bug — content invisible forever in an unsupported browser because the hidden state was in the base styles — is entirely avoidable with this discipline.
+
+Where the effect is important enough to justify it, a JavaScript fallback using `IntersectionObserver` or a scroll listener can reproduce the behavior in older browsers, and feature detection via `CSS.supports('animation-timeline: scroll()')` tells you whether to load it. Weigh that against the maintenance cost; for many content sites, a graceful static fallback is the better engineering choice, and the CSS version progressively enhances as support spreads.
+
+## Debugging when nothing moves
+
+When a scoped timeline effect does not work, it fails silently, so a checklist beats guesswork. First, confirm the definition: the scroller actually has `scroll-timeline-name` (or the subject has `view-timeline-name`), the name starts with two dashes, and it is spelled identically everywhere — custom identifier names are case-sensitive. Second, confirm the scope: `timeline-scope` is declared on an element that is an ancestor of both the definer and the consumer, and lists the exact name. Third, confirm the reference: `animation-timeline` on the animated element names the timeline, and it is declared **after** the `animation` shorthand, because the shorthand resets `animation-timeline` to its initial value; writing them in the wrong order is probably the single most common cause of "my scroll animation does nothing," with or without scopes.
+
+Fourth, check that the scroller actually scrolls: if the content fits, the timeline is inactive and the animation holds its start state, which can look like a bug during development with short placeholder content. Fifth, check the axis: a horizontal carousel needs `scroll-timeline-axis: inline` (in horizontal writing modes), and a mismatch produces a timeline that never progresses. Sixth, check `animation-fill-mode` and `animation-range`: an animation whose range is entirely outside the current scroll position will sit at a keyframe extreme, which is correct behavior that merely looks broken. Browser developer tools increasingly visualize scroll-driven animations and their timelines, and inspecting the animated element to see whether a timeline is attached quickly separates resolution problems (no timeline) from range problems (timeline attached, progress not where you expected).
+
+<Callout title="The order trap" tone="yellow">
+  Always declare `animation-timeline` after the `animation` shorthand. The shorthand resets `animation-timeline` to `auto`, so `animation-timeline: --docs-scroll; animation: grow linear both;` silently discards your timeline. This one ordering mistake accounts for a large share of broken scroll-driven animations.
+</Callout>
+
+## Naming conventions and architecture guidance
+
+A few conventions make scoped timelines maintainable in a team codebase. Name timelines after the thing being measured, not the effect: `--article-scroll` and `--section-usage` age better than `--progress-bar` and `--highlight`, because one timeline often drives several effects. Prefix component-internal names with the component name when there is any chance of a wide scope above them. Declare the scope as low in the tree as possible — on the component root or layout container that actually needs it — rather than on `body`, so the namespace stays small and collisions stay impossible. Keep the definition, scope, and consumption in the same stylesheet or component file where reviewers can see all three roles together; a timeline name that appears in only one place in the codebase is a smell.
+
+It is also worth deciding, as a team, which effects are allowed to be scroll-driven at all. Progress indicators, current-section highlighting, carousel position, header compaction, and gentle reveal effects are excellent candidates: they are informational, they track the user's own action, and they degrade gracefully. Aggressive parallax, scroll-jacking, pinned sequences that hijack the scroll for storytelling, and anything that moves content away from where the user is trying to read deserve skepticism regardless of how elegantly they can now be implemented. The technology removes the performance excuse; it does not remove the design responsibility.
+
+## How scopes relate to the wider platform
+
+Timeline scopes are part of a broader direction in CSS: giving authors explicit control over name visibility for cross-element references. Anchor positioning has the same shape of problem — an element declares `anchor-name`, another references it with `position-anchor`, and visibility across subtrees needs rules — and the platform is converging on similar scoping concepts there. Custom properties solved a related problem through inheritance. Understanding `timeline-scope` therefore pays compound interest: the mental model of define, publish to a scope, consume anywhere in scope, with nearest definition winning, recurs across modern CSS.
+
+It also completes the scroll-driven animations story. Anonymous timelines handled self-contained effects. Named timelines handled descendants. Scopes handle the general case: any element reacting to any scroller or subject within a shared subtree. With that, there is no layout in a component-based interface that requires JavaScript merely to connect a scroll position to a visual response, and a whole category of scroll listeners, observers, and synchronization bugs can be deleted from production codebases.
+
+## Frequently asked questions
+
+### What exactly does `timeline-scope` do?
+
+It widens the visibility of named scroll and view timelines. By default a named timeline can only be referenced by the element that defines it and that element's descendants. When a common ancestor declares `timeline-scope: --name`, every descendant of that ancestor can reference `--name`, including elements in different subtrees from the scroller or subject. It changes name resolution only; it does not create or move the timeline.
+
+### Where should I declare `timeline-scope`?
+
+On the lowest common ancestor of the element that defines the timeline and every element that references it. For a component, that is usually the component root. For an app shell with a sidebar indicator and a scrolling main column, it is the layout container wrapping both. Declaring it on the scroller itself or on the animated element does not help, because visibility is granted from an ancestor downward.
+
+### Can one scope publish several timelines?
+
+Yes. `timeline-scope` accepts a comma-separated list of names, such as `timeline-scope: --article, --gallery;`, and each is hoisted independently. The value `all` publishes every named timeline in the subtree, which is handy for prototypes but risky in large applications because it flattens component-internal names into one namespace and invites collisions.
+
+### What happens if two elements define the same timeline name in one scope?
+
+Treat it as a bug, like duplicate `id` attributes. Resolution is deterministic — the nearest visible definition wins for a given referencing element — but duplicate definitions in one scope make behavior hard to reason about. Use distinct names for distinct timelines, and use nested scopes on component roots so repeated components can safely reuse internal names.
+
+### Does `timeline-scope` work with view timelines as well as scroll timelines?
+
+Yes, it applies to both. A section can define a view timeline with `view-timeline-name`, a layout ancestor can scope that name, and a navigation link in a sidebar can animate based on the section's passage through the scrollport. That is the foundation of JavaScript-free scrollspy highlighting.
+
+### How do I handle browsers that do not support scroll-driven animations?
+
+Design the un-animated state to be complete and readable, then layer the effect inside `@supports (animation-timeline: scroll())`. Unsupported browsers ignore the unknown properties and show the static design. Avoid hiding content in base styles that only an animation reveals. If the effect is essential, feature-detect with `CSS.supports` and load a JavaScript fallback only where needed.
+
+## Conclusion
+
+CSS animation timeline scopes solve the last structural problem of scroll-driven animations: connecting a scroller or view subject to animated elements that live elsewhere in the tree. The model is small enough to hold in your head — define a named timeline on the scroller or subject, publish it with `timeline-scope` on a common ancestor, consume it with `animation-timeline` anywhere in that scope — and powerful enough to cover progress bars in sidebars, scrollspy navigation, carousel indicators, and header effects without a line of JavaScript. The animations run on the compositor, stay synchronized through every kind of scrolling, respect reduced-motion preferences when you gate them properly, and degrade to a clean static design where support is missing.
+
+The practical takeaways are simple. Keep names descriptive and specific. Declare scopes as low as possible, ideally on component roots. Always write `animation-timeline` after the `animation` shorthand. Animate compositor-friendly properties. And design the static state first, so the effect is an enhancement rather than a dependency. Do those things, and the next time a designer asks for an indicator that reacts to a scroller in another part of the layout, you will reach for one line of CSS instead of a scroll listener — which is exactly where this platform feature was always meant to take us.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon pair well with building scroll-driven interfaces:
+
+- [CSS Grid and Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — visually build grid and flex layouts, like the app shells that host scoped timelines, and copy the CSS.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — craft layered shadows for cards, headers, and progress tracks with a live preview.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — create smooth CSS gradients for progress fills and hero backgrounds.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — shrink your markup before shipping for faster first paint.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — compress stylesheets, including your scroll-driven animation rules, for production.

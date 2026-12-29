@@ -1,0 +1,196 @@
+import { Callout } from '@/components/Callout';
+
+## Teaching a small model to guess what a big model will say
+
+Large language models generate text one token at a time, and each token requires a full forward pass through billions of parameters. That sequential bottleneck is why even fast hardware produces text at a pace that feels like typing rather than thinking. Speculative decoding attacks the bottleneck with a simple bargain: let a small, fast draft model guess several upcoming tokens, then let the large target model verify all of those guesses in a single parallel forward pass. Guesses that match what the target would have produced are accepted for free. The first guess that disagrees is corrected, and the process repeats. Done well, the output distribution is mathematically identical to ordinary sampling from the target model, yet generation runs two to three times faster.
+
+The entire scheme lives or dies on one quantity: how often the draft model's guesses are accepted. A draft model that guesses poorly wastes verification compute and can make generation slower than doing nothing. A draft model that guesses well turns one expensive target pass into several tokens of progress. The most reliable way to build a good guesser for a specific target model is draft model distillation: training the small model explicitly to imitate the target model's predictions, on the kinds of text the target actually produces, with a loss function chosen to maximize acceptance rather than generic language-modeling quality. This article explains how that training works, why it differs from ordinary knowledge distillation, and how engineers design, train, and evaluate draft models that earn their keep in production serving systems.
+
+The discussion assumes familiarity with the basic speculative decoding loop, which is recapped briefly, and then focuses on the distillation itself: where the training data comes from, why on-policy data matters so much, which divergence to optimize, how draft architectures are chosen, and how acceptance rate translates into wall-clock speedup. It also covers vocabulary trimming, quantization interplay, tree speculation, common failure modes, and the economics of when distillation is worth its training cost.
+
+![A small fast student neural network drafting glowing token tiles ahead while a large teacher network verifies them, with knowledge flowing from the large model into the small one](/images/how-draft-model-distillation-works.jpg)
+
+## A brief recap of speculative decoding
+
+In standard autoregressive decoding, the target model reads the prompt and all tokens generated so far, produces a probability distribution over the next token, samples one token, appends it, and repeats. The hardware reality is that decoding is memory-bandwidth bound: each forward pass must stream the model's weights from memory to compute a single token, leaving the arithmetic units mostly idle. Speculative decoding exploits that idleness. Verifying several candidate tokens in parallel costs barely more than verifying one, because the weights are loaded once and applied to a small batch of positions.
+
+The algorithm, introduced independently by teams at Google and DeepMind, works as follows. The draft model autoregressively proposes a block of gamma candidate tokens, typically between three and eight. The target model then runs once over the prompt plus the candidates, producing its own distribution at each candidate position. A rejection-sampling procedure walks through the candidates: each draft token is accepted with probability equal to the ratio of the target's probability to the draft's probability, capped at one. On the first rejection, a replacement token is sampled from an adjusted residual distribution, and the rest of the block is discarded. If every candidate is accepted, the target's distribution at the final position yields one extra bonus token. The crucial property is exactness: the tokens produced are distributed exactly as if the target model had generated them alone. Speculation changes speed, never quality, at least in exact arithmetic implementations.
+
+That exactness is what makes the draft model's job so specific. The draft is not asked to be a good language model in general. It is asked to match one particular target model's distribution, on the distribution of prefixes that arise during generation with that target, closely enough that the acceptance test passes often. Every design decision in draft model distillation flows from that job description.
+
+<Callout title="The one-sentence version" tone="green">
+Draft model distillation trains a small, fast model to imitate a specific large target model's token distribution on realistic generation prefixes, maximizing the acceptance rate in speculative decoding so that each expensive target forward pass yields several tokens instead of one.
+</Callout>
+
+## Why an off-the-shelf small model is not enough
+
+The naive approach to speculative decoding picks an existing small model from the same family as the target: a 1B model drafting for a 70B model, for example. This works, and early speculative decoding deployments did exactly that. But it leaves a great deal of acceptance on the table, for three reasons.
+
+First, a generic small model was trained to imitate human text, not to imitate the target. Where the target has idiosyncratic preferences, stylistic habits, formatting conventions, or knowledge that the small model lacks, their distributions diverge, and divergence is precisely what the acceptance test punishes. Two models can both be excellent language models and still disagree constantly about which of several plausible continuations to prefer. Acceptance depends on agreement, not on quality in the abstract.
+
+Second, the prefixes encountered during speculative decoding are not generic text. They are the target model's own outputs, often following system prompts, chat templates, tool-use formats, or domain-specific instructions used in production. A draft model trained on web text has never seen the exact distribution of prefixes it will be asked to continue, which may include structured outputs, code in a particular style, or repetitive boilerplate. This mismatch is a form of distribution shift, and it directly depresses acceptance.
+
+Third, the draft model must be fast in a very specific way. Its latency is paid gamma times per block, sequentially, before the target verifies anything. A draft model that is small in parameters but awkward in architecture, with a huge vocabulary head or poor kernel support, can eat the speedup it creates. Distillation lets engineers choose an architecture optimized for drafting speed and then train it to agree with the target, rather than accepting whatever agreement an existing checkpoint happens to offer.
+
+## Knowledge distillation in one page
+
+Knowledge distillation, introduced by Hinton and colleagues, trains a student model to match a teacher's output distribution rather than only the hard correct label. The teacher's soft probabilities carry dark knowledge: the relative plausibility of alternatives, which classes resemble each other, how uncertain the teacher is. For language models, the teacher's distribution over the vocabulary at each position is an extremely rich training signal, far richer than the single next token that actually occurred. A student trained on soft targets can learn the teacher's preferences among near-synonyms, its calibration, and its sense of what is almost right.
+
+For draft models, the appeal is direct. Acceptance probability depends on the overlap between draft and target distributions. Training the draft to match the target's distribution is therefore not a proxy for the real objective; it is nearly the real objective. The subtleties lie in which data the distributions are matched on, which divergence measures the mismatch, and how the training distribution relates to the prefixes seen at serving time. Those subtleties separate a draft model that doubles throughput from one that barely helps.
+
+It is worth distinguishing draft distillation from the broader project of distilling a large model into a small standalone model. A standalone distilled model must itself produce good final answers, so its training emphasizes quality, reasoning, and instruction following. A draft model produces only guesses that the target verifies, so its mistakes cost speed, never correctness. That freedom changes the optimization: the draft can be far smaller than any usable standalone model, can specialize narrowly on the target's habits, and can even be architecturally incapable of generating coherent text on its own, as long as its short-horizon guesses agree with the target. Some of the best draft models are not language models at all in the standalone sense, but lightweight prediction heads attached to the target's hidden states, a design explored later in this article.
+
+## Where the training data comes from: on-policy matters
+
+The single most important decision in draft distillation is the source of training prefixes. There are three broad options, and they differ dramatically in effectiveness.
+
+The simplest option is off-policy distillation on generic text: take a corpus, run the target model over it to obtain distributions at each position, and train the draft to match. This is cheap to set up and reuses existing datasets, but the prefixes are human-written text, not target-generated text. At serving time the draft must continue the target's own outputs, which differ in style, formatting, and content mix. The mismatch caps acceptance.
+
+The stronger option is on-policy distillation: generate text with the target model itself, using prompts resembling production traffic, and train the draft on those generations, matching the target's distribution at each position along the way. The draft then learns to continue exactly the kind of text it will see in deployment, including the target's formatting habits, its preferred phrasings, and its behavior after its own earlier choices. Empirically, on-policy training is one of the largest acceptance wins available, often worth more than a bigger draft model.
+
+A refined variant closes the loop further: generate prefixes using the current draft model in a speculative decoding simulation, so the draft trains on the prefixes that actually arise when its own guesses are partially accepted and corrected. This addresses a subtle compounding effect. During serving, the prefix at any moment is a mixture of accepted draft tokens and target corrections, a distribution that neither pure target generation nor generic text exactly matches. Training on simulated speculative trajectories aligns the draft with its true operating conditions. The cost is complexity, and many teams find plain on-policy target generation captures most of the benefit.
+
+Prompt selection for on-policy generation deserves care. The prompts should mirror production: same system prompts, same chat template, same task mix, same sampling temperature range. A draft distilled on chat data will guess poorly for code completion traffic, and vice versa. Teams serving multiple workloads sometimes distill workload-specific drafts, or one draft on a carefully weighted mixture, accepting slightly lower peak acceptance in exchange for operational simplicity.
+
+## The loss function: which divergence, and why
+
+Given a prefix, the target produces a distribution p over the vocabulary and the draft produces q. Training minimizes some divergence between them, and the choice shapes what the draft learns.
+
+Forward KL divergence, the expectation under p of the log ratio of p to q, is the classic distillation loss and corresponds to cross-entropy with soft targets. It is mode-covering: the draft is heavily penalized for assigning low probability to tokens the target considers likely, so it spreads mass to cover all of the target's plausible continuations. For acceptance, coverage matters, because a draft that never proposes the target's favored token cannot get it accepted. Forward KL is the standard default and a sensible one.
+
+Reverse KL, the expectation under q, is mode-seeking: it penalizes the draft for putting mass where the target has little, encouraging the draft to concentrate on the target's most likely tokens. Some research on distillation for generation finds reverse KL better aligned with sampling-based evaluation, because it avoids the draft wasting probability on tokens the target would rarely produce. For speculative decoding there is a theoretical connection worth knowing: the expected acceptance probability for a single token equals one minus the total variation distance between p and q. Neither KL direction is total variation, but both correlate with it, and minimizing either tends to raise acceptance. Practical systems use forward KL, reverse KL, or mixtures, sometimes with a hard-label cross-entropy term on the target's sampled or greedy token added for stability.
+
+Temperature plays a role as well. Distilling with softened distributions, dividing logits by a temperature above one, exposes the teacher's relative preferences among unlikely tokens. For draft models, however, acceptance is determined by the distributions at serving temperature, which is often low or even greedy. Many practitioners therefore distill at temperature one, or close to it, matching the operating point directly rather than the softened distribution that helps standalone distillation. When serving uses greedy decoding, the objective simplifies further: the draft merely needs its argmax to match the target's argmax as often as possible, and training can emphasize top-token agreement.
+
+Sequence-level considerations add another layer. Acceptance compounds across the gamma positions in a block: the probability that all gamma guesses survive is roughly the per-token acceptance rate raised to the gamma power, so later positions in the block matter less because earlier rejections discard them. Some training procedures weight positions accordingly, or train with multi-token objectives that mirror the block structure. The draft also conditions on its own previous guesses within a block, so it must be good at continuing its own output, not only the target's. On-policy and simulated-trajectory training both help here, because the draft sees prefixes containing draft-style tokens.
+
+```python
+# Simplified draft distillation step (forward KL on soft targets)
+# p: target distribution (teacher, no gradient), q: draft distribution
+import torch
+import torch.nn.functional as F
+
+def draft_loss(target_logits, draft_logits, temperature=1.0):
+    p = F.softmax(target_logits / temperature, dim=-1)
+    log_q = F.log_softmax(draft_logits / temperature, dim=-1)
+    # Cross-entropy with soft targets = forward KL + constant
+    return -(p * log_q).sum(dim=-1).mean()
+```
+
+The code sketch hides the real engineering: target logits for a full vocabulary are large, so storing them for a big corpus is expensive. Teams either generate target distributions on the fly during training, store only the top-k logits per position and renormalize, or store sampled tokens and train with a mixture of hard and soft losses. Top-k storage is a popular compromise, since the tail of the distribution contributes little to acceptance. The choice affects both training cost and the fidelity of the distillation signal.
+
+## Choosing the draft architecture
+
+Architecture selection balances three quantities: draft latency per token, agreement with the target, and implementation complexity in the serving stack. The classic choice is a smaller transformer from the same family, sharing the tokenizer and vocabulary. Sharing the tokenizer is close to mandatory, because draft and target must propose and verify the same tokens; different tokenizations make the acceptance test ill-defined. Same-family models also tend to agree more before any distillation, giving training a head start.
+
+Size is a trade-off, not a maximization. A larger draft agrees more but costs more latency per guess, and the guesses are sequential. The optimal draft is often surprisingly small relative to the target: a few hundred million to a couple of billion parameters drafting for a model ten to fifty times larger. The right size depends on hardware, batch size, and gamma. At large batch sizes, where serving becomes compute-bound rather than bandwidth-bound, speculation of any kind helps less, and draft overhead matters more.
+
+Two architectural alternatives deserve mention because they blur into distillation. Medusa-style approaches attach multiple prediction heads to the target model itself, each head forecasting a token further into the future, trained with a distillation-like objective on the target's outputs. EAGLE-style approaches train a lightweight autoregressive head that consumes the target's hidden states, giving the drafter access to the target's internal representation of the prefix, which substantially improves agreement for its size. These methods are not separate from draft distillation so much as different points in its design space: the student is a head rather than a standalone model, and the teacher's hidden states become part of the student's input. Their strong acceptance rates illustrate the core principle that agreement, however achieved, is the currency of speculative decoding.
+
+Vocabulary trimming is another practical lever. The embedding and output head for a large vocabulary can dominate a small draft model's parameter count and latency. Restricting the draft to the most frequent subset of tokens, and treating out-of-vocabulary proposals as automatic rejections or remapping them, can shrink the draft considerably with minimal acceptance loss, because the target's likely tokens are concentrated in a small head of the vocabulary for most positions. The savings are real, but the implementation must handle the trimmed distribution carefully so the acceptance mathematics remains exact.
+
+## From acceptance rate to speedup
+
+Acceptance rate, usually denoted alpha, is the probability that a single draft token is accepted. With block size gamma, the expected number of tokens produced per target forward pass is a geometric sum: one guaranteed token from the correction or bonus mechanism, plus contributions from each draft position that survive. For alpha of 0.8 and gamma of 5, the expected tokens per pass is a little above 3.6. For alpha of 0.6, it drops to about 2.2. The relationship is steep, which is why distillation effort spent raising alpha pays off so visibly.
+
+Wall-clock speedup, however, is tokens per pass divided by the relative cost of a speculative step. A speculative step costs one target pass plus gamma draft passes. If the draft is twenty times faster than the target per token, five draft passes add roughly a quarter of a target pass, so 3.6 tokens per 1.25 target-equivalent passes is about a 2.9 times speedup. If the draft is only five times faster, the same acceptance yields roughly 1.8 times. This arithmetic explains the obsession with both agreement and draft latency, and why a slightly less accurate but much faster draft often wins.
+
+Gamma itself should be tuned, and ideally adapted. When acceptance is high, longer blocks harvest more tokens per pass. When acceptance is low, long blocks waste draft compute on guesses that will be discarded. Adaptive schemes estimate recent acceptance and adjust gamma dynamically, or use tree speculation, proposing a branching tree of candidates that the target verifies in one pass with an attention mask. Trees raise the chance that some path survives, at the cost of more verification compute. Distillation interacts with all of this: a better draft shifts the optimal gamma upward and makes simpler linear speculation competitive with trees.
+
+| Factor | Effect on acceptance | Effect on speedup |
+| --- | --- | --- |
+| On-policy training data | Large increase | Large increase |
+| Larger draft model | Moderate increase | Ambiguous, latency rises |
+| Forward KL on soft targets | Increase versus hard labels | Increase |
+| Vocabulary trimming | Tiny decrease | Increase via lower draft latency |
+| Longer block size gamma | No change per token | Increase until waste dominates |
+| Higher sampling temperature | Decrease, distributions flatten | Decrease |
+| Tree speculation | Higher effective survival | Increase if verification stays cheap |
+
+## The training pipeline in practice
+
+A production draft distillation pipeline typically proceeds in stages. First, assemble a prompt set representative of serving traffic, respecting privacy and licensing constraints. Second, generate completions with the target model at serving-like settings, recording either full distributions, top-k logits, or sampled tokens with their log-probabilities. Third, initialize the draft, either from a small pretrained checkpoint in the same family or from scratch with a drafting-optimized architecture. Fourth, train with the chosen divergence on the generated data, often for a small number of epochs, since the draft is small and the signal is dense. Fifth, evaluate acceptance in a simulated or real speculative decoding harness, tune gamma, and measure end-to-end latency at realistic batch sizes. Finally, deploy behind the serving stack with monitoring on acceptance rate, because drift in traffic mix will erode it over time.
+
+Costs are dominated by target generation and by storing or recomputing target distributions. Generating on-policy data requires running the large model over the prompt set, which is a one-time cost amortized over the draft's serving lifetime. Training the draft itself is comparatively cheap. This asymmetry is the economic heart of the method: spend compute once, offline, to make every future request faster. For a high-traffic deployment, the payback period can be measured in hours. For a rarely used model, the same investment may never return, and an off-the-shelf draft or no speculation at all is the rational choice.
+
+Iteration matters. After deploying a first draft, teams can mine serving logs, within their data policies, for prefixes where acceptance was poor, generate fresh on-policy data emphasizing those regimes, and retrain. Draft distillation is therefore better understood as a maintained component than a one-time artifact, refreshed when the target model updates, when traffic shifts, or when a new workload launches. Every target model upgrade invalidates the old draft to some degree, because agreement was with the previous target's distribution, so draft retraining belongs in the model release checklist.
+
+<Callout title="The metric that matters" tone="blue">
+Do not evaluate a draft model by perplexity or benchmark quality. Evaluate it by acceptance rate in speculative decoding on production-like traffic, and by end-to-end latency at production batch sizes. A draft with worse perplexity but better agreement with the target is the better draft.
+</Callout>
+
+## Interaction with quantization and serving systems
+
+Draft distillation does not happen in isolation from the rest of the serving stack. Quantization is the most important interaction. The target model is often served in FP8 or INT8, and the draft in an even more aggressive format, because draft errors cost only acceptance. But a subtlety arises: the distribution that matters is the one the served, quantized target actually produces, not the full-precision original. Distilling against the full-precision teacher while serving a quantized target introduces a small but systematic mismatch. Where feasible, generating on-policy data and teacher distributions from the exact served configuration removes that gap.
+
+Batching changes the calculus as well. Speculative decoding shines at small batch sizes, where decoding is bandwidth-bound and verification of extra positions is nearly free. At large batch sizes, the system becomes compute-bound, the extra verified positions consume real arithmetic, and rejected guesses represent wasted compute that could have served other requests. Modern serving frameworks therefore enable speculation selectively, or use it to improve latency for interactive traffic while running large-batch throughput jobs without it. Draft distillation still helps in the latency regime, which is where user-facing products feel it most, but the deployment decision should be measured, not assumed.
+
+Memory is another consideration. The draft model occupies GPU memory alongside the target and its key-value cache. A draft that is too large can shrink the cache available for batching and long contexts, indirectly hurting throughput. This is one more argument for small, vocabulary-trimmed drafts and for head-based approaches that reuse the target's representations. The best draft is the one whose total system effect, measured end to end, is most positive, not the one with the highest isolated acceptance number.
+
+Finally, correctness of the implementation matters. Exact speculative decoding preserves the target distribution only if the rejection sampling is implemented faithfully, including the residual distribution on rejection and the bonus token on full acceptance. Approximate variants that accept draft tokens by simple argmax matching under sampling, or that skip the residual correction, change the output distribution. Sometimes that trade is made deliberately for speed, but it should be a conscious product decision, because it means the draft model's biases leak into final outputs. Distillation makes the draft agree more, which reduces the visible effect of such approximations, but it does not make an inexact algorithm exact.
+
+## Failure modes and how to diagnose them
+
+When a distilled draft underperforms, the causes are usually identifiable. The most common is distribution mismatch: the distillation prompts did not resemble production traffic, so acceptance collapses on real requests while looking healthy offline. The remedy is representative prompt selection and acceptance monitoring sliced by workload, so a weak segment is visible rather than averaged away.
+
+A second failure is temperature mismatch. A draft distilled and evaluated under greedy decoding may disappoint when production sampling uses higher temperature, because flatter target distributions are inherently harder to match and acceptance falls. Evaluate at the temperatures actually served, and consider that some workloads, such as code completion at low temperature, are far more speculation-friendly than open-ended creative generation.
+
+A third failure is an oversized or slow draft. Acceptance looks impressive in isolation, but draft latency consumes the gains. The diagnostic is the speedup arithmetic: measure draft time per token, target time per pass, and tokens per pass, and compute where the time actually goes. Shrinking the draft, trimming its vocabulary, or reducing gamma often recovers more speed than further distillation.
+
+A fourth failure is stale distillation after a target update. The new target has slightly different preferences, and the old draft's acceptance quietly decays. Monitoring acceptance as a first-class serving metric, with alerts on regression, catches this before users notice latency creep. A fifth failure is overfitting the draft to a narrow prompt set, producing excellent acceptance on the distillation distribution and poor generalization elsewhere. Held-out evaluation prompts, refreshed periodically, guard against fooling yourself.
+
+## Draft distillation versus neighboring techniques
+
+Several neighboring techniques aim at the same bottleneck and are worth distinguishing. Self-speculative decoding uses layers of the target model itself as the drafter, skipping some layers for the draft pass, which avoids a separate model but couples draft quality to the target's architecture. Lookahead decoding and n-gram speculation propose candidates from the recent context or from retrieval, with no learned draft at all; they shine on repetitive or edit-heavy workloads and require no training. Medusa and EAGLE, discussed earlier, train lightweight heads with distillation-style objectives and often achieve the highest acceptance per unit of draft latency, at the cost of modifying the target's serving path. Multi-token prediction, where the target itself is trained to predict several future tokens, changes the target's training rather than adding a student, and its auxiliary heads can serve as drafters.
+
+Draft model distillation remains the most general approach: it works with a frozen target, requires no changes to the target's architecture or training, and lets the draft be sized and shaped independently. Its cost is the offline pipeline and the maintenance burden. The techniques also compose. A distilled draft can propose trees, a retrieval method can seed candidates that a distilled draft extends, and head-based drafters are themselves distilled. The unifying principle is that agreement with the target, bought as cheaply as possible in latency, is what converts idle verification compute into tokens.
+
+## The economics: when distillation is worth it
+
+The decision to distill a draft model is ultimately economic. The costs are prompt curation, target generation for on-policy data, draft training, evaluation, serving integration, and ongoing maintenance across target updates. The benefit is a latency and throughput improvement on every request served with speculation, for as long as the draft remains valid. High-traffic, latency-sensitive deployments of a stable target model are the clearest win. Rapidly changing targets, low traffic, or compute-bound batch workloads weaken the case.
+
+There is also an opportunity-cost comparison. The same engineering effort could go into quantization, better kernels, prefix caching, or continuous batching improvements, all of which may yield larger gains depending on the workload. Speculative decoding with a distilled draft is best viewed as one lever among several, unusually attractive because it is exact and because its benefit multiplies with acceptance improvements, but not automatically the first lever to pull. Measure the bottleneck first: if decoding latency at small batch is the constraint, draft distillation is a strong candidate. If prefill or queueing dominates, it is not.
+
+For teams that do invest, the compounding effect is pleasant. A better draft raises acceptance, which justifies longer blocks, which raises tokens per pass, which improves latency, which may allow smaller batches and better interactivity, which keeps the system in the regime where speculation works best. The flywheel is real, and it starts with teaching a small model to guess like a big one.
+
+## Frequently asked questions
+
+### Does draft model distillation change the output quality?
+
+No, not when speculative decoding is implemented exactly. The rejection-sampling verification guarantees that generated tokens follow the target model's distribution regardless of the draft. A better draft only changes how often guesses are accepted, which affects speed. Approximate acceptance rules can change outputs, but that is an implementation choice separate from distillation itself.
+
+### How small should the draft model be?
+
+Small enough that its per-token latency is a minor fraction of a target pass, while still agreeing well after distillation. In practice drafts are often ten to fifty times smaller than the target. The optimum depends on hardware, batch size, and block length, so it should be found by measuring end-to-end latency, not by maximizing acceptance alone.
+
+### Why is on-policy training data so important?
+
+Because the draft must continue prefixes produced by the target model in production conditions, including its formatting and stylistic habits. Training on generic human text teaches the draft to imitate the wrong distribution. Generating training data with the target itself, from production-like prompts, aligns the draft with its actual operating conditions and typically yields a large acceptance gain.
+
+### Which loss function works best for draft distillation?
+
+Forward KL divergence on the target's soft distribution is the standard default, sometimes combined with a hard-label term. Reverse KL and mixtures are also used, particularly when serving samples at higher temperature. Since expected acceptance relates to total variation distance between the distributions, any loss that closely matches the target distribution at serving temperature tends to raise acceptance.
+
+### How often must a draft model be retrained?
+
+Whenever the target model changes, and whenever traffic mix shifts enough to erode acceptance. Draft retraining belongs in the target model's release checklist, and acceptance rate should be monitored in production with alerts on regression. Between target updates, periodic refreshes using recent production-like prompts keep the draft aligned.
+
+### Can a draft model be distilled for a model I cannot access internally?
+
+Yes, with limitations. Draft distillation needs the target's output distributions, or at least sampled generations with log-probabilities. If an API exposes log-probabilities, distillation is possible. If it exposes only final text, training reduces to imitating sampled outputs with hard labels, which works less well. Head-based methods such as EAGLE additionally need hidden states, so they require self-hosting the target.
+
+## Conclusion
+
+Draft model distillation is the discipline of making a small model agree with a big one, on the big model's own outputs, under production conditions, at a latency low enough for the agreement to be worth buying. The theory is clean: speculative decoding is exact, acceptance rises as the draft distribution approaches the target distribution, and distillation is the direct way to close that gap. The practice is a pipeline: representative prompts, on-policy generation, a divergence loss matched to serving temperature, an architecture sized for latency, and evaluation by acceptance and end-to-end speed rather than by generic quality.
+
+The payoff is one of the few free lunches in language model serving. No quality is traded away, no target retraining is required, and the speedup compounds with every improvement in agreement. As target models grow and latency expectations tighten, teaching small models to speculate on behalf of large ones has become standard infrastructure, and distillation is how those small models learn their job.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon pair nicely with the artificial intelligence and writing ideas in this article:
+
+- [Case Converter](https://meridianparagon.com/case-converter) — normalize text casing when preparing prompts and training examples for distillation pipelines.
+- [Slug Generator](https://meridianparagon.com/slug-generator) — turn article and experiment titles into clean, URL-friendly slugs for documentation.
+- [Word Counter](https://meridianparagon.com/word-counter) — measure the length of prompts, completions, and generated training samples at a glance.
+- [Keyword Density Checker](https://meridianparagon.com/keyword-density-checker) — analyze term frequency in corpora used for on-policy data generation.
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long research papers on speculative decoding and distillation into clear summaries.

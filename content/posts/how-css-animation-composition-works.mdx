@@ -1,0 +1,329 @@
+import { Callout } from '@/components/Callout';
+
+## When two animations fight over the same property, composition decides the truce
+
+Every front-end developer eventually writes two CSS animations that both want to control the same property on the same element. A card should gently float up and down forever, and it should also slide in from the left when it first appears. Both animations animate `transform`. A badge should pulse in scale while a separate hover animation rotates it. A progress bar should grow in width while a shimmer animation moves its background. The naive expectation is that the browser merges these effects, the way it merges a `color` from one rule with a `font-size` from another. For most of CSS history, that expectation was wrong. When two animations targeted the same property, the one later in the `animation-name` list simply won, and the earlier animation's contribution to that property was discarded entirely. The floating card would stop floating during its entrance, or the entrance would erase the float, depending on order. Developers worked around this with wrapper elements — one element per animation, nested like Russian dolls — purely so that each `transform` had its own box to live on.
+
+CSS animation composition is the feature that ends that workaround. Defined in CSS Animations Level 2 and built on the composite operations of the Web Animations API, it is controlled by a single property, `animation-composition`, which tells the browser how each animation's effect value should combine with the value underneath it: replace it, add to it, or accumulate into it. With `add`, the floating animation and the entrance animation both contribute to the final `transform`, and the card floats while it slides. With `accumulate`, repeated transform functions merge component by component instead of piling up as separate list entries. The property is small, but understanding it properly requires understanding the whole animation stack: what the "underlying value" is, in what order effects compose, how the cascade treats animations versus transitions and `!important` rules, which properties can meaningfully be added at all, and what happens when they cannot. This article explains how CSS animation composition works in depth — the composite stack model, the three composition modes and their precise mathematics, worked examples for transforms, opacity, filters, and custom properties, the interaction with the cascade and fill modes, the equivalent controls in the Web Animations API, browser support and fallbacks, and the design patterns composition unlocks for component libraries and design systems.
+
+![Editorial illustration of layered translucent web panels sliding, rotating and fading along curved motion paths, three animation timelines merging into one glowing composite frame](/images/how-css-animation-composition-works.jpg)
+
+## The problem: one property, many animations, one winner
+
+To see why composition exists, consider the classic failure. An element has two animations, both animating `transform`:
+
+```css
+.card {
+  animation:
+    float 3s ease-in-out infinite alternate,
+    enter 600ms ease-out;
+}
+
+@keyframes float {
+  from { transform: translateY(0); }
+  to   { transform: translateY(-12px); }
+}
+
+@keyframes enter {
+  from { transform: translateX(-40px); opacity: 0; }
+  to   { transform: translateX(0); opacity: 1; }
+}
+```
+
+Intuitively, the card should enter from the left while already bobbing vertically. What actually happens under the default behavior is that `enter`, being later in the list, wins the `transform` property outright for its 600 milliseconds. The vertical float is invisible during the entrance. Worse, when `enter` finishes without a fill mode, control of `transform` snaps back to `float`, which has been running underneath the whole time, so the card jumps to whatever vertical offset the float cycle had reached. The result is a visible discontinuity that no amount of easing polish fixes, because the problem is structural: two effects, one property, winner-take-all.
+
+The traditional solutions were all forms of indirection. Nest wrapper elements so each animation owns a different box. Merge the two motions into a single hand-authored `@keyframes` rule, sacrificing reusability. Or abandon CSS for JavaScript and compute the combined transform manually every frame. Each workaround costs something: extra DOM, duplicated keyframes, or main-thread work. Animation composition removes the need for all three by making the combination rule itself declarative. You keep two independent, reusable animations and state how they combine:
+
+```css
+.card {
+  animation:
+    float 3s ease-in-out infinite alternate,
+    enter 600ms ease-out;
+  animation-composition: replace, add;
+}
+```
+
+Now `enter`'s horizontal translation is added to whatever `float` is producing at that moment. The card slides in while bobbing, and when the entrance ends, nothing snaps, because the float was never suppressed. That one line is the whole feature at the surface; the rest of this article is about the model underneath it, because composition interacts with the cascade, with fill modes, with property types, and with the Web Animations API in ways that matter as soon as you use it beyond the demo.
+
+<Callout title="The one-sentence version" tone="green">
+CSS animation composition, set with `animation-composition`, controls how each animation's value for a property combines with the value beneath it in the animation stack: `replace` (the default) overwrites it, `add` adds to it, and `accumulate` merges it component by component — so multiple animations can finally share one property instead of fighting over it.
+</Callout>
+
+## The animation stack and the underlying value
+
+Composition only makes sense against the model browsers already use to resolve animated values, sometimes called the animation stack. For any property on any element, the browser computes a final value by layering sources in a defined order. At the bottom sits the value from the ordinary cascade: the winning declaration from your stylesheets, inline styles, and inheritance, before any animation is considered. Above that, each running animation that targets the property contributes an effect value — the interpolated value its keyframes produce at the current time, taking delay, direction, iteration count, and fill mode into account. Animations are ordered in the stack by their position in the `animation-name` list: the first animation in the list is lowest, closest to the base value, and each subsequent animation sits above the previous one. The final computed value is produced by folding the stack from bottom to top, where each layer combines its effect value with the accumulated result of everything below it.
+
+That accumulated result is what the specifications call the underlying value for the layer above. The underlying value of the first animation is simply the cascaded base value. The underlying value of the second animation is the result of composing the first animation over the base. The underlying value of the third is the result of composing the second over that, and so on. This definition is the key to everything else, because `animation-composition` is precisely the choice of the combining operation at each fold step. Under `replace`, the fold ignores the underlying value and takes the effect value as-is. Under `add` and `accumulate`, the fold merges the two.
+
+Two consequences follow immediately. First, composition is order-dependent: swapping two animations in the list changes which one is "underneath" and can change the result, especially for transforms, where order of operations matters geometrically. Second, composition is dynamic: because the underlying value is recomputed every frame, an `add` animation automatically tracks changes underneath it. If the base `transform` changes because a class toggles, or if a lower animation moves, the added effect rides on top of the new value without any recalculation on your part. This is what makes composition feel alive in a way that merged keyframes never do — the combination is a live relationship between independent effects, not a frozen sum baked at authoring time.
+
+It is also worth being precise about what counts as "in the stack." An animation contributes to a property's stack only while it is applying an effect: during its active phase, and during its delay or after-phase if its fill mode is `backwards`, `forwards`, or `both`. An animation in its delay period with fill mode `none` contributes nothing, so the layer above it composes directly over whatever is below. This means the stack itself changes shape over time as animations start, finish, and fill, and composition results change accordingly — usually exactly as you would hope, since an entrance animation that has finished and stopped filling simply drops out of the fold.
+
+## The three composition modes
+
+The `animation-composition` property accepts a comma-separated list of keywords, one per animation, cycling if the list is shorter than the animation list, exactly like other animation longhands such as `animation-duration`. The three values correspond one-to-one with the composite operations defined in the Web Animations model.
+
+### replace: the historical default
+
+`replace` means the animation's effect value replaces the underlying value completely. This is the behavior CSS animations had from their introduction until composition shipped, and it remains the initial value, so existing content is unaffected. Replace is the right choice when an animation is meant to be the sole authority for a property — a spinner's rotation, a modal's entrance opacity — and it is also the fallback the browser uses internally when a property cannot be added, as discussed below.
+
+### add: arithmetic and concatenation
+
+`add` means the effect value is added to the underlying value using the property's addition operation. What "addition" means depends on the property's type. For numeric properties such as `opacity`, it is ordinary arithmetic addition. For lengths and angles inside properties like `translate`, `rotate`, and `scale` — the individual transform properties — it is likewise component-wise addition or multiplication as appropriate. For list-valued properties, addition is typically concatenation: adding a `transform` effect appends its transform functions to the underlying transform list, and adding a `filter` effect appends its filter functions to the underlying filter list. For colors, addition proceeds channel by channel. The unifying idea is that `add` applies the effect on top of the underlying value in the most natural "both things happen" sense for that type.
+
+### accumulate: merging matching components
+
+`accumulate` is the subtler sibling. Where `add` concatenates lists, `accumulate` tries to merge corresponding components. For transforms, if the underlying value and the effect value contain matching transform functions — both have a `translateX`, say, or both have a `rotate` — accumulate combines them into a single function whose arguments are summed, rather than leaving two separate functions in the list. If a function in the effect has no counterpart underneath, it is appended. For simple numeric properties, `accumulate` and `add` behave identically, because there is only one component to merge. The difference only shows up for compound values: transforms, filters, shadows, and other list or multi-component types.
+
+Why have both? Because concatenation and merging produce different geometry and different interpolation behavior. Concatenating `rotate(30deg)` onto `translateX(100px)` yields a transform list that rotates around the translated origin, which is often exactly the orbital motion a designer wants. Accumulating `translateX(20px)` into an underlying `translateX(100px)` yields a single `translateX(120px)`, which keeps the transform list short and, importantly, keeps subsequent interpolation between keyframes well-behaved, since matching function lists interpolate component-wise while mismatched lists fall back to matrix interpolation. Accumulate is the mode you reach for when several animations each nudge the same kind of motion — three independent offsets that should sum into one offset — while add is the mode for layering different kinds of motion on top of each other.
+
+| Mode | Effect on underlying value | Transform example | Typical use |
+| --- | --- | --- | --- |
+| `replace` | Discarded; effect value wins | `translateX(0)` replaces `translateY(-12px)` | Sole-authority animations, legacy behavior |
+| `add` | Added or concatenated | `translateY(-12px) translateX(-40px)` | Layering different motions, entrance over idle loop |
+| `accumulate` | Matching components merged and summed | `translateX(120px)` from 100px + 20px | Summing nudges of the same kind |
+
+## Worked examples: transforms, opacity, filters, and shadows
+
+Abstract operations become concrete quickly with examples. Consider a notification badge that should continuously pulse while a separate animation shakes it when a new message arrives. The pulse animates `scale` through the individual transform property, and the shake animates `translate`. Because these are different properties, they never conflicted even before composition. The interesting case is when both want `transform` itself, which happens constantly in real codebases because `transform` is where most motion lives:
+
+```css
+.badge {
+  animation:
+    pulse 1.6s ease-in-out infinite,
+    shake 400ms ease-in-out;
+  animation-composition: replace, add;
+}
+
+@keyframes pulse {
+  0%, 100% { transform: scale(1); }
+  50%      { transform: scale(1.15); }
+}
+
+@keyframes shake {
+  0%, 100% { transform: translateX(0); }
+  25%      { transform: translateX(-4px) rotate(-6deg); }
+  75%      { transform: translateX(4px) rotate(6deg); }
+}
+```
+
+With `add`, the shake's translation and rotation are appended after the pulse's scale in the composed transform list. Order matters here: because `pulse` is first in the list, its scale forms the underlying value, and the shake's functions apply in the scaled coordinate space. If the list order were reversed, the scale would apply after the translation, magnifying the shake's displacement as the badge grows. Neither is wrong; they are different motions, and composition gives you the vocabulary to choose deliberately instead of accepting whatever nesting order the DOM happened to impose.
+
+Opacity shows the arithmetic face of `add`. Suppose an element has a base opacity of 0.9 from the cascade, a slow "breathing" animation that oscillates an additive delta, and keyframes written as offsets rather than absolute values:
+
+```css
+.ghost {
+  opacity: 0.9;
+  animation: breathe 4s ease-in-out infinite alternate;
+  animation-composition: add;
+}
+
+@keyframes breathe {
+  from { opacity: -0.25; }
+  to   { opacity: 0; }
+}
+```
+
+The composed opacity oscillates between 0.65 and 0.9, tracking the base value if a theme change later sets it to 0.8. Note that the keyframe values are now deltas, and negative opacity in a keyframe is meaningful only because composition will add it to something; the final composed value is still clamped to the valid range for the property. This delta style is a genuine authoring shift: additive animations are written as adjustments, not absolutes, which makes them reusable across elements with different base values — the same breathing animation works on a 0.9-opacity ghost and a 0.5-opacity watermark.
+
+Filters and shadows demonstrate list concatenation. A card might have a permanent `drop-shadow` in its base style, a hover animation that adds a brightness lift, and a focus animation that adds a colored glow:
+
+```css
+.card {
+  filter: drop-shadow(0 2px 6px rgb(0 0 0 / 0.2));
+  animation: lift 300ms ease-out forwards, glow 300ms ease-out forwards;
+  animation-composition: add, add;
+}
+
+@keyframes lift {
+  from { filter: brightness(1); }
+  to   { filter: brightness(1.08); }
+}
+
+@keyframes glow {
+  from { filter: drop-shadow(0 0 0 transparent); }
+  to   { filter: drop-shadow(0 0 12px rgb(80 140 255 / 0.8)); }
+}
+```
+
+Under `replace`, either animation would erase the base shadow and each other. Under `add`, all three filter functions coexist in one list, applied in stack order. The same pattern works for `box-shadow`, where additive composition concatenates shadow lists, letting a base elevation shadow, an inset highlight animation, and a focus ring animation stack without any of them knowing about the others. This is composition at its most design-system-friendly: independent concerns, independently authored, combined by declaration.
+
+<Callout title="Write additive keyframes as deltas" tone="blue">
+An animation composed with `add` or `accumulate` should usually be authored as a change relative to zero — `translateX(-40px)` to `translateX(0)`, opacity `-0.25` to `0` — rather than as absolute end states. Delta keyframes compose predictably over any underlying value, which is what makes them reusable across components with different base styles.
+</Callout>
+
+## Composition and the cascade: animations, transitions, and !important
+
+The animation stack does not float in isolation; it plugs into the CSS cascade at a specific level, and composition happens inside that level. The cascade order for author styles, from weakest to strongest, runs roughly: normal declarations, then CSS animations, then `!important` declarations, then CSS transitions. This ordering has three practical consequences for composition.
+
+First, an animation composed with `add` adds to the underlying value, and the bottom of that underlying value is the cascaded normal declaration. If a media query or a class change alters the base `transform`, every additive animation above it tracks the change instantly. This is usually desirable — it is the live-relationship property — but it can surprise developers who expected the animation to be self-contained. An entrance animation that adds `translateX(-40px)` over a base that itself translates the element will produce a different start position than the same animation over an untransformed base. Delta authoring makes this predictable, but you must know it is happening.
+
+Second, `!important` declarations beat animations entirely. If a utility class sets `transform: none !important`, no animation — replace, add, or accumulate — will move the element, because the important declaration sits above the whole animation stack in the cascade. This is the standard escape hatch for reduced-motion overrides and print styles, and composition does not change it. If an additive animation appears to do nothing, an `!important` rule somewhere is a prime suspect.
+
+Third, transitions sit above animations. When a property is both transitioning and animating, the transition's interpolated value wins while the transition runs. Composition does not merge transitions into the animation stack; there is no `transition-composition` property. A common pattern — a hover transition on `transform` combined with an idle float animation — therefore still has a winner-take-all conflict, and the honest solutions remain the individual transform properties (`translate`, `rotate`, `scale` as separate properties, which compose with `transform` by definition), wrapper elements, or moving the hover effect into an animation so composition can govern it. Knowing where composition's jurisdiction ends is as important as knowing how it works inside that jurisdiction.
+
+There is one more cascade subtlety: the `animation` shorthand. Like other shorthands, it resets the animation longhands it does not mention to their initial values, and `animation-composition` is among the longhands it resets. Declaring `animation-composition` before the `animation` shorthand in the same rule therefore has no effect; the shorthand wipes it back to `replace`. The safe authoring order is shorthand first, composition after, as in every example in this article. The same caution applies when a later rule re-declares `animation` for a state change: it silently resets composition unless the composition is re-declared too. Component libraries that expose animation utilities should treat `animation` and `animation-composition` as a pair that is always emitted together.
+
+## Which properties can be added, and what happens when they cannot
+
+Not every property has a meaningful addition operation. Numbers, lengths, angles, percentages, colors, transforms, filters, shadows, and many other typed values can be added or accumulated. Discrete properties — `visibility`, `display`, `position`, `font-family`, keywords generally — cannot. Neither can values whose type the browser does not understand, which includes unregistered custom properties, whose values are opaque token streams.
+
+When an animation composed with `add` or `accumulate` targets a property with no addition operation, the specification's answer is graceful degradation: that property falls back to `replace` behavior for that layer of the stack. The animation still runs, its other properties still compose as declared, and the non-additive property simply behaves as it always did. There is no error, no console warning, and no invalid declaration. This per-property fallback is what makes it safe to set `animation-composition: add` on an animation whose keyframes mix additive properties like `transform` with discrete ones like `visibility`: the transform adds, the visibility replaces, and both do the sensible thing.
+
+Custom properties deserve special attention because they are the bridge between composition and design tokens. An unregistered custom property cannot be interpolated smoothly or added, so an additive animation over `--offset` falls back to replacement with discrete flips. Registering the property with `@property` changes everything:
+
+```css
+@property --lift {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+.card {
+  --lift: 0px;
+  transform: translateY(var(--lift));
+  animation: hover-lift 250ms ease-out forwards, idle-bob 3s ease-in-out infinite alternate;
+  animation-composition: add, add;
+}
+
+@keyframes hover-lift {
+  to { --lift: -6px; }
+}
+
+@keyframes idle-bob {
+  from { --lift: 0px; }
+  to   { --lift: -3px; }
+}
+```
+
+Because `--lift` is registered as a length, both animations' contributions add numerically, and the single `transform` declaration consuming the variable reflects the sum. This pattern — additive animations writing into a registered custom property that one declaration consumes — is arguably the most powerful composition technique available, because it lets you build a small algebra of motion: several independent animations each contribute a delta to a shared variable, and the element's final style is a function of the total. It generalizes beyond transforms to any property that can consume a variable: gradient positions, clip paths, mask sizes, and more.
+
+Interpolation within an additive animation also deserves a note. Keyframes interpolate between their own values first, producing the effect value, and only then does composition combine that effect value with the underlying value. Composition does not change how keyframes interpolate with each other; it changes how the result meets the stack. One exception in spirit: under `accumulate`, because matching transform functions merge, an animation whose keyframes use `translateX` throughout will keep producing a single merged `translateX` against an underlying `translateX`, preserving clean component-wise interpolation frame after frame, whereas `add` would keep appending functions. For long-running additive transform animations, accumulate often produces the more stable result.
+
+<Callout title="Fallback is silent and per-property" tone="amber">
+If a property cannot be added — discrete keywords, unregistered custom properties, unrecognized values — an `add` or `accumulate` layer falls back to `replace` for that property only, with no error. When composition seems to be ignored, check whether the property is actually additive and whether any custom property involved is registered with `@property`.
+</Callout>
+
+## Timing, fill modes, and the changing shape of the stack
+
+Because the stack's membership changes over time, composition results depend on animation timing in ways worth mapping explicitly. During an animation's delay period, it contributes an effect only if its fill mode includes `backwards` or `both`, in which case it applies its first keyframe's value, composed according to its mode. An entrance animation with `add` composition, a 200-millisecond delay, and `backwards` fill will therefore hold its starting offset — say `translateX(-40px)` added over the underlying value — during the delay, then animate the offset to zero. Without backwards fill, the element sits at its underlying value during the delay and then jumps to the offset when the animation starts. Neither is universally correct; the point is that fill mode and composition multiply, and entrance choreography usually wants `both` so the additive offset is present from the first frame and persists harmlessly at zero afterward.
+
+The after-phase mirrors this. An additive animation that ends at a zero delta can safely fill forwards forever, because adding zero changes nothing. An additive animation that ends at a non-zero delta — a lift that should persist — needs `forwards` or `both` fill to keep contributing, and if it does not fill, its contribution vanishes at the end and the element snaps back by exactly the delta. Developers migrating from replace-based thinking sometimes find this snap confusing, because under replace the snap is to the base value, while under add the snap is by the delta amount relative to whatever the stack currently produces, which may itself be moving. The debugging question is always the same: which layers are in the stack right now, and what is each contributing?
+
+Iteration and direction interact cleanly. An infinite alternate additive animation oscillates its delta back and forth over the underlying value indefinitely, which is the float pattern from the opening example. Negative delays work as they always have, starting the animation partway through its cycle, and composition simply applies whatever effect value results. Pausing an animation freezes its contribution to the fold; the layers above it continue to compose over the frozen value. The model is uniform: at any instant, each applying animation produces an effect value, and the stack folds. Every timing feature of CSS animations feeds into "what is the effect value now," and composition governs only the fold.
+
+One more timing-adjacent behavior matters in practice: when an animation is removed — the class that applied it is taken away — its layer leaves the stack instantly, with no transition. If other animations were composing over it, their underlying value changes in the same frame. Removing a base float animation while an additive entrance is mid-flight will shift the entrance's starting point discontinuously. In component frameworks where animations are toggled by state, it is worth deciding which animations are structural, always present, and which are transient, and ordering the list so transient additive effects sit above structural ones. That ordering discipline — structural below, transient above, transient written as deltas returning to zero — is the single most reliable composition pattern.
+
+## The Web Animations API equivalent
+
+Everything `animation-composition` does in CSS is available imperatively through the Web Animations API, because both are surfaces over the same underlying model. When you create an animation with `element.animate()`, the `composite` option sets the composition mode for the whole effect:
+
+```js
+const float = card.animate(
+  [
+    { transform: 'translateY(0px)' },
+    { transform: 'translateY(-12px)' },
+  ],
+  { duration: 3000, iterations: Infinity, direction: 'alternate', easing: 'ease-in-out' }
+);
+
+const enter = card.animate(
+  [
+    { transform: 'translateX(-40px)', opacity: 0 },
+    { transform: 'translateX(0px)', opacity: 1 },
+  ],
+  { duration: 600, easing: 'ease-out', composite: 'add' }
+);
+```
+
+The API additionally allows per-keyframe composition: a keyframe object can carry its own `composite` property, so different segments of one animation can compose differently — a possibility CSS keyframes do not currently expose, since `animation-composition` applies to the animation as a whole. The API also makes the stack inspectable. `element.getAnimations()` returns the animations affecting an element in composite order, and each animation's `effect.composite` reports its mode. When a composed result looks wrong, enumerating the stack in the console and checking each layer's mode and current effect value is far faster than guessing from the stylesheet.
+
+Ordering rules differ slightly between the two surfaces, and the difference matters when CSS and JavaScript animations mix on the same element. CSS animations are ordered by their position in the `animation-name` list. Script-created animations are ordered by their creation sequence relative to the timeline, and the overall composite order interleaves CSS transitions, CSS animations, and script animations according to the Web Animations model, with script animations generally sitting above CSS animations. The practical guidance is unchanged: decide which effects are structural and which are transient, create them in that order, and verify with `getAnimations()` rather than assuming.
+
+The API also provides `commitStyles()`, which writes an animation's current composed effect into the element's inline style and can then cancel the animation. With additive animations, committing bakes the current delta into the base value — useful when an entrance finishes and you want its end state to become the new normal without a filling animation lingering in the stack. Used carelessly, though, committing an additive effect while lower layers are still running can double-count, because the committed base now includes a delta that the still-running lower animation also contributes. Commit at moments when the stack is quiet, or commit and cancel the whole relevant stack together.
+
+## Performance: composition is nearly free, layout is not
+
+Composition itself costs almost nothing. The fold over the stack is a handful of arithmetic operations or list concatenations per property per frame, performed inside the browser's animation machinery, typically on the compositor thread for transform and opacity. Adding composition to existing transform and opacity animations does not move work to the main thread and does not forfeit hardware acceleration, provided every layer in the stack animates compositor-friendly properties. A stack in which one layer animates `transform` and another animates `top` is only as fast as its slowest layer; composition does not rescue layout-thrashing properties, it merely combines their values.
+
+The real performance benefit of composition is architectural. The wrapper-element workaround it replaces was never expensive per frame, but it inflated the DOM, complicated selectors, and broke things like percentage-based sizing and `position: sticky` in subtle ways. The JavaScript workaround — computing combined transforms in `requestAnimationFrame` — genuinely was expensive and jank-prone. Declarative composition removes both, letting the browser's optimized animation pipeline handle combinations that previously required script. For design systems shipping dozens of animated components, that is the difference between motion that scales and motion that becomes a performance audit finding.
+
+There is one performance-adjacent caution: additive filter and shadow stacks can grow long. Each concatenated `drop-shadow` or `blur` is real raster work, and a stack of five additive filter animations means five filter passes over the element's rendering. Composition makes it easy to accumulate effects without noticing, because no single rule shows the whole list. The composed value in DevTools is the ground truth; check it when an element's paint cost looks mysterious.
+
+## Browser support and fallback strategy
+
+`animation-composition` shipped in Chrome and Edge in version 112 in 2023, and in Safari 17 later that year, as part of the broader Interop effort around the Web Animations model. Firefox added support in version 129 in 2024. At this point composition is available across all evergreen browsers, and for most production sites it can be used directly, with the graceful per-property fallback covering older engines in the sense that the declaration is simply ignored there — which means animations fall back to replace behavior, the historical winner-take-all. That fallback is visually acceptable for many designs, especially entrances over idle loops, where the worst case is the old behavior of the idle motion pausing during the entrance.
+
+Where the fallback is not acceptable, feature detection is straightforward with `@supports`:
+
+```css
+@supports (animation-composition: add) {
+  .card {
+    animation-composition: replace, add;
+  }
+}
+```
+
+A more robust strategy for critical motion is to design so that replace behavior is still coherent: order the animation list so the most important animation is last and wins under fallback, write additive keyframes that also look reasonable as absolutes where possible, and reserve composition-dependent effects for enhancement. The individual transform properties — `translate`, `rotate`, `scale` — remain a valuable complement: they compose with `transform` and with each other by definition in every modern browser, so splitting motion across `translate` for position, `rotate` for orientation, and `scale` for size avoids many conflicts before composition is even needed. The mature toolkit uses both: separate properties for separate concerns, composition for the cases where two animations genuinely share one property.
+
+Reduced-motion handling deserves explicit mention in any composition strategy. A `prefers-reduced-motion` media query that removes animations or sets them to near-zero duration removes their layers from the stack entirely, and additive effects vanish with them, which is the desired outcome. But if the media query only slows animations down, additive deltas still apply in full, just slowly — a large additive offset arriving slowly can be more disorienting than the same offset arriving quickly. Reduced-motion styles should typically remove additive entrance offsets outright rather than merely retiming them.
+
+<Callout title="Design for the fallback you can live with" tone="green">
+In a browser without `animation-composition`, the declaration is ignored and animations revert to winner-take-all `replace`. Order your animation list so the most important effect wins under that fallback, and treat composition as the enhancement that lets the lesser effects show through — not as a load-bearing assumption.
+</Callout>
+
+## Patterns composition unlocks
+
+With the model in hand, several reusable patterns emerge. The first is the idle-plus-event pattern from the opening: a perpetual ambient animation — float, breathe, shimmer — forms the base layer, and transient event animations — enter, shake, pop, flash — compose additively above it and return to zero. Components built this way never have their ambient motion interrupted, and events can fire at any phase of the ambient cycle without synchronization logic.
+
+The second pattern is the additive state layer. Hover, focus, active, and selected states each contribute a small additive delta — a lift, a glow, a scale nudge — through separate animations or through registered custom properties. Because the deltas add, states combine naturally: a hovered and focused card gets both the hover lift and the focus glow, without a combinatorial explosion of combined-state rules. This is the same algebra that makes utility-first CSS pleasant, applied to motion.
+
+The third pattern is choreography by offset. A list of items shares one entrance animation, but each item also carries an additive animation encoding its position-based offset, or the shared keyframes write into a registered custom property that each item seeds differently. Composition separates the shared motion from the per-item variation, so the design system's entrance stays one rule while instances differ.
+
+The fourth pattern is physics-flavored layering: a spring-like overshoot animation composed over a linear progress animation, or a decaying oscillation composed over a settling transition replacement. Real spring physics in CSS remains limited, but summing a simple oscillation delta over a base motion approximates the feel surprisingly well, and composition is what makes the sum declarative.
+
+Underneath all four patterns is the same shift in thinking. Motion stops being a set of monolithic keyframe timelines that own properties outright, and becomes a set of composable contributions, each small, reusable, and written as a delta. That is how audio mixing, image compositing, and transform hierarchies in game engines have worked for decades. CSS animation composition brings the same discipline to the web platform, and the wrapper-element era of CSS motion can finally be retired.
+
+## Frequently asked questions
+
+### What does the CSS animation-composition property do?
+
+`animation-composition` controls how each animation's effect value combines with the underlying value beneath it in the animation stack. The value `replace` overwrites the underlying value, which is the historical default. The value `add` adds the effect to the underlying value, concatenating lists such as transforms and filters. The value `accumulate` merges matching components, such as two `translateX` functions, into one summed component. It accepts a comma-separated list matching the `animation-name` list, so different animations on the same element can compose in different ways.
+
+### What is the difference between add and accumulate in CSS animations?
+
+For simple numeric properties like opacity, `add` and `accumulate` behave identically: both sum the effect value with the underlying value. They differ for compound values. `add` concatenates lists, so an underlying `translateY(-12px)` plus an effect `translateX(-40px)` becomes a two-function transform list applied in order. `accumulate` merges matching components, so an underlying `translateX(100px)` plus an effect `translateX(20px)` becomes a single `translateX(120px)`. Use `add` to layer different kinds of motion and `accumulate` to sum nudges of the same kind while keeping the value list short and interpolation clean.
+
+### Why is my animation-composition declaration being ignored?
+
+The most common cause is declaration order: the `animation` shorthand resets `animation-composition` to `replace`, so composition must be declared after the shorthand in the same rule, and re-declared whenever a later rule re-declares `animation`. Other causes include an `!important` declaration on the property, which beats the entire animation stack; a running transition on the same property, which sits above animations in the cascade; and animating a property with no addition operation, such as a discrete keyword or an unregistered custom property, which silently falls back to `replace` for that property.
+
+### Can animation composition combine a transition with an animation?
+
+No. Composition governs how animations in the animation stack combine with each other and with the cascaded base value. CSS transitions sit above animations in the cascade, so while a transition on a property is running, its value wins over any animation of that property, additive or not. To combine a hover effect with an idle animation, either move the hover effect into an animation so composition applies, or split the motion across the individual transform properties `translate`, `rotate`, and `scale`, which compose with `transform` by definition.
+
+### How do I use composition with the Web Animations API?
+
+Pass the `composite` option when creating an animation with `element.animate()`, using the same values: `'replace'`, `'add'`, or `'accumulate'`. The API also supports per-keyframe composition by setting a `composite` property on individual keyframe objects, which CSS cannot currently express. You can inspect the live stack with `element.getAnimations()`, which returns animations in composite order, and read each one's `effect.composite` mode to debug unexpected results.
+
+### Does animation composition work with CSS custom properties?
+
+Yes, provided the custom property is registered with `@property` with a typed syntax such as `<length>` or `<number>`. Registered properties can be interpolated and added, so several additive animations can each contribute a delta to one shared variable that a single declaration consumes. Unregistered custom properties are opaque token streams with no addition operation, so additive animations over them silently fall back to `replace` behavior with discrete value flips.
+
+### Which browsers support animation-composition?
+
+Support arrived in Chrome and Edge 112 in 2023, Safari 17 in 2023, and Firefox 129 in 2024, so all current evergreen browsers support it. In older browsers the declaration is ignored and animations use the historical winner-take-all `replace` behavior. You can feature-detect with `@supports (animation-composition: add)` and design animation order so the most important effect wins under the fallback.
+
+## Conclusion
+
+CSS animation composition works by turning the animation stack into an explicit fold: the cascaded base value at the bottom, each applying animation contributing an effect value above it in list order, and `animation-composition` choosing the combining operation at each layer — `replace` to overwrite, `add` to add or concatenate, `accumulate` to merge matching components. That single choice dissolves the winner-take-all conflict that forced wrapper elements and merged keyframes for a decade of CSS motion. The details reward attention: declare composition after the `animation` shorthand, write additive keyframes as deltas, remember that `!important` rules and transitions sit above the stack, register custom properties before adding into them, and order structural animations below transient ones. In return, motion becomes composable in the same sense as the rest of CSS — small, independent, reusable contributions that combine by declaration. It is the same philosophy Ayman AL Aziz builds into MeridianParagon, where small focused browser tools combine into a larger workflow without any one of them needing to own the whole job.
+
+## Free tools from MeridianParagon
+
+These free tools pair nicely with building and polishing CSS animations and the layouts they move:
+
+- [CSS Grid & Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — build grid and flexbox layouts visually and copy the generated CSS.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — design layered box shadows with live preview and ready-to-paste code.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — create linear and radial CSS gradients with precise color stops.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — compress HTML markup to reduce page weight before shipping.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — minify stylesheets to shrink file size and speed up loading.

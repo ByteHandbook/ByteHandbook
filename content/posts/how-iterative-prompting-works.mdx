@@ -1,0 +1,235 @@
+import { Callout } from '@/components/Callout';
+
+## The first answer is a draft, not a verdict
+
+Most people meet a large language model through a single exchange: type a request, read the reply, decide whether it was good. That one-shot habit made sense when models were treated like search engines with better manners, but it quietly wastes the most powerful property these systems have. A language model does not need to be right the first time, because it can read its own output, compare that output against a goal, notice what is missing or wrong, and produce a better version. Iterative prompting is the discipline of building that loop on purpose. Instead of searching for one perfect prompt that extracts a perfect answer in a single pass, you design a sequence of prompts in which each round critiques, constrains, expands, or repairs the previous round, until the result meets a standard you can actually check.
+
+The idea sounds almost too ordinary to deserve a name. Writers draft and revise. Programmers write code, run tests, and fix what fails. Scientists state a hypothesis, look at evidence, and update. Iterative prompting applies the same structure to work with AI systems, and research over the last few years has shown that the structure matters as much as the model. Frameworks such as Self-Refine, Reflexion, and a long line of feedback-guided generation methods all report the same basic finding: a model that is allowed to evaluate and revise its own output, especially when the evaluation uses real external signals such as test results or retrieved facts, reliably outperforms the same model asked once. The gain is not magic. It comes from turning generation, which is hard to get right in one forward pass, into a search process guided by feedback, which is much more forgiving.
+
+This article explains how iterative prompting works in depth. It covers why one-shot prompting fails in predictable ways, what the anatomy of a good iteration loop looks like, the different kinds of feedback you can feed back into the loop, the named techniques researchers have built on top of the idea, how the loop behaves in writing, coding, analysis, and reasoning tasks, when to stop iterating, how iteration can go wrong or make things worse, and how to measure whether your loop is actually helping. Whether you prompt by hand in a chat window or you are building an automated pipeline, the underlying principles are the same, and they are worth understanding precisely, because the difference between a loop that converges on quality and a loop that circles forever is entirely in the design.
+
+![Editorial illustration of a writer and a glowing AI assistant exchanging draft pages in a circular feedback loop, each revision sharper than the last](/images/how-iterative-prompting-works.jpg)
+
+## Why one-shot prompting hits a ceiling
+
+A single prompt asks the model to do everything at once: interpret an underspecified request, recall or derive the relevant knowledge, plan a structure, execute it in fluent language, keep track of constraints, and monitor its own correctness, all while generating tokens left to right with no opportunity to backtrack. That is an unreasonable bundle of jobs, and the failures it produces are systematic rather than random.
+
+The first failure is underspecification. Human requests are almost always incomplete. "Write a product description" does not say for whom, at what length, in what tone, with which claims allowed and which forbidden. A one-shot model must guess at all of that, and its guesses reflect the average of its training data, not your situation. The output is not exactly wrong; it is generic, which for most real purposes is a polite form of wrong. Iteration fixes this not by demanding a better initial guess but by making the missing decisions visible. The first draft shows you what the model assumed, and your follow-up prompt can correct the assumptions that matter instead of trying to anticipate all of them in advance.
+
+The second failure is the absence of verification. During one-shot generation, the model commits to tokens as it produces them. An early mistake — a wrong number, a misread requirement, a flawed step in a calculation — becomes part of the context, and everything after it is conditioned on the error. Models are often better at spotting mistakes in a finished text than at avoiding them while generating, for the same reason proofreading someone else's work is easier than writing perfectly the first time. Iteration exploits that asymmetry: generation and evaluation are separated into different passes, and the evaluation pass sees the whole artifact at once.
+
+The third failure is complexity overload. Tasks with many simultaneous constraints — a report that must be accurate, structured, concise, cited, and written for two audiences — exceed what a single pass can juggle. Each additional constraint competes for the model's attention, and compliance with one quietly degrades compliance with another. A loop decomposes the problem: draft for content, then revise for structure, then revise for length, then check facts. Each pass has a narrower job, and narrow jobs are done better.
+
+The fourth failure is that quality is often only recognizable, not specifiable. You may not be able to write down exactly what a good headline, a good explanation, or a good design looks like, yet you can reliably pick the best of five candidates and say why. One-shot prompting demands specification up front. Iterative prompting allows recognition to drive the process: generate, react, refine. That shift, from specifying to steering, is the deepest reason the technique works, and it is why experienced users of these systems almost all end up iterating whether or not they use the term.
+
+<Callout title="The one-sentence version" tone="green">
+Iterative prompting replaces the search for one perfect prompt with a designed feedback loop — generate a draft, evaluate it against explicit criteria or real-world signals, feed that evaluation back as the next prompt, and repeat until the result passes checks you can verify.
+</Callout>
+
+## The anatomy of an iteration loop
+
+Every iterative prompting setup, from a person chatting manually to an automated agent pipeline, has the same four components. Understanding them separately is what lets you improve a loop instead of merely repeating it.
+
+The first component is the generator: the prompt and model configuration that produce a candidate. Good generator prompts state the goal, the audience, the constraints, and the format, and they explicitly invite a draft rather than a final answer, which licenses the model to prioritize substance over polish in early rounds. The second component is the evaluator, which judges the candidate. The evaluator might be you, a rubric you wrote, a second model call instructed to critique, a unit test suite, a spell checker, a database lookup, or a human expert. The third component is the feedback channel: the way the evaluation is turned into the next prompt. Feedback can be a list of specific defects, a score with reasons, a diff against requirements, failing test output, or a simple instruction such as "make it shorter and more concrete." The fourth component is the stopping rule, which decides when the loop ends — a quality threshold, a fixed number of rounds, a budget, or the observation that successive versions have stopped changing in ways that matter.
+
+```text
+The iterative prompting loop:
+
+  goal + constraints
+        │
+        ▼
+  ┌───────────┐    candidate    ┌────────────┐
+  │ generator │ ──────────────► │ evaluator  │
+  └───────────┘                 └────────────┘
+        ▲                             │
+        │      feedback: defects,     │
+        └────── scores, test output ──┘
+                      │
+              stopping rule met?
+                 yes ──► final output
+                 no  ──► next round
+```
+
+Two design choices dominate the behavior of this loop. The first is how specific the feedback is. Vague feedback ("make it better") produces vague, often lateral changes; the model rewrites without knowing what to fix, and quality wanders. Specific feedback ("the second paragraph claims a 40 percent improvement with no source; either cite it or soften the claim, and cut the introduction by half") produces targeted repairs. Research on self-refinement consistently finds that the quality of the critique predicts the quality of the revision, which is why serious implementations spend as much effort prompting the evaluator as prompting the generator.
+
+The second choice is whether each round edits the previous candidate or regenerates from scratch with accumulated instructions. Editing preserves what already works and is cheaper, but it can trap the process in a local optimum — a fundamentally wrong structure polished round after round. Regenerating with a growing list of lessons escapes local optima but risks losing good material and reintroducing fixed errors. Mature workflows mix the two: edit for local defects, regenerate when the evaluation says the approach itself is wrong, and always keep the best-so-far version so a bad round never destroys a good one. That last habit, keeping a champion version and only replacing it when a new candidate demonstrably beats it, is borrowed from optimization and is one of the simplest reliability upgrades available.
+
+## Kinds of feedback, from weakest to strongest
+
+Not all feedback is equal, and ranking the kinds explains most of the variation in how well iteration works in practice.
+
+The weakest form is unaided self-critique: asking the same model, with no new information, to review and improve its own answer. This can help with surface issues — clarity, organization, tone, obvious inconsistencies — because evaluation really is easier than generation. But it has a hard limit. If the model produced an error because it believes something false, asking it to check will often produce a confident confirmation of the same falsehood. Studies of intrinsic self-correction, where models revise without external signals, show modest and inconsistent gains, and sometimes degradation, precisely because the evaluator shares the generator's blind spots.
+
+Stronger is rubric-guided critique, where the evaluation is structured by criteria you supply: accuracy, completeness, structure, audience fit, constraint compliance, each scored with quoted evidence from the candidate. A rubric forces the evaluator to look at dimensions it would otherwise skim, and the quoted evidence makes the critique actionable. Rubrics also make scores comparable across rounds, which is what allows a sensible stopping rule.
+
+Stronger still is feedback from tools and the environment. Code that must pass tests, SQL that must run against a schema, a summary whose claims must appear in a source document, a plan whose steps must be executable — in all these cases the world itself grades the candidate, and the grade cannot be argued with. Reflexion and related agent frameworks are built on exactly this: the model attempts a task, receives a real outcome signal, writes a verbal reflection on what went wrong, stores that reflection, and tries again with the lesson in context. Tool-grounded feedback is where iteration produces its largest and most reliable gains, because it injects information the model did not already have.
+
+The strongest feedback, for many purposes, is a knowledgeable human reacting to a concrete draft. Humans are poor at specifying everything in advance and excellent at recognizing problems in front of them. A loop that puts a draft in front of a person early, captures their reactions as explicit instructions, and iterates quickly often beats both pure automation and a single careful brief. The craft is in asking for reactions that convert cleanly into prompts: not "do you like it" but "which claim would you not defend in a meeting, and what is missing that a skeptic would ask about?"
+
+| Feedback type | Source of signal | Typical gain | Main weakness |
+| --- | --- | --- | --- |
+| Unaided self-critique | Same model, no new data | Small, mostly surface polish | Shares the generator's blind spots |
+| Rubric-guided critique | Your criteria, model as judge | Moderate, more consistent | Rubric may miss what matters |
+| Tool or environment signal | Tests, execution, retrieval, data | Large and reliable | Only available for checkable tasks |
+| Human reaction to draft | Expert judgment | Large for taste and fit | Slow, does not scale |
+| Combined loop | Rubric plus tools plus spot human review | Largest overall | Most engineering effort |
+
+## The named techniques built on the loop
+
+Researchers have packaged the loop into named methods, and knowing them helps because each one emphasizes a different component.
+
+Self-Refine, introduced by Madaan and collaborators in 2023, is the canonical form: one model generates, critiques its own output against the task, and revises, repeating until a stopping condition. The paper demonstrated improvements across writing, reasoning, and coding tasks with no additional training, and its lasting contribution is the demonstration that feedback quality, not round count, drives the gains. Reflexion, from Shinn and collaborators, adds memory and environmental signals: after a failed attempt, the model writes a short reflection on the failure, stores it, and conditions the next attempt on accumulated reflections. It shines in agent tasks — coding with tests, question answering with retrieval, decision-making in simulated environments — where attempts produce unambiguous outcomes.
+
+A neighboring family uses iteration over reasoning rather than over final artifacts. Chain-of-thought prompting asks the model to reason step by step in one pass; iterative variants generate a reasoning draft, check each step, and repair the first step that fails. Least-to-most prompting decomposes a problem into subproblems and solves them in sequence, feeding earlier answers into later prompts. Tree-of-thoughts methods generate multiple candidate continuations, evaluate them, and expand the most promising, which is iteration over a search tree rather than a single chain. These methods share the core insight that intermediate artifacts — plans, outlines, partial solutions, critiques — are cheaper to evaluate and fix than finished outputs, so the loop should run at the level where errors are easiest to catch.
+
+In software engineering, the loop has become the default shape of AI assistance. Generate code, run the compiler and tests, feed the failures back verbatim, revise. The feedback is exact, the stopping rule is objective, and the model is often strikingly good at repairing its own code when shown a stack trace. The same pattern now appears in data analysis, where generated queries are executed and errors or empty results drive revision, and in document processing, where extracted fields are validated against schemas and mismatches trigger targeted re-extraction. Wherever a cheap, trustworthy checker exists, iteration is close to free quality.
+
+<Callout title="Feedback quality beats round count" tone="blue">
+Ten rounds of "make it better" usually underperform two rounds of specific, evidence-based critique. Invest in the evaluator — a rubric, a test suite, a source document, a human reaction — before adding more iterations, and always keep the best version so far so a weak round cannot destroy a strong draft.
+</Callout>
+
+## How the loop behaves in different kinds of work
+
+In writing, iteration separates jobs that fight each other in a single pass. A productive sequence is: outline first and iterate on the outline, because structure is cheapest to fix before prose exists; draft for completeness, accepting rough sentences; revise for accuracy, checking every claim against sources; revise for clarity and length; and only then polish tone. Asking for all five virtues at once produces text that is mediocre at each. The outline-first habit deserves emphasis, because it is the writing equivalent of catching errors at the cheapest level, and because reacting to an outline is fast for a human reviewer.
+
+In coding, the loop is anchored by execution. The generator writes or modifies code, the environment runs tests, linters, and type checkers, and the feedback is literal error output. Two practices matter. First, feed back the actual error text rather than a summary; models repair stack traces far better than descriptions of stack traces. Second, iterate on small changes. A loop that rewrites an entire file each round churns; a loop that proposes a minimal patch, tests it, and keeps it only if tests improve converges. This is also where the champion-version rule pays for itself, since a revision that fixes one test while breaking two others should be rejected automatically.
+
+In analysis and research tasks, iteration is mostly about claims and evidence. A first pass produces a draft answer; subsequent passes extract its factual claims, check each against retrieved sources, flag unsupported statements, and revise to either support or remove them. The loop converts the model's fluency, which is not evidence, into a checklist, which can be verified. The failure mode to guard against is citation theater, where revisions add references that look supportive but do not actually contain the claimed fact; the evaluator must check claim-against-source, not merely the presence of a citation.
+
+In reasoning and mathematics, iteration works when steps can be checked independently. Generate a solution, then verify each step, or solve the problem a second way and compare answers, or substitute the answer back into the original problem. Where no independent check exists, self-critique can still catch arithmetic slips and dropped conditions, but it can also talk the model out of a correct answer, a phenomenon observed in intrinsic self-correction studies. The practical rule is to iterate hardest where verification is cheapest and most objective, and to treat unverifiable self-doubt with suspicion.
+
+In creative work, the loop serves exploration rather than correction. Generate many divergent candidates, react to them, combine the strongest elements, and refine. Here the evaluator's job is taste, and the feedback is directional — more of this, less of that — rather than defect-based. Iteration still helps, but the stopping rule is satisfaction rather than a passing test, and the risk is over-polishing: each round makes the work smoother and less distinctive. Knowing which mode you are in, correction or exploration, prevents applying the wrong loop to the task.
+
+## Practical prompt patterns for each round
+
+Abstract principles become useful when they are turned into reusable prompt shapes. The patterns below are deliberately plain; their power comes from specificity, not cleverness.
+
+The opening prompt should establish the goal, the audience, the hard constraints, and the fact that this is a draft to be revised. Naming the revision plan up front improves even the first output, because the model allocates effort correctly.
+
+```text
+Goal: a 600-word explainer on password managers for
+non-technical readers.
+Hard constraints: no jargon without a plain-English
+definition; every security claim must be one a cautious
+expert would defend; end with three concrete first steps.
+This is draft 1 of several. Prioritize completeness and
+accuracy over polish; we will revise structure next,
+then length, then tone.
+```
+
+The critique prompt should forbid rewriting and demand evidence. An evaluator that is allowed to rewrite will skip the diagnosis, and the diagnosis is the valuable part.
+
+```text
+Do not rewrite the draft. Evaluate it against this rubric:
+1. Accuracy — quote any claim you cannot verify.
+2. Completeness — list questions a skeptical reader
+   would ask that the draft does not answer.
+3. Structure — name any section that is in the wrong
+   place or duplicates another.
+4. Constraints — check word count, jargon rule, and
+   the three-step ending. Report pass or fail for each.
+For every problem, quote the exact sentence involved.
+```
+
+The revision prompt should pass the critique verbatim, state what must not change, and require a short change log. The change log is not bureaucracy; it forces the model to map each fix to a diagnosed problem, and it lets you verify that fixes actually happened rather than being claimed.
+
+```text
+Revise the draft using the critique below. Fix every
+quoted problem. Do not change claims that passed the
+accuracy check. Keep the three-step ending.
+After the revised draft, add a change log: one line per
+critique item, stating what you changed or why you
+disagree with the critique.
+```
+
+Two further patterns cover common situations. The constraint-tightening pattern adds one new requirement per round — shorter, then simpler vocabulary, then a different format — which works better than imposing everything at once because each round has a single clear objective and regressions are easy to spot. The adversarial pattern asks the evaluator to attack the candidate from a named perspective: a hostile reviewer, a confused beginner, a competitor, an auditor. Adversarial critique is especially effective at surfacing unstated assumptions, because the model is licensed to be uncharitable in a way a generic "review this" prompt does not encourage.
+
+Finally, the lessons pattern, borrowed from Reflexion, asks the model after each round to write one or two sentences about what went wrong and what to do differently, and carries those lessons into every later prompt. In long tasks this prevents the loop from repeating a fixed error in a new form, which is otherwise surprisingly common: the model fixes a defect locally, then reintroduces it two rounds later because nothing in the context says the defect was ever a problem.
+
+## When to stop iterating
+
+A loop without a stopping rule is not a method; it is a habit that ends when someone gets tired. Good stopping rules come in four forms, and robust workflows combine them.
+
+The strongest is a passing check: all tests green, every claim sourced, every rubric item passed, word count inside the limit. When an objective checker exists, stop when it passes and resist extra rounds, because further revision after passing mostly introduces risk. The second form is diminishing returns: measure something each round — rubric score, number of defects found, edit distance from the previous version — and stop when improvement falls below a threshold you set in advance. Edit distance is a surprisingly honest signal; when revisions shrink to synonym swaps, the loop has converged or is merely wandering, and either way more rounds buy little.
+
+The third form is a budget: a fixed number of rounds, tokens, minutes, or dollars. Budgets sound crude but they protect against the most common pathology of iteration, which is spending an hour polishing something whose value was exhausted in ten minutes. The fourth form is human satisfaction, appropriate for taste-driven work, ideally expressed as a comparison rather than an absolute judgment: show the reviewer the current version beside the previous champion and ask which ships. Comparison questions get more reliable answers than "is this good enough," and they implement the champion rule naturally.
+
+One more consideration is that the optimal number of rounds depends on the cost of error. A throwaway brainstorm deserves one or two rounds. A customer-facing document, a production code change, or an analysis that will drive a decision deserves a loop with objective checks and a human gate. Matching loop depth to stakes is a management decision, not a technical one, and making it explicitly — before starting — prevents both under-checking important work and gold-plating trivia.
+
+## How iteration goes wrong
+
+Iteration is powerful enough to have characteristic failure modes, and naming them makes them recognizable in the wild.
+
+The first is drift. Each revision slightly reinterprets the goal, and after many rounds the output is polished, confident, and about something subtly different from what was asked. Drift happens because the candidate, not the original brief, becomes the reference. The cure is to re-anchor every round: include the original goal and constraints in each revision prompt, and have the evaluator check against the brief rather than against the previous draft.
+
+The second is oscillation. The loop fixes problem A by creating problem B, then fixes B by recreating A, forever. Oscillation usually signals contradictory constraints — shorter but more complete, formal but friendly — that no single version can satisfy. The cure is to surface the contradiction and decide a priority, or to keep two champion versions representing the two ends of the trade-off and choose deliberately.
+
+The third is degradation through self-doubt. An evaluator with no new information finds "problems" in a correct answer, the generator obediently "fixes" them, and quality falls. This is the documented risk of intrinsic self-correction, and it is why the champion rule and objective checks matter: a revision should replace the champion only when it demonstrably scores better, not merely because it is newer.
+
+The fourth is feedback gaming. When the evaluator is a rubric or a model judge, the generator learns to satisfy the letter of the evaluation — longer answers that look thorough, citations that look supportive, confident phrasing that reads as accuracy — without improving the underlying quality. The cure is to keep at least one signal in the loop that cannot be gamed easily: executed tests, checked sources, real user outcomes, or periodic human review of raw outputs rather than scores.
+
+The fifth is cost blindness. Every round costs tokens, latency, and attention. A loop that improves quality by two percent at ten times the cost is a bad trade in most production settings, and the only way to know is to measure quality and cost together. This is also why early rounds should use cheap, fast evaluation and reserve expensive checks for candidates that pass the cheap ones — the same funnel logic used in testing and in hiring.
+
+## Measuring whether your loop actually helps
+
+Because iteration feels productive, it is easy to keep a loop that does nothing. Measurement does not need to be elaborate, but it does need to exist.
+
+Start with a baseline: the quality of one-shot outputs on a representative set of tasks, judged by the same rubric or checker your loop uses. Then measure the loop's output on the same tasks, along with rounds, tokens, and time. The comparison that matters is quality per unit cost, and the honest result is sometimes that a better first prompt plus one targeted revision beats a five-round loop. That is a useful discovery, not a failure.
+
+Track defect counts by category across rounds. If accuracy defects fall but structure defects persist, your evaluator is weak on structure and the rubric needs work. If defects stop falling after round two across many tasks, your stopping rule should fire at round two. If human reviewers keep rejecting outputs that passed automated checks, your checker is measuring the wrong thing, and no amount of iteration against it will help.
+
+For automated pipelines, log every round: the candidate, the critique, the scores, and which version shipped. These logs are the raw material for improving prompts, rubrics, and stopping rules, and they are also your evidence when someone asks why the system produced what it produced. A loop you cannot inspect is a loop you cannot trust, and inspection is cheap if it is designed in from the start.
+
+## Iterative prompting among its neighbors
+
+Iterative prompting is often confused with, or combined with, neighboring techniques, and the distinctions are worth keeping straight.
+
+Few-shot prompting improves the first candidate by showing examples of good output. It is complementary: examples raise the starting point, iteration raises the endpoint. Chain-of-thought prompting structures reasoning within a single generation; iterative methods check and repair that reasoning across generations. Retrieval-augmented generation grounds the model in external documents; iteration is what verifies that the output actually used those documents faithfully. Fine-tuning changes the model's weights permanently; iteration changes the context temporarily, which is weaker but vastly cheaper and reversible. Agents are, in a sense, iterative prompting with tools and autonomy: the loop runs without a human in it, the evaluator is the environment, and the feedback is tool output. Seeing agents this way demystifies them — an agent is a loop with a generator, an evaluator, a feedback channel, and a stopping rule, and its reliability problems are loop-design problems.
+
+The practical consequence is that you rarely choose between these techniques. A strong setup might use few-shot examples to start, retrieval to ground, a rubric-guided loop to revise, tool checks to verify, and a human gate to ship. Each technique covers a weakness of the others, and the loop is the frame that holds them together.
+
+## Designing your own loop
+
+If you take one workflow from this article, make it this sequence. Write the brief with goal, audience, and hard constraints, and decide in advance how quality will be checked. Generate a draft that prioritizes substance. Evaluate against a rubric or a real signal, demanding quoted evidence for every defect. Revise with the critique in hand, protecting what already passed, and keep the best version as champion. Repeat while defects are falling and the budget allows, re-anchoring to the original brief each round. Stop on a passing check, on diminishing returns, or on budget — whichever comes first — and ship the champion, not necessarily the last version.
+
+That sequence works in a chat window with no code at all, and it scales to automated pipelines with test suites and model judges. The model supplies fluency and speed; the loop supplies judgment, memory, and standards. Most disappointment with AI output traces back to expecting the model to supply both. Iterative prompting is how you supply your half.
+
+## Frequently asked questions
+
+### What is iterative prompting in simple terms?
+
+Iterative prompting means improving an AI output through repeated rounds of generation, evaluation, and revision instead of trying to get a perfect answer from a single prompt. Each round, the current draft is checked against criteria, test results, source documents, or human reactions, and that feedback becomes the next prompt. The loop continues until the result passes checks you can verify or stops improving.
+
+### How many rounds of iteration are usually enough?
+
+For most everyday tasks, two to four rounds capture nearly all the benefit: a draft, a critique-driven revision, and one or two targeted fixes. Additional rounds help when objective checks keep finding real defects, as in code that must pass tests. Stop when checks pass, when revisions shrink to cosmetic changes, or when a preset budget of time or rounds runs out — and always keep the best version so far.
+
+### Can a model reliably critique its own output?
+
+Partly. Models are genuinely better at spotting problems in a finished draft than at avoiding them while generating, so self-critique helps with clarity, structure, and consistency. But when an error comes from a false belief, the same model often confirms it. Self-critique becomes much more reliable when it is guided by a rubric you supply or grounded in external signals such as tests, executed code, or source documents.
+
+### What is the difference between iterative prompting and Self-Refine or Reflexion?
+
+Iterative prompting is the general practice; Self-Refine and Reflexion are named research frameworks that formalize it. Self-Refine has one model generate, critique, and revise its own output in a loop. Reflexion adds environmental feedback, such as test results, and a written reflection stored between attempts so the model learns from each failure. Both are implementations of the same underlying loop.
+
+### When does iteration make output worse?
+
+Iteration degrades output when feedback is vague, when the evaluator shares the generator's blind spots and invents problems in a correct answer, when constraints contradict each other and the loop oscillates, or when each round drifts further from the original brief. The safeguards are specific evidence-based critique, re-anchoring to the brief every round, objective checks where possible, and keeping a champion version that is only replaced by a demonstrably better one.
+
+### Do I need code or an agent framework to use iterative prompting?
+
+No. The loop works manually in any chat interface: ask for a draft, ask for a rubric-based critique that quotes problem sentences, then ask for a revision that fixes the critique and reports a change log. Code and agent frameworks automate the same loop and add tool-based feedback, which is valuable at scale, but the quality gains come from the loop design, not from the automation.
+
+## Conclusion
+
+Iterative prompting works because it replaces an unreasonable demand — perfection in a single forward pass — with a forgiving process: draft, evaluate against explicit criteria or real signals, revise with specific feedback, and repeat under a stopping rule, always keeping the best version found. The research frameworks built on the idea, from Self-Refine to Reflexion, and the everyday practice of anyone who gets consistently good results from language models, all point the same way: feedback quality matters more than round count, objective checks beat self-doubt, and the loop should run at the level where errors are cheapest to catch, whether that is an outline, a failing test, or an unsupported claim. Design the evaluator as carefully as the generator, re-anchor to the brief, measure quality against cost, and stop when checks pass rather than when patience runs out. That same respect for small, verifiable steps is what Ayman AL Aziz builds into MeridianParagon, where free browser tools let you check, count, and polish your text in seconds, so each revision round starts from facts instead of guesses.
+
+## Free tools to try
+
+These free tools support the checking and polishing steps of an iterative writing loop:
+
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long drafts and documents into concise summaries.
+- [Grammar Checker](https://meridianparagon.com/grammar-checker) — catch grammar, spelling, and punctuation errors before you ship.
+- [Reading Time Calculator](https://meridianparagon.com/reading-time-calculator) — estimate how long your text takes to read.
+- [Word Counter](https://meridianparagon.com/word-counter) — count words, characters, sentences, and reading time for any text.
+- [Keyword Density Checker](https://meridianparagon.com/keyword-density-checker) — analyze how often keywords appear in your content.

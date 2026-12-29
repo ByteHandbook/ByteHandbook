@@ -1,0 +1,270 @@
+import { Callout } from '@/components/Callout';
+
+## A wrapper that disappears at runtime
+
+Every experienced programmer has shipped the same quiet bug. A function expects a user identifier, receives a product identifier instead, and happily compiles because both are just a `Long`. A distance in meters is passed where kilometers were expected. A password hash is logged where a display name belonged. The values are all strings or numbers, so the type system sees nothing wrong, yet the meaning is completely different. The classic fix is to wrap each concept in its own tiny class: a `UserId` class holding a `Long`, a `Meters` class holding a `Double`. That fix works, but it has historically carried a price. Every wrapper is a heap object, every access goes through a reference, and in hot loops or large collections those allocations add garbage-collection pressure that performance-sensitive code cannot ignore. Developers then face an ugly choice between type safety and speed, and speed usually wins, leaving the bugs in place.
+
+Kotlin inline classes, now officially called value classes, exist to dissolve that choice. An inline class lets you define a brand-new type that wraps exactly one underlying value, use it everywhere in your source code as a distinct type the compiler checks rigorously, and then watch the compiler erase the wrapper at runtime so that, in most situations, only the underlying value remains. There is no extra object, no extra allocation, and no indirection, yet passing a `ProductId` where a `UserId` belongs is a compile-time error. It is one of the most elegant features in the language, and also one of the most misunderstood, because the erasure is not magic and it is not unconditional. Boxing still happens in specific, predictable situations, names get mangled at the JVM boundary, and frameworks that rely on reflection can be surprised.
+
+This article explains how Kotlin inline classes work from first principles. It starts with the problem of primitive obsession and the cost of naive wrappers. It then covers the declaration syntax, what the compiler actually generates on the JVM, and exactly when boxing reappears. It examines equality, validation, member functions, and interface implementation, compares inline classes with type aliases and data classes, and walks through practical design patterns for identifiers, units, money, and validated strings. It closes with interoperability, serialization, limitations, and guidance on when an inline class is the right tool and when it is not.
+
+![A translucent wrapper shell dissolving away to reveal a single glowing core value, symbolizing a Kotlin value class that gives type safety with no runtime allocation](/images/how-kotlin-inline-classes-work.jpg)
+
+## The problem: primitive obsession and the cost of wrappers
+
+Primitive obsession is the habit of representing domain concepts with raw primitive types long after the concepts have earned names of their own. An email address is a `String`, but so is a username, a URL, a file path, and a raw SQL fragment. A timestamp in milliseconds is a `Long`, but so is a database row id and a file size in bytes. The compiler treats all of these as interchangeable, so the only thing preventing a mix-up is programmer vigilance, naming conventions, and code review. Those defenses fail at scale, especially in large codebases where functions accept several parameters of the same primitive type. A call such as `transfer(fromAccount, toAccount, amount)` compiles perfectly even when the first two arguments are swapped, and the resulting bug moves money in the wrong direction.
+
+The object-oriented answer is the tiny wrapper class, sometimes called a micro-type or a domain primitive. Wrapping each concept makes illegal combinations unrepresentable: a function demanding a `UserId` simply cannot be handed a `ProductId`. Wrappers also give validation a home. An `EmailAddress` class can refuse to exist unless its string contains an at sign and a plausible domain, which means every value of that type anywhere in the program is known-good, and downstream code never re-validates. This is the heart of type-driven design, and it is genuinely valuable.
+
+The objection has always been performance and ergonomics. On the JVM, each wrapper instance is an object header plus a field, allocated on the heap, tracked by the garbage collector, and reached through a pointer chase. One wrapper is nothing. A million wrappers in a list, created and discarded inside a request handler or a rendering loop, is measurable allocation churn. Wrappers also break the natural arithmetic of numbers: a `Meters` class needs overloaded operators before you can add two distances, and collections of wrappers cannot use primitive-specialized storage. Faced with these costs, teams often keep the raw primitives in performance-critical paths and lose the safety exactly where the code is most complex. Inline classes were designed to remove that trade-off.
+
+<Callout title="The one-sentence version" tone="green">
+A Kotlin inline class (value class) defines a distinct, compiler-checked type wrapping a single value, and the compiler erases the wrapper at runtime in most cases, so you get domain-level type safety without paying for an extra heap allocation.
+</Callout>
+
+## Declaring an inline class: syntax and ground rules
+
+An inline class is declared with the `value` modifier and, on the JVM target, the `@JvmInline` annotation. Earlier Kotlin versions used the `inline class` keyword combination; that spelling is deprecated in favor of `value class`, which matches the terminology used across Kotlin Multiplatform, where the same concept exists on native and JavaScript targets. The class must have exactly one property in its primary constructor, and that property must be a `val`. That single property is the underlying representation, the value that survives erasure.
+
+```kotlin
+@JvmInline
+value class UserId(val raw: Long)
+
+@JvmInline
+value class ProductId(val raw: Long)
+
+fun loadUser(id: UserId): User = TODO()
+
+val user = UserId(42L)
+val product = ProductId(42L)
+
+// loadUser(product)  // Compile error: ProductId is not a UserId
+loadUser(user)        // Fine
+```
+
+The rules around the declaration are deliberately strict, because the compiler must be able to substitute the underlying value everywhere the wrapper appears. An inline class cannot have additional backing fields, so every property besides the constructor property must be computed on the fly. It cannot be `open` or `abstract`, and nothing can inherit from it; inline classes are final by nature, since a subclass would need its own representation. It cannot have an `init` block that does anything beyond validation, and in fact the `init` block is the sanctioned place to enforce invariants, as discussed later. The underlying type can itself be another inline class, which allows layered concepts, although deep nesting quickly becomes confusing. It can also be a nullable type, a string, a collection, or any other reference type, not only primitives.
+
+What an inline class can do is still substantial. It can declare member functions, computed properties, companion objects with factory methods and constants, and it can implement interfaces. It can define operator functions, which makes numeric wrappers feel natural. What it cannot do is override `equals` or `hashCode`; those are generated from the underlying value and are final, because identity for a value type must be purely structural. For the same reason, referential equality with the triple-equals operator is not meaningful for inline class instances and the compiler warns or errors when you attempt it, steering you toward structural comparison.
+
+## How erasure works: what the compiler generates
+
+Understanding inline classes means understanding the two representations the compiler maintains. In Kotlin source, `UserId` is a full type with its own name, members, and identity. In the generated JVM bytecode, a variable of type `UserId` is, wherever possible, simply a `long`. A function parameter declared as `UserId` becomes a `long` parameter in the bytecode signature. A local variable becomes a `long` slot. A field of type `UserId` in another class becomes a `long` field. When you construct `UserId(42L)`, no constructor call or allocation is emitted; the value 42 is simply used as-is, perhaps after running the validation logic from the `init` block, which the compiler emits as a static check. When you read `user.raw`, nothing happens at all, because the value already is the raw long.
+
+Member functions are compiled as static methods. A function `fun isAdmin(): Boolean` inside `UserId` becomes a static method that takes the underlying `long` as a hidden first parameter, conceptually the receiver, and the call site passes the raw value directly. Computed properties work the same way. This is why inline class methods cost nothing extra: there is no virtual dispatch and no receiver object, just a static call that the JIT compiler will typically inline anyway.
+
+There is a catch at the JVM boundary, and it is name mangling. Suppose a class declares two functions that differ only by inline class parameter, such as `fun find(id: UserId)` and `fun find(id: ProductId)`. After erasure both would become `find(long)`, which the JVM cannot distinguish, so the compiler mangles the bytecode names of functions that use inline classes in their signatures, appending a hash-like suffix. From Kotlin this is invisible. From Java, those functions appear under mangled names and are effectively unusable directly, which is an important interoperability consideration covered later. The mangling is the price of keeping distinct source-level types that share one runtime representation.
+
+The compiler also generates a real class file for the inline class itself, containing the static methods, a boxed representation, and the generated `equals`, `hashCode`, and `toString`. That class exists so that the wrapper can materialize when the runtime genuinely needs an object, which brings us to boxing.
+
+## Boxing: when the wrapper becomes a real object
+
+Erasure is the common case, not a guarantee. Whenever a value of inline class type must be treated as a generic object, the compiler boxes it: it allocates an instance of the generated class wrapping the underlying value. The situations that force boxing are predictable once you know the rule, and knowing them is the difference between an inline class that delivers its performance promise and one that quietly allocates everywhere.
+
+Boxing happens when the value is used as a nullable type, because a nullable `UserId?` must be able to represent null, and a raw `long` cannot. It happens when the value is passed where `Any` or a generic type parameter is expected, since generics on the JVM erase to `Object`. Putting inline class instances into a `List<UserId>` therefore boxes every element, because the list stores references. It happens when the value is used through an interface it implements, because interface dispatch requires a receiver object. It also happens in certain reflection and serialization scenarios, and when the value crosses into Java code through a signature that exposes the boxed type.
+
+```kotlin
+@JvmInline
+value class Meters(val value: Double) {
+    operator fun plus(other: Meters) = Meters(value + other.value)
+}
+
+val a = Meters(1.5)          // No allocation: just a double
+val b = a + Meters(2.5)      // Still no allocation
+val list = listOf(a, b)      // Boxing: List stores objects
+val maybe: Meters? = a       // Boxing: nullable needs a reference
+val anything: Any = a        // Boxing: Any is Object
+```
+
+None of this makes inline classes useless in collections or nullable positions; the type safety remains fully intact, and a boxed inline class is no worse than the hand-written wrapper it replaces. The point is that the zero-allocation benefit applies to direct, non-nullable, concretely typed usage: parameters, return values, local variables, and fields. That covers a large share of real code, especially function signatures, which is exactly where type confusion bugs are born. When you profile and find boxing in a hot path, the fix is usually to keep values in concretely typed variables as long as possible and to be deliberate about generic containers. Specialized primitive collections, or arrays of the underlying type at the lowest level, remain options for the most extreme cases.
+
+It is also worth noting what does not cause boxing. Passing an inline class value to another function that declares that exact type does not box. Returning it does not box. Storing it in a field of that exact type does not box. Calling its member functions does not box. Chaining operations on numeric wrappers in a loop, the classic performance scenario, stays allocation-free.
+
+## Equality, hashing, and string representation
+
+Because an inline class is a value type, its equality is structural: two instances are equal exactly when their underlying values are equal. `UserId(42L) == UserId(42L)` is true, and the generated `hashCode` is derived from the underlying value, so instances behave correctly as map keys and set members, subject to the boxing that generic containers imply. You cannot override `equals` or `hashCode`, and that restriction is a feature. It prevents the subtle inconsistencies that arise when a wrapper's equality diverges from its representation, and it guarantees that the boxed and unboxed forms agree about identity.
+
+The generated `toString` includes the class name and the underlying value, producing output like `UserId(raw=42)`. That is a small but real debugging win over a raw long, because logs and debugger views tell you which kind of identifier you are looking at. You may override `toString` if a different format is needed, for example to redact a secret wrapper so it never leaks into logs. A `Password` or `ApiToken` inline class with a `toString` that returns a fixed placeholder is a genuinely useful safety pattern, although you must remember that the underlying value is still reachable through the property if code chooses to read it.
+
+One subtlety deserves attention: equality across different inline classes is never true, even when the underlying values match, because the types differ and the compiler will not even let you compare them directly in most cases. That is precisely the protection you wanted. Conversely, because the representation is erased, an inline class value and its raw underlying value are the same bits at runtime, which is why the compiler is so strict at the source level: the type system is the only thing keeping the concepts apart, so it guards the boundary carefully.
+
+## Validation and invariants: making illegal states unrepresentable
+
+The most powerful use of an inline class is not merely naming a type but guaranteeing a property of every value of that type. The `init` block runs on construction, and if it throws, the invalid value never exists. Combined with a private constructor and factory functions in a companion object, this turns validation from a repeated runtime chore into a type-level guarantee.
+
+```kotlin
+@JvmInline
+value class EmailAddress private constructor(val raw: String) {
+    companion object {
+        fun parse(input: String): EmailAddress? {
+            val trimmed = input.trim().lowercase()
+            val parts = trimmed.split("@")
+            if (parts.size != 2 || parts[0].isEmpty() || !parts[1].contains(".")) {
+                return null
+            }
+            return EmailAddress(trimmed)
+        }
+    }
+}
+```
+
+With this design, any function receiving an `EmailAddress` knows it is normalized and plausibly well-formed, without re-checking. The validation cost is paid once, at the system boundary where untrusted input enters, which is exactly where it belongs. The same pattern serves percentages that must lie between zero and one hundred, quantities that must be positive, port numbers, latitude and longitude, non-empty strings, and sanitized HTML. A `require` call inside `init` is the simplest form when construction failure should be an exception, while a private constructor with a nullable or result-returning factory is friendlier at input boundaries.
+
+Two cautions apply. First, validation logic runs every time the value is constructed, including inside tight loops, so keep it cheap or construct once and pass the wrapper around. Second, deserialization frameworks may construct objects without calling your constructor, bypassing validation entirely, a topic revisited in the interoperability section. Neither caution undermines the pattern; they simply argue for treating the boundary code as part of the design.
+
+<Callout title="Design tip" tone="blue">
+Put validation in the inline class itself, not in every function that consumes it. If a value of the type exists, it should already be valid. Parse and validate once at the edge of your system, then let the type carry the guarantee inward.
+</Callout>
+
+## Member functions, computed properties, and operators
+
+An inline class is not a passive label. It can carry behavior, and that behavior compiles to static methods over the underlying value, so it costs nothing beyond the computation itself. Computed properties derive values on demand, member functions encapsulate domain logic, and operator overloads make numeric wrappers feel like first-class numbers.
+
+```kotlin
+@JvmInline
+value class Celsius(val degrees: Double) {
+    val fahrenheit: Double
+        get() = degrees * 9.0 / 5.0 + 32.0
+
+    operator fun plus(other: Celsius) = Celsius(degrees + other.degrees)
+    operator fun times(factor: Double) = Celsius(degrees * factor)
+
+    fun isFreezing(): Boolean = degrees <= 0.0
+}
+```
+
+Notice what is absent: there is no stored `fahrenheit` field, because additional backing fields are forbidden. Every derived value is recomputed when accessed. For cheap derivations that is ideal. For expensive ones, the caller should compute once and keep the result, or the concept probably deserves a regular class that can cache. This constraint is the compiler protecting the erasure guarantee: if the wrapper stored extra state, it would need somewhere to live at runtime, and the single-value representation would collapse.
+
+Operators deserve a design warning. Overloading `plus` for temperatures is arguably wrong physics, since adding two absolute temperatures is meaningless, whereas adding a temperature difference to a temperature is meaningful. Inline classes make it easy to model that distinction with two types, `Temperature` and `TemperatureDelta`, and only the sensible operations defined. That is type-driven design at its best: the API surface itself teaches correct usage, and incorrect code fails to compile rather than producing a quietly wrong number. The same thinking applies to money, where adding amounts in different currencies should not compile, and to durations, timestamps, and coordinates.
+
+Extension functions are another way to attach behavior, and they work on inline classes exactly as on other types. Between members, extensions, and companion factories, an inline class can present a rich, discoverable API while remaining a single erased value underneath.
+
+## Implementing interfaces
+
+Inline classes can implement interfaces, which allows a wrapper to participate in polymorphism. A `UserId` might implement a common `Identifier` interface, or a validated string type might implement `CharSequence` so it can be passed to APIs expecting character sequences.
+
+```kotlin
+interface Identifier {
+    val raw: Long
+}
+
+@JvmInline
+value class OrderId(override val raw: Long) : Identifier
+```
+
+The trade-off is boxing. The moment an `OrderId` is used through the `Identifier` interface type, the runtime needs an object to dispatch through, so the value is boxed. Used as the concrete `OrderId` type, it remains erased. This is not a flaw; it is the predictable consequence of the representation rules. The practical guidance is to implement interfaces when the polymorphism is genuinely needed, such as a registry keyed by a common identifier type, and to prefer concrete types in performance-sensitive signatures. Even when boxed, the inline class is no worse than a hand-written wrapper, and you keep the source-level safety everywhere else.
+
+Delegation is not available in the way it is for regular classes, because there is no stored delegate field. If you need a wrapper that forwards dozens of interface methods to its underlying value, you must write those forwards explicitly or reconsider whether a regular class fits better. For `CharSequence` wrappers this is a known annoyance, and it is one of the few places where inline classes feel less ergonomic than their regular counterparts.
+
+## Inline classes versus type aliases and data classes
+
+Kotlin offers three nearby tools, and choosing among them matters. A type alias, declared with the `typealias` keyword, gives an existing type a second name but creates no new type at all: `typealias UserId = Long` means `UserId` and `Long` are fully interchangeable, and passing a product id where a user id belongs compiles without complaint. Aliases are documentation, not protection. They shine for shortening complex generic signatures, such as a map type used across a file, and they cost literally nothing, but they provide zero safety against mix-ups.
+
+A data class wrapper, by contrast, is a full object with generated equality, copying, and destructuring. It can hold multiple properties, cache derived state, and participate in inheritance hierarchies. It also allocates on every construction and boxes in every context, because it is a genuine heap object. When the concept has more than one field, needs identity, or must carry mutable or cached state, a data class or regular class is correct. When the concept is exactly one value with a name and perhaps a validation rule, a data class is paying object prices for a label.
+
+| Feature | Type alias | Inline (value) class | Data class wrapper |
+| --- | --- | --- | --- |
+| Creates a distinct type | No | Yes | Yes |
+| Prevents argument mix-ups | No | Yes | Yes |
+| Runtime allocation | Never | Only when boxed | Always |
+| Can validate on construction | No | Yes, in init or factory | Yes |
+| Number of stored properties | Not applicable | Exactly one | Any |
+| Member functions | No | Yes | Yes |
+| Can implement interfaces | No | Yes, with boxing when used via interface | Yes |
+| Equality semantics | Underlying type | Structural, generated, final | Structural, generated, overridable |
+| Java interoperability | Transparent | Mangled names, boxed type exposed | Normal class |
+
+The table makes the positioning clear. Inline classes occupy the sweet spot that previously did not exist: the safety of a wrapper with the runtime cost of the raw value, in the common case. Reaching for a type alias when you wanted protection is a common beginner mistake, and reaching for a data class when you wanted a label is a common performance leak. The inline class is the deliberate middle path.
+
+## Practical patterns: identifiers, units, money, and secrets
+
+Identifiers are the canonical use case. Every entity in a system gets its own identifier type, so repository methods, cache keys, and API handlers cannot confuse them. In a codebase with dozens of entity types, this single habit eliminates an entire category of bug, and the generated `toString` makes logs self-describing. Because identifiers flow through function signatures constantly, they also benefit most from erasure: no allocation is added to the hottest paths in the application.
+
+Units of measure are the second canonical case. Meters, kilometers, seconds, milliseconds, bytes, and kilobytes each become types, with conversion functions defined explicitly and only where they make sense. The classic spacecraft-losing bug, mixing units between subsystems, becomes a compile error. Duration handling in particular benefits, because raw millisecond and second values are notoriously easy to swap, and Kotlin's own `Duration` type in the standard library is itself built on inline class techniques, as are the unsigned integer types `UInt`, `ULong`, and their siblings. When you use `UInt`, you are using an inline class wrapping an `Int`, which is a good reminder that the feature is load-bearing infrastructure in the language, not an exotic extra.
+
+Money is a case for care. An inline class wrapping a `Long` of minor units, such as cents, prevents confusion with other quantities and avoids floating-point error. But money usually also has a currency, which is a second piece of state, and inline classes hold only one value. Options include one inline class per currency, which works when the currency set is small and fixed, or a regular class pairing amount and currency when it is not. Knowing where the single-value limit bites is part of using the feature well.
+
+Secrets form a fourth pattern. Wrapping a password, token, or key in an inline class with a redacting `toString` reduces accidental leakage through logging and string interpolation. It is not a security boundary, since the raw value remains accessible to code that asks for it, but it converts careless leaks into deliberate ones, which is a meaningful improvement in practice.
+
+## Performance in practice
+
+The performance story is best understood through allocation. In concretely typed code, an inline class adds no allocation, no indirection, and no dispatch cost compared with the raw value. Loops over numeric wrappers compile to loops over primitives. Function calls pass primitives in registers or on the stack exactly as before. The JIT compiler sees the same bytecode it would have seen for the unwrapped code, plus occasional static calls for member functions that it will typically inline. This is why inline classes are safe to use pervasively, in signatures everywhere, without a performance review each time.
+
+The places to watch are the boxing contexts already described: generic collections, nullable types, interface-typed variables, and `Any`. A `List<UserId>` boxes each element, and iterating it unboxes each one. For most application code that cost is irrelevant next to I/O and business logic. For a genuinely hot inner loop over millions of elements, the remedy is to keep data in primitive arrays or specialized structures at the lowest level while keeping inline types at the API boundary, converting at the seam. That layered approach gives safety where humans read code and raw speed where machines crunch numbers.
+
+There is also a subtler benefit: because the wrapper carries validation and meaning, code tends to convert raw input into domain types early and then stop re-validating, re-parsing, and re-checking throughout the call chain. Those removed checks often save more time than the wrapper could ever cost. Good types are not merely safer; they frequently make the program faster by making redundant defensive work unnecessary.
+
+<Callout title="Where the zero-cost promise holds" tone="amber">
+Erasure applies to non-nullable, concretely typed usage: parameters, return values, fields, and locals. Nullable types, generic containers, interface-typed variables, and Any all force boxing. Design hot paths with concrete types and the allocation cost disappears; ignore the distinction and you may box everywhere without noticing.
+</Callout>
+
+## Java interoperability and name mangling
+
+Inline classes are a Kotlin concept, and the JVM has no direct equivalent, so the boundary with Java is where friction appears. A Kotlin function taking a `UserId` parameter compiles to a bytecode method taking a `long`, with a mangled name to prevent signature collisions. Java code cannot call that function by its Kotlin name, and if it could, it would see only a `long`, losing the type distinction entirely. Similarly, a Kotlin property of inline class type is not a normal JavaBean property from Java's perspective.
+
+The standard solution is to provide explicit Java-friendly overloads or facade functions when Java callers genuinely need access, accepting raw values at that boundary and wrapping them immediately inside Kotlin. The `@JvmName` annotation can give a function a stable, unmangled bytecode name when the signature does not collide, which is sometimes sufficient. In practice, most codebases using inline classes heavily are Kotlin-first, with Java interop confined to libraries whose APIs use ordinary types. It is worth deciding early how much Java surface your module exposes, because that decision shapes how freely you can use inline types in public signatures.
+
+Reflection is the other boundary to respect. Reflection over a class with inline-typed members sees the erased signatures and mangled names, and frameworks that instantiate objects reflectively, bind JSON fields, or generate proxies may not understand the wrapper. Modern serialization libraries for Kotlin, notably kotlinx.serialization, support value classes natively and serialize them as their underlying value, which is usually what you want on the wire. Jackson and Gson need custom serializers or modules to avoid treating the wrapper as a bean with a single property. The rule of thumb is to test your framework stack against a representative inline type early, rather than discovering the gap after the types are woven through the domain model.
+
+## Inline classes in Kotlin Multiplatform
+
+Although this article focuses on the JVM, value classes are a multiplatform feature. The same declaration, minus the `@JvmInline` annotation which is JVM-specific, compiles for Kotlin/Native and Kotlin/JS targets, with erasure adapted to each platform's representation. On native targets the value is passed directly where possible; on JavaScript it becomes the underlying value, which matters because JavaScript numbers and strings are the natural representations for many wrappers. This portability is a strong argument for preferring value classes over platform-specific tricks: domain types defined in common code keep their safety on every target.
+
+The multiplatform story also explains the terminology shift from inline class to value class. The feature began as a JVM-oriented optimization, but its essence is a value type with a single underlying representation, and the newer name describes that essence across platforms. When reading older articles, blog posts, and library documentation, treat the two terms as the same feature, with `value class` and `@JvmInline` being the current spelling on the JVM.
+
+## Limitations and common pitfalls
+
+The limitations follow directly from the design. Exactly one stored property means no pairs, no cached derivations, and no mutable state. Finality means no inheritance and no polymorphism through subclassing. Generated, final equality means no custom comparison logic. No backing fields means no delegation and no lazy properties. Each restriction protects the erasure guarantee, and each occasionally pushes a design toward a regular class instead. Recognizing that moment early saves refactoring later: if you find yourself encoding two values into one long with bit packing to satisfy the single-property rule, stop and use a regular class, because the cleverness will cost more than the allocation ever would.
+
+Several pitfalls recur in practice. The first is exposing the underlying property as a public `raw` everywhere and then using `raw` throughout the codebase, which quietly defeats the type safety you created; prefer a private constructor and a deliberately named accessor used sparingly at boundaries. The second is wrapping values that gain nothing from wrapping, such as a `Name` type with no validation used in exactly one place, adding ceremony without safety. The third is surprise at boxing in collections, leading to a profiling session that rediscovers the rules in this article. The fourth is assuming serialization frameworks understand the type without configuration. The fifth is comparing inline values with referential equality or expecting identity semantics, which value types deliberately do not provide.
+
+Debugging deserves a mention. In a debugger, an erased inline value may display as its underlying primitive, which can momentarily confuse, although modern Kotlin-aware debuggers present the wrapper type. Stack traces show mangled function names in some frames. None of this is severe, but a team adopting inline classes widely should know to expect it, so nobody mistakes mangling for corruption.
+
+## When to use an inline class, and when not to
+
+Use an inline class when a single value carries domain meaning that the raw type does not express: identifiers, units, validated strings, quantities with invariants, secrets that should not leak into logs, and codes or statuses drawn from a known set where an enum is too rigid. Use it when the value flows through many signatures, because that is where mix-up bugs live and where erasure keeps the cost at zero. Use it when validation should happen once and then be trusted everywhere.
+
+Prefer a regular or data class when the concept has multiple fields, needs identity or mutable state, caches expensive derivations, participates in an inheritance hierarchy, or must be constructed and inspected by frameworks that expect ordinary objects. Prefer a type alias when you only want a shorter name for a complex type and explicitly do not need protection against mix-ups. Prefer an enum when the set of values is closed and known at compile time. The decision is rarely difficult once the single-value question is asked honestly: is this concept exactly one value with a name and maybe a rule? If yes, the inline class is almost certainly the right answer.
+
+Adoption works best incrementally. Start with identifiers in one bounded context, feel the compile errors catch real mistakes during refactoring, and expand from there. Because erasure keeps runtime behavior unchanged in the common case, the risk of adoption is low, and the compiler guides every call site that needs updating. Few refactorings offer so much safety for so little risk.
+
+## Frequently asked questions
+
+### Are inline classes and value classes the same thing?
+
+Yes. Inline class was the original name; the feature was renamed to value class as it became a multiplatform concept. On the JVM you write `@JvmInline value class`. The old `inline class` spelling is deprecated. Articles and libraries using either term describe the same feature with the same erasure and boxing rules.
+
+### Do inline classes really cost nothing at runtime?
+
+In non-nullable, concretely typed usage, yes: parameters, return values, fields, and locals hold the underlying value directly, with no allocation or indirection. Boxing occurs for nullable types, generic containers, interface-typed variables, and `Any`. In those contexts an inline class costs the same as a hand-written wrapper, so the feature is never worse than the alternative and is often free.
+
+### Can an inline class have more than one property?
+
+It can have exactly one stored property, declared in the primary constructor. Additional properties must be computed, with getters that derive values on each access, because there is nowhere to store extra state in the erased representation. If your concept genuinely needs two stored values, use a regular or data class instead.
+
+### Why can Java code not call functions that take inline class parameters?
+
+After erasure, such a function takes the underlying primitive type, and its bytecode name is mangled to prevent collisions between overloads that differ only by wrapper type. Java sees the mangled name and the raw type, losing the distinction. Provide Java-friendly facade functions that accept raw values and wrap them inside Kotlin, or use `@JvmName` where signatures allow.
+
+### How do inline classes work with JSON serialization?
+
+kotlinx.serialization supports value classes natively and serializes them as the underlying value. Jackson, Gson, and similar reflection-based frameworks generally need custom serializers or Kotlin modules, and may otherwise treat the wrapper as a bean or bypass constructor validation. Test your framework stack with a representative type before adopting inline classes across a domain model.
+
+### Should every string and number in my code be wrapped?
+
+No. Wrap values where the type carries meaning or a guarantee: identifiers, units, validated input, secrets, and quantities with invariants. Wrapping everything indiscriminately adds ceremony, conversion friction at boundaries, and noise. The goal is to make dangerous mix-ups impossible and invalid states unrepresentable, not to rename every primitive in the program.
+
+## Conclusion
+
+Kotlin inline classes resolve a tension that has shaped API design for decades: wrappers give safety but cost allocation, while raw primitives are free but meaningless. By maintaining a rich type at compile time and erasing it to the underlying value at runtime wherever possible, value classes deliver domain-level type safety at primitive-level cost. Identifiers cannot be confused, units cannot be mixed, validated strings stay validated, and secrets resist accidental logging, all without heap churn in the common case.
+
+The feature rewards understanding its edges. Boxing in nullable, generic, and interface contexts is predictable once the rule is known. Name mangling and reflection define the Java and framework boundaries. The single-property limit marks where a regular class should take over. With those boundaries in mind, inline classes become one of the highest-leverage habits in Kotlin development: a small declaration that makes whole categories of bug fail to compile, which is the cheapest place a bug can possibly be caught.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon pair nicely with the programming ideas in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format Kotlin and other source code cleanly before sharing snippets or reviewing wrapper definitions.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — generate typed model classes from JSON payloads so raw values become proper domain types.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test the validation patterns behind email, identifier, and format-checking value classes.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — tidy the queries that fetch entities by their strongly typed identifiers.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute hashes when working with token, password, and secret wrapper types.

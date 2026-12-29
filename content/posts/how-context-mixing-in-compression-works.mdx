@@ -1,0 +1,173 @@
+import { Callout } from '@/components/Callout';
+
+## The compressor that listens to a committee
+
+![Streams of binary predictions from several models blending into one compressed stream](/images/how-context-mixing-in-compression-works.jpg)
+
+Most people imagine data compression as a single clever trick: find repeated patterns, replace them with shorter codes, and ship a smaller file. That picture describes an important family of compressors, but it is not how the strongest general-purpose compressors in the world actually work. The record-holding compressors for text, executables, and mixed archives do something subtler and, at first glance, almost wasteful. They run dozens, hundreds, or even thousands of different predictors at the same time. Each predictor looks at the data from a different angle and guesses what the next bit will be. Then a mixing stage blends those guesses into one probability, and an arithmetic coder spends a fraction of a bit encoding the truth. When the committee is confident and correct, the next bit costs almost nothing. When the committee is surprised, it costs more. Compression, in this view, is not pattern replacement at all. It is prediction, scored relentlessly, one bit at a time.
+
+That blending stage is called context mixing, and it is the beating heart of the PAQ family of compressors and their descendants, including the techniques that influenced modern archivers and the Hutter Prize contenders that compress a 1 GB slice of Wikipedia to a fraction of its original size. Understanding context mixing is worthwhile even if you never write a compressor, because the same idea — many weak, specialized predictors combined by a learned weighting scheme — shows up in machine learning ensembles, in speech recognition, in weather forecasting, and anywhere else a system must turn many partial views of the world into one calibrated probability. This article explains context mixing from first principles: what a context is, why single models hit a ceiling, how mixing weights are learned online while data is being compressed, why the mathematics is done in a stretched probability space called the logit or log-odds domain, and what the practical costs and limits are. By the end you will be able to sketch a working context mixer, reason about why it beats simpler designs, and recognize where the idea helps and where it merely burns CPU.
+
+<Callout title="The one-sentence version" tone="green">
+Context mixing compresses data by asking many context-specific models to predict the next bit, blending their predictions with weights learned on the fly from their recent accuracy, and feeding the blended probability to an arithmetic coder — so better prediction literally becomes a smaller file.
+</Callout>
+
+## Compression is prediction, scored in bits
+
+Start with the foundational identity that every modern compressor exploits, whether its author states it or not: the size of a compressed file is determined by how well you predict the data. Shannon's source coding theorem tells us that a symbol occurring with probability p can be encoded, on average, in about -log2(p) bits, and no lossless scheme can do better in expectation than the entropy of the source. Arithmetic coding is the machinery that cashes this in for arbitrary probabilities: it maintains an interval of numbers between 0 and 1, subdivides it according to the predicted probability of the next symbol, and narrows to the sub-interval matching the symbol that actually occurred. After processing the whole file, any number inside the final interval identifies the file, and the number of bits needed to name that number is, to within a tiny overhead, the sum over symbols of -log2 of the probability you assigned to what actually happened.
+
+That sum is called the log loss, or cross-entropy, and it has a beautiful property: it punishes confident wrongness savagely and rewards confident correctness generously, in exactly the currency a compressor cares about. Predict a bit with probability 0.99 and be right, and you pay about 0.014 bits. Predict it at 0.5 — a coin flip — and you pay a full bit. Predict it at 0.99 and be wrong, and you pay about 6.6 bits, which is why a compressor must never assign probability zero or one to anything: a single impossible event would cost infinity. Every design decision in a prediction-based compressor is therefore a decision about how to assign probabilities. Get them closer to the true conditional distribution of the data, and the file shrinks. Get them wrong, and it grows. There is no separate "coding" cleverness left to find once arithmetic coding is in place; all the intelligence lives in the model.
+
+This reframing also explains why compression researchers talk about models rather than formats. A model, here, is anything that, given the past — the bytes or bits already processed, which both encoder and decoder know — outputs a probability for the next bit. The decoder runs the identical model, so it subdivides its interval identically and recovers the same bits, updating its model in lockstep. Nothing about the model needs to be stored in the file, as long as encoder and decoder start from the same state and learn in the same way. That last clause, learning in the same way, is what makes adaptive compression possible: the model can improve as it goes, discovering the quirks of this particular file, without spending a single bit describing what it learned, because the decoder learns the same lessons from the same decoded past.
+
+## What a context is, and why one is never enough
+
+A context is a summary of the past that a model conditions on. The simplest useful context for text is the previous byte: after the letter "q", the next letter is overwhelmingly likely to be "u", and a model that knows only the previous byte already captures a great deal of English structure. Extend the context to the previous two bytes and you capture "th" predicting "e" or a space, "in" predicting "g", and thousands of other local regularities. Extend it further and you begin to capture whole words, then phrases. This is the logic of n-gram and PPM-style models, and it works — up to a point. The problem is sparsity. A context of the previous eight bytes may have occurred only once before in the file, or never. A model that conditions on exactly that context has almost no statistics to work with, and its prediction collapses toward guessing.
+
+Real data, meanwhile, is structured at many scales simultaneously, and different slices of the past are relevant for different kinds of structure. In an English text file, the previous few characters matter for spelling, the last complete word matters for grammar, whether you are at the start of a line matters for capitalization, and the fact that the document is about baseball rather than chemistry matters for vocabulary — a fact summarized not by the last few bytes but by statistics gathered over megabytes. In an executable file, the alignment of instructions, the recent pattern of opcodes, and the distance since the last jump instruction all carry predictive signal. In a table of numbers, the column a value sits in may matter more than the bytes immediately before it. No single context definition captures all of this, because each definition is a bet about which part of the past is relevant, and the honest answer is: different parts, at different times, to different degrees.
+
+Context mixing is the refusal to place that single bet. Instead of choosing one context, you define many — sometimes thousands — and let each maintain its own statistics and emit its own prediction for the next bit. A short-context model will be sharp on local spelling but blind to topic. A long-context model will be vague most of the time but devastatingly accurate when a phrase repeats verbatim. A word model will excel mid-sentence and flounder inside numbers. A model keyed on column position will dominate inside tables and be useless elsewhere. Individually, each is mediocre. The mixer's job is to know, moment by moment, which experts to trust, and by how much. Crucially, that trust is not fixed in advance: it is learned during compression, from the track record each model builds on this very file, and it can shift as the file's character changes — as a document moves from prose to a table to a block of code, the weights should follow.
+
+## Anatomy of a context mixing compressor
+
+A context mixing compressor has four moving parts, and it helps to keep them separate in your mind because each can be improved independently.
+
+First, a set of context models. Each model hashes some function of the past into a table entry that stores counts — roughly, how many times this context was followed by a 0 bit and how many times by a 1 bit. From those counts it derives a probability, usually with some smoothing so that unseen outcomes never get probability zero. The classic PAQ design predicts one bit at a time rather than one byte at a time, because bit-level prediction lets models use partial-byte information: knowing the first three bits of the current byte already constrains what the byte can be, and contexts can include those bits. The cost is eight prediction steps per byte, which is one reason these compressors are slow.
+
+Second, the mixer itself: a function that takes the vector of model predictions and produces one blended probability. The simplest mixer is a weighted average, but as we will see, the standard design mixes in log-odds space with weights adjusted by gradient descent.
+
+Third, usually, a secondary stage often called SSE, for secondary symbol estimation, or APM, for adaptive probability map. This is a small learned correction table that takes the mixer's output probability, together with a context, and nudges it toward the empirically observed frequency. If the mixer says 0.8 in some context but reality in that context has been 0.9, the SSE learns to stretch the prediction. It is, in effect, a calibration layer, and it reliably buys a few percent.
+
+Fourth, the arithmetic coder, which turns the final probability and the actual bit into output bytes, and which the decoder mirrors.
+
+A text diagram of the flow looks like this:
+
+```text
+                 past bits / bytes (known to encoder and decoder)
+                                |
+        +-----------------------+-----------------------+
+        |            |          |           |           |
+   short ctx    long ctx    word ctx   column ctx   ... many more
+   model        model       model      model
+        |            |          |           |           |
+      p1           p2         p3          p4          pn
+        +-----------------------+-----------------------+
+                                |
+                        MIXER (learned weights,
+                        log-odds space)
+                                |
+                         blended p
+                                |
+                        SSE / APM calibration
+                                |
+                         final probability
+                                |
+                    arithmetic coder  --->  compressed bytes
+                                |
+              actual bit feeds back: update every model's
+              counts and nudge mixer weights toward the truth
+```
+
+The feedback arrow at the bottom is the soul of the design. After each bit, every model updates its counts for the context it used, and the mixer adjusts its weights in the direction that would have predicted the actual bit better. Because the decoder sees the same bits in the same order, it performs the identical updates and stays synchronized without any side information. The compressor is, quite literally, training a small neural network online, on the file it is compressing, and the training loss is exactly the compressed size.
+
+## Why mixing happens in log-odds space
+
+If you were designing a mixer from scratch, your first instinct would probably be a weighted average of probabilities: p = w1*p1 + w2*p2 + ... with weights that sum to one. That works, but it has a flaw that matters enormously in compression. Averaging probabilities is timid. Suppose one model is extremely confident the next bit is 1, saying 0.999, because it has seen this exact phrase a hundred times, while nine other models, lacking that context, shrug at 0.5. The average, even weighted, gets dragged far from 0.999, and you pay far more than the 0.0014 bits the confident model earned. In compression, confident correct predictions are where the savings live, and a mixer that dilutes them throws away the best signal it has.
+
+The fix is to transform each probability into log-odds, also called the logit or stretched probability: logit(p) = ln(p / (1 - p)). This maps probabilities near 0 to large negative numbers, 0.5 to zero, and probabilities near 1 to large positive numbers. In this space, 0.5 contributes exactly nothing — a shrugging model is silent rather than diluting — and 0.999 contributes about +6.9, a loud vote that shrugs cannot outvote. The mixer computes a weighted sum of logits, then maps back through the logistic function: p = 1 / (1 + exp(-sum)). This is precisely the structure of a single-layer neural network, or logistic regression, with the models' logits as inputs. It has another elegant interpretation: multiplying odds. If two independent models each think an event is 3-to-1 likely, the combined evidence, properly accounting for the prior, makes it more likely than either alone, and log-odds addition is exactly how independent evidence combines. Real models are not independent, which is why the weights are learned rather than fixed at one: the learning process discovers how redundant each model is with the others and discounts accordingly.
+
+Weights are typically adjusted after every bit by gradient descent on the log loss. The mathematics is pleasingly simple. If the blended probability is p, the actual bit is y (0 or 1), and model i contributed logit xi with weight wi, then the gradient of the loss with respect to wi is (p - y) * xi. So the update is wi += learning_rate * (y - p) * xi. Read it in English: if the truth was 1 and we predicted low, increase the weights of models that were voting for 1 (positive xi) and decrease the weights of models voting against. If we predicted well, p is close to y and almost nothing changes. The learning rate controls how fast trust shifts; too small and the mixer adapts sluggishly when the file changes character, too large and it chases noise. PAQ-style compressors often use a learning rate that decays or is tuned per mixer, and many use multiple mixers selected by context — one set of weights for text-like contexts, another for binary contexts, and so on — because the question "which experts should I trust?" itself depends on where you are in the file. That is context mixing applied recursively to its own trust decisions, and it works for the same reason the base idea works.
+
+<Callout title="Why not just pick the best model?" tone="blue">
+Because "best" changes from bit to bit. A long-context model is unbeatable when a phrase repeats and useless when it does not; a short-context model is the reverse. Selecting one winner per bit also discards the information in how strongly the others agree. Mixing with learned weights captures both effects smoothly, and the log-loss objective rewards exactly that smoothness.
+</Callout>
+
+## The models inside: a tour of useful contexts
+
+The mixer's quality is bounded by the diversity and quality of its inputs, so much of the craft in building a top compressor is inventing contexts that capture real structure in real files. A representative menagerie from the PAQ and cmix lineage includes the following.
+
+Order-n byte contexts, for n from 0 up to perhaps 8 or more, hashed into tables. These are the workhorses for text and general data. Match models, which find the longest previous occurrence of the recent bytes and predict that the data will continue as it did last time — essentially turning the file's own history into a predictor, and devastatingly effective on repeated structures, logs, and versioned documents. Word models, which hash the current partial word and recent complete words, capturing vocabulary and grammar that byte contexts smear across. Sparse contexts, which look at selected bytes with gaps — the byte two positions back and five positions back, ignoring the rest — capturing patterns like columnar data or interleaved records where the intervening bytes are noise. Record and column models that detect fixed-width rows and condition on position within the row. Models keyed on the distance since a particular byte value last occurred. For executables, models that parse instruction boundaries; for images or audio in a general archiver, models tuned to those structures. The list is limited mainly by the designer's imagination and the CPU budget, because every model costs time on every bit and memory for its table.
+
+Two practical details decide whether these models help or hurt. The first is hashing and table size. Contexts are hashed into fixed-size tables, so unrelated contexts occasionally collide and share counts, polluting each other's statistics. Bigger tables mean fewer collisions and better predictions, at the cost of memory; top compressors happily use gigabytes. The second is how counts age. Data is non-stationary: the statistics of the first megabyte may mislead in the tenth. Models therefore use adaptive counting — increments that shrink as counts grow, or periodic halving of counts — so recent evidence outweighs ancient history. Getting the aging rate right is a quiet but consequential tuning knob, and it interacts with the mixer's learning rate: both are, in the end, answers to the question of how quickly the compressor should forget.
+
+It is worth pausing on the sheer scale of the modern end of this spectrum. The cmix compressor, a leading Hutter Prize contender, combines thousands of context models with a large neural network mixer and a dictionary of English words with part-of-speech information, and it compresses at speeds measured in kilobytes per second while using many gigabytes of memory. Nobody uses cmix to zip email attachments. Its purpose is to probe how much structure is actually in the data — to approach the true entropy of English text as closely as current ideas allow. At the other end, practical archivers borrow the ideas in diluted form: fast context models, small mixers, and strict speed budgets. Understanding the spectrum matters because "context mixing" names a principle, not a single program, and the principle scales from a teaching exercise to a research frontier.
+
+## A worked miniature
+
+To make the mechanics concrete, consider a tiny example with three models predicting the next bit of a text file, mid-word. Model A, a short byte context, says p = 0.80 for bit 1. Model B, a word model that recognizes the partial word, says p = 0.95. Model C, a long-context model with no match, shrugs at p = 0.50. Convert to logits: A contributes ln(0.8/0.2) = 1.386, B contributes ln(0.95/0.05) = 2.944, C contributes 0. Suppose the learned weights are 0.7, 1.0, and 0.5 respectively. The weighted sum is 0.7*1.386 + 1.0*2.944 + 0.5*0 = 0.970 + 2.944 = 3.914. Mapping back, p = 1/(1+exp(-3.914)) ≈ 0.980. If the bit is indeed 1, the cost is -log2(0.980) ≈ 0.029 bits — far cheaper than any single model would have charged, because two independent lines of evidence agreed and the mixer compounded them. If the bit is 0, the cost is -log2(0.020) ≈ 5.64 bits, and the weight update will punish A and B in proportion to their logits: with a learning rate of, say, 0.01, B's weight drops by about 0.01 * 0.98 * 2.944 ≈ 0.029, a small but real loss of trust. Multiply this by billions of bits and you have the whole algorithm: compound agreement, learn from surprise, never be certain.
+
+Notice what the weights mean. A weight above 1 amplifies a model beyond its own stated confidence, which is correct when a model is systematically under-confident — as smoothed count-based models often are. A weight near 0 mutes a model entirely in this kind of context. Negative weights, which do occur, mean a model is anti-correlated with the truth here and its vote is best inverted. None of this is programmed by hand; it emerges from gradient descent on the actual file. The designer's job is to supply informative inputs and a sane learning rate, then get out of the way.
+
+## Context mixing versus its rivals
+
+It helps to contrast context mixing with the other great families of lossless compression, because each makes a different bet about structure.
+
+Dictionary methods, the LZ77 lineage behind ZIP, gzip, zstd, and LZ4, replace repeated substrings with references to earlier occurrences. They are extremely fast, use modest memory, and are superb when data contains exact repeats. Their weakness is that they only exploit exact matches above a minimum length; near-repeats, statistical regularities, and grammatical structure are invisible to them. Context mixing exploits all of those, at the price of being orders of magnitude slower. In practice the industry has settled on a division of labor: dictionary methods for speed-critical, everyday compression, and context mixing where ratio is paramount and time is cheap, such as archival storage, software distribution of large assets, and research benchmarks.
+
+PPM and related context-tree methods choose, for each position, the longest context with sufficient statistics, backing off to shorter ones when data is sparse. They are elegant and were state of the art for text in their era. Context mixing generalizes them: instead of selecting one context length, it blends all of them, weighted by demonstrated usefulness, and it can blend in context types that are not nested versions of one another at all. The empirical verdict of the last two decades is consistent — on general data, mixing beats selecting, typically by a margin that matters in benchmarks and archives.
+
+Transform-based methods, like the Burrows-Wheeler transform behind bzip2, rearrange data so that similar contexts cluster together, then code the result. They are fast and effective, but again the ceiling is set by a single structural idea, whereas mixing can absorb transform-like insights as just more models in the committee.
+
+Neural compressors are the newest rival and, in a sense, context mixing's intellectual children. Large language models are astonishing predictors of text, and arithmetic-coding their predictions yields compression ratios that beat PAQ-family systems on natural language. The catch is cost: running a billion-parameter network per token, symmetrically on encoder and decoder, is a very different proposition from a few thousand table lookups per bit. The interesting research frontier is hybrid — neural features feeding a mixer, or mixers distilled into networks — and it is best understood as the same committee idea with richer experts. If you understand context mixing, you understand the shape of that frontier.
+
+| Approach | Core idea | Strength | Weakness | Typical use |
+| --- | --- | --- | --- | --- |
+| LZ77 / zstd | Replace exact repeats with references | Very fast, low memory | Misses statistical structure | Everyday files, network data |
+| PPM | Longest context with enough counts | Strong on text, principled | Selects one context, sparse data | Text archiving (historical) |
+| BWT / bzip2 | Cluster similar contexts, then code | Good ratio, decent speed | Single structural bet | General archiving |
+| Context mixing / PAQ | Blend many predictors, learn weights | Best general ratio | Slow, memory-hungry | Archives, benchmarks, research |
+| Neural / LLM-based | Code with a language model's probabilities | Best on natural language | Enormous compute both sides | Research, specialized archives |
+
+## Speed, memory, and the price of being right
+
+Every virtue of context mixing has a meter running. Predicting bit by bit means eight mixer evaluations per byte. Each evaluation touches every model's table, so cache behavior dominates: tables are large, access patterns are effectively random, and the CPU spends its life waiting on memory. Adding models improves ratio with diminishing returns while costing time roughly linearly, so every implementation lives on a curve trading ratio against speed and memory. Practical descendants of PAQ, such as the compressors in some archivers' maximum modes, trim the committee to what fits the budget and still beat dictionary methods on ratio by a wide margin. Research systems ignore the budget and chase the last fraction of a percent, because in that world the ratio is the result and time is merely the cost of obtaining it.
+
+There are also failure modes worth knowing. On incompressible data — already-compressed media, encrypted files, random bytes — context mixing cannot find structure that is not there, and it will spend enormous effort to produce output a hair larger than the input, while a dictionary compressor with a quick entropy check will store the data nearly instantly. On tiny files, the models never accumulate enough statistics to shine, and overhead dominates. And because encoder and decoder must run identical computations, any nondeterminism — floating-point differences across platforms, for instance — is fatal, which is why serious implementations do their probability arithmetic in fixed-point integers with carefully specified rounding. A compressor that produces a file only its own machine can decompress has failed at its one job.
+
+Security deserves a sentence too. A decompressor that allocates gigabytes and runs for hours on a crafted input is a denial-of-service vector, so formats in this family must bound memory and time, and services should treat untrusted archives accordingly — a lesson the broader compression world has relearned with every zip bomb.
+
+## Where the idea travels outside compression
+
+Step back and context mixing is a general recipe for turning many partial views into one probability: define diverse experts, express their opinions in log-odds, learn combination weights online against a proper scoring rule, and calibrate. That recipe appears, sometimes under other names, in ensemble learning, in forecast combination in economics and meteorology, in sensor fusion, and in the stacking methods of machine learning competitions. The compression setting is uniquely pure because the scoring rule is not a proxy for the objective — it is the objective, measured in bits — and because the feedback is immediate and unlimited: every bit is a labeled training example, delivered exactly when needed. If you want to build intuition for why ensembles work, why calibration matters, and why log loss is such a demanding teacher, there are few better laboratories than writing a small context mixer and watching its ratio improve as you add models and tune the learning rate.
+
+A weekend-sized version is entirely feasible. Start with bit-level prediction, a handful of order-n contexts hashed into tables, logit mixing with gradient updates, a simple SSE stage, and a range coder. On English text you will beat gzip's ratio within your first working version, and every subsequent improvement — a match model, a word model, context-selected mixers — will teach you something concrete about the structure of the data you feed it. Few projects offer that ratio of insight to code.
+
+## Frequently asked questions
+
+### Is context mixing the same thing as PAQ?
+
+PAQ is the best-known family of compressors built on context mixing, created by Matt Mahoney and developed by a community of contributors through many versions. Context mixing is the underlying technique; PAQ, and later systems such as cmix and the mixers inside some archivers, are implementations of it with different model sets, budgets, and refinements. When people say "PAQ-style compression", they mean this whole approach: many context models, logit-space mixing with online learning, calibration, and arithmetic coding.
+
+### Why predict bits instead of bytes?
+
+Bit-level prediction lets the model use the already-known prefix of the current byte as part of the context, which is valuable information: once you know a byte starts with the bits for a lowercase letter, the remaining bits are far from uniform. It also keeps every model's output a single probability, which makes mixing and learning simple and uniform. The cost is eight times as many steps, which is a major reason these compressors are slow. Byte-level variants exist and trade a little ratio for a lot of speed.
+
+### How are the mixing weights chosen without storing them in the file?
+
+They are learned online, identically by encoder and decoder. Both start from the same initial weights, and after each bit both apply the same gradient update based on the same prediction and the same actual bit. Because the decoder recovers bits in order, its weight trajectory exactly mirrors the encoder's, so no weights ever need to be transmitted. The same trick applies to all the model statistics: adaptation is free, as long as it is deterministic and based only on already-decoded data.
+
+### Does context mixing work on images, audio, and executables?
+
+Yes, with appropriate models. The mixer itself is agnostic; what changes is the committee. Image data benefits from contexts based on neighboring pixels and gradients, audio from predictors based on recent samples, executables from instruction-aware contexts. General-purpose archivers include a spread of models and let the mixer learn which ones matter for the file at hand, which is precisely the flexibility that makes the approach attractive for mixed archives.
+
+### Why is context mixing so much slower than zstd or gzip?
+
+Dictionary compressors process data in chunks, copying matched strings in bulk and touching memory in friendly patterns. Context mixing makes a prediction, a table lookup per model, a mixer evaluation, and a weight update for every single bit, with large tables accessed in effectively random order. That is perhaps a thousand times more work per byte, in exchange for a ratio improvement that might be ten to thirty percent on suitable data. Whether that trade is worth it depends entirely on how often the file will be decompressed and how much storage or bandwidth costs.
+
+### Can a neural network replace the mixer entirely?
+
+In effect, modern neural compressors do something similar at a larger scale: a network reads the past and outputs probabilities directly, and arithmetic coding does the rest. On natural language this beats classic context mixing, because the network is a far richer model of English than hashed n-gram tables. The obstacles are compute cost, memory, determinism across hardware, and the need to run the identical network on both sides. Hybrid designs — neural features inside a mixer, or a small network as the mixer over classic models — are an active and promising middle ground.
+
+## Conclusion
+
+Context mixing rests on three insights that compound. First, compression is prediction: with arithmetic coding, your file size is exactly your log loss, so all intelligence belongs in the probability model. Second, no single context captures the structure of real data, which is layered across scales and types, so the model should be a committee of diverse, specialized predictors rather than a single chosen view. Third, the committee's trust can be learned online, in log-odds space, by gradient descent on the very bits being compressed, identically on both sides of the codec, so adaptation costs nothing to transmit. Put together, you get compressors that approach the entropy of real data more closely than any single-idea method, at the price of speed and memory that only some applications can pay. Whether you meet the idea in an archiver's maximum mode, a Hutter Prize entry, or an ensemble model in an unrelated field, the principle is the same: many honest, partial predictions, blended by demonstrated reliability, beat one grand theory of the data. The committee, it turns out, compresses better than the genius.
+
+## Free tools from MeridianParagon
+
+While you explore compression and data formats, these free browser tools from MeridianParagon can help with everyday data tasks:
+
+- [CSV to JSON Converter](https://meridianparagon.com/csv-to-json) — turn spreadsheet-style CSV data into clean JSON in seconds.
+- [JSON Formatter](https://meridianparagon.com/json-formatter) — pretty-print, validate, and tidy JSON so structure is easy to read.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format messy SQL queries into readable, consistently indented code.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text with instant match feedback.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate random UUIDs for records, tests, and prototypes.

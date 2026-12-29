@@ -1,0 +1,174 @@
+import { Callout } from '@/components/Callout';
+
+## The copy of the internet your build actually trusts
+
+Every modern software build is an act of delegation. A single `npm install`, `pip install`, `mvn package`, `cargo build`, or `docker pull` can fetch hundreds or thousands of packages written by strangers, assembled through dependency trees nobody on your team has fully read, from registries operated by third parties. The security conversation around this delegation usually focuses on the packages themselves: malicious maintainers, compromised maintainer accounts, typosquatting, dependency confusion. Those are real and important threats. But there is a quieter layer underneath them that receives far less attention, and it is the layer that decides which bytes actually arrive on your build machine: the **mirror**.
+
+A package registry mirror is a server that copies, caches, or proxies the contents of a public registry — npm, PyPI, Maven Central, crates.io, Docker Hub, a Linux distribution archive — and serves those contents to clients, often inside a company network, a cloud region, a country, or an air-gapped facility. Mirrors exist for excellent reasons: speed, reliability, bandwidth savings, offline access, compliance, and control. Large organizations run internal artifact repositories such as Artifactory, Nexus, or cloud-native equivalents that proxy every public registry their developers use. Universities, internet service providers, and national research networks run public mirrors so that a continent's worth of developers does not hammer a single origin. Content delivery networks cache registry traffic at the edge. In short, the package you install rarely comes directly from the registry you think it comes from. It comes from a copy.
+
+That copy is a position of extraordinary trust. If an attacker can control what a mirror serves — by compromising the mirror, by poisoning its cache, by hijacking the network path to it, or by exploiting the synchronization process that keeps it up to date — they can deliver malicious code to every client of that mirror while the upstream registry remains perfectly clean. The package name is right. The version number is right. The registry's own website shows the legitimate release. Only the bytes differ, and they differ only for the victims behind the poisoned mirror. This is a **registry mirroring attack**, and it is one of the most elegant supply-chain attacks available, because it converts the infrastructure built to make software distribution fast and reliable into the delivery mechanism for malware.
+
+This article explains how registry mirroring attacks work in depth: why mirrors exist and how they synchronize, where the trust boundaries actually sit in each major ecosystem, the distinct techniques attackers use to poison mirrors and mirror traffic, why some ecosystems are far more resistant than others, how these attacks are detected — and why they so often are not — and the layered defenses that make a poisoned mirror a nuisance instead of a catastrophe. Whether you run an internal artifact repository, depend on a public mirror, or simply install packages and assume the bytes are the bytes, understanding this layer is now essential supply-chain literacy.
+
+![Illustration of a package registry server mirrored to a shadowy duplicate with a cracked reflection, package boxes flowing through pipelines with one glowing red malicious package among safe ones](/images/how-registry-mirroring-attacks-work.jpg)
+
+## Why mirrors exist: the economics of distribution
+
+To see why mirrors are everywhere, consider the scale of public registries. npm serves billions of package downloads every week. PyPI serves petabytes of Python packages. Docker Hub pulls container images at a rate that would melt a naive origin. Maven Central underpins a substantial fraction of the world's Java builds. Serving that traffic from one place is expensive, slow for distant users, and fragile: every registry outage becomes a global build outage, and indeed, when major registries have gone down, continuous integration pipelines across the planet have stopped with them.
+
+Mirrors solve these problems in several distinct architectures, and the differences matter for security. A **full mirror** periodically synchronizes the entire registry — every package, every version, all metadata — and serves it as a complete copy. Linux distributions have worked this way for decades, with hundreds of official mirrors worldwide. A **caching proxy** (also called a pull-through cache) fetches packages from upstream on first request, stores them, and serves subsequent requests locally; most corporate artifact repositories work this way, and so do registry caches in cloud build systems. A **CDN edge cache** is a caching proxy operated by a content delivery network close to users, governed by HTTP caching rules. And a **private registry with upstream proxying** combines all of this with locally published internal packages, presenting developers with one endpoint that serves both public and private artifacts.
+
+Each architecture has a different poisoning surface. A full mirror's security depends on its synchronization process and its own server integrity. A caching proxy adds cache-poisoning possibilities: if an attacker can get a malicious response cached under a legitimate package's URL, every subsequent client receives it until the cache expires or is purged. A combined private registry adds the dependency-confusion dimension, where the question of whether a package name resolves internally or upstream becomes security-critical. And all of them share the fundamental property that clients trust the mirror's answers — metadata and artifacts alike — usually without independently verifying them against the origin.
+
+<Callout title="The one-sentence version" tone="green">
+  A registry mirroring attack poisons a copy of a package registry — or the path to it — so that clients installing a legitimate package name and version silently receive attacker-controlled bytes, while the upstream registry itself remains clean.
+</Callout>
+
+## The trust model: metadata, artifacts, and verification
+
+A package installation involves two kinds of data, and attacks can target either. **Metadata** describes what exists: package names, version lists, dependency requirements, download URLs, and — critically — integrity information such as hashes and signatures. **Artifacts** are the actual archives: tarballs, wheels, JAR files, container image layers. A secure ecosystem binds the two together so that a client can verify that the artifact it received is the artifact the metadata promised, and that the metadata itself is authentic.
+
+Ecosystems differ enormously in how strong that binding is, and those differences decide whether a poisoned mirror is a trivial win or a dead end for an attacker.
+
+At the strong end sit systems designed with hostile mirrors in mind. Debian and Ubuntu's APT has, for decades, used a chain of signatures: the repository's `Release` file is signed with a key the client trusts, the `Release` file contains hashes of package index files, and the indexes contain hashes of the `.deb` packages themselves. A mirror can withhold updates or serve stale data, but it cannot fabricate a package, because it cannot forge the signature chain. The Update Framework, TUF, generalizes this design — signed metadata with roles, thresholds, expiry, and rollback protection — and it underpins PyPI's modern signing infrastructure, Sigstore-based systems, and several container and package ecosystems. Go modules use a checksum database and transparency log so that a module version's hash is globally consistent and publicly auditable; a mirror serving different bytes for the same version creates a detectable inconsistency. Cargo records checksums in `Cargo.lock` and verifies downloads against the registry index. Container images can be pulled by digest, making the reference itself a hash of the content.
+
+At the weaker end sit configurations — still extremely common — where the only protection is TLS to the mirror and the client's assumption that the mirror is honest. If your build resolves versions from mirror metadata and downloads artifacts from the same mirror without checking hashes against an independently trusted source, then whoever controls the mirror controls your build, completely and silently. Lockfiles change this picture dramatically when they contain integrity hashes: npm's `package-lock.json` records a SHA-512 integrity hash for every package, and npm verifies downloads against it, so a mirror serving altered bytes for a locked version causes an integrity failure rather than a silent compromise. But lockfiles only protect what they pin, only when they are actually used (`npm ci` rather than a fresh resolve), and only when the hashes in them were obtained honestly in the first place. The moment a developer adds a new dependency, updates a version, or regenerates a lockfile through a poisoned mirror, the poisoned hashes become the trusted ones.
+
+| Ecosystem | Integrity mechanism | Poisoned mirror outcome |
+| --- | --- | --- |
+| Debian/Ubuntu APT | Signed Release file, hash chain to packages | Cannot forge packages; can only withhold or delay updates |
+| Go modules | Checksum database, transparency log, `go.sum` | Altered bytes detected as inconsistency |
+| npm with lockfile | SHA-512 integrity in `package-lock.json` | Altered bytes fail verification for locked versions |
+| npm without lockfile | TLS to registry or mirror only | Mirror fully controls resolved code |
+| PyPI with hash-checking mode | Hashes pinned in requirements files | Altered files rejected |
+| PyPI default installs | TLS; PEP 740 attestations where present | Mirror can substitute files for new resolutions |
+| Docker by tag | Mutable tag, TLS | Tag can point to attacker image |
+| Docker by digest | Content-addressed reference | Altered image cannot match the digest |
+| Maven Central | Checksums, optional PGP signatures | Depends on client verification settings |
+
+The table's lesson is the article's thesis: mirroring attacks succeed where verification is absent, optional, or bootstrapped through the mirror itself, and fail where clients verify content against trust anchors the mirror does not control.
+
+## Attack one: compromising the mirror itself
+
+The most direct technique is to break into the mirror server. Public mirrors are often run by volunteers, universities, or small teams on infrastructure that does not receive the security investment of the upstream registry. They run web servers, synchronization scripts, and storage systems, and any unpatched vulnerability, leaked credential, or misconfigured administrative interface can hand an attacker write access to the served content. Corporate artifact repositories are juicier targets: a single internal Artifactory or Nexus instance may serve every build in a company, hold credentials for upstream registries, and sit inside the network perimeter where its traffic is implicitly trusted.
+
+Once an attacker controls a mirror, the attack is almost embarrassingly simple. They modify the artifacts for selected high-value packages — a popular library, a build tool, a base container image — embedding a backdoor, a credential stealer, or a cryptominer. They update the metadata so that hashes, where the mirror generates them, match the malicious artifacts. Then they wait. Every client that installs or updates that package through the mirror receives the poisoned version. Because the upstream registry is untouched, public scrutiny finds nothing: the package's official page shows the legitimate release, security scanners that fetch from upstream see clean code, and the only evidence lives on victim machines and the mirror itself.
+
+Selectivity is what makes this devastating. A sophisticated attacker does not poison everything, which would be noticed within hours. They poison one package, or one version, or serve malicious content only to certain client IP ranges, user agents, or time windows — targeting, for example, the network of a specific company known to use that mirror, while serving clean content to everyone else, including any researcher who comes to investigate. Mirror compromise also enables **freeze attacks** and **rollback attacks**: serving old, vulnerable versions as if they were current, so victims patch against a vulnerability they still run, or reintroducing a version with a known flaw that the attacker knows how to exploit. Even without modifying a single byte of package content, controlling which versions a mirror offers is a powerful capability.
+
+## Attack two: poisoning the synchronization process
+
+Full mirrors stay current by synchronizing from upstream, typically with tools like `rsync`, HTTP-based mirroring scripts, or registry-specific replication protocols. That synchronization channel is itself an attack surface. If sync traffic is unauthenticated or unencrypted, a network attacker between the mirror and the origin can inject malicious files during synchronization, which the mirror then faithfully serves to all its clients — the attacker never touches the mirror server at all. If the mirror's sync credentials leak, the attacker may be able to push content as if they were the origin. If the sync process trusts file timestamps or sizes to decide what to update, an attacker who can influence those signals can cause the mirror to skip legitimate updates or accept stale content as fresh.
+
+Replication protocols for artifact repositories have their own failure modes. Push replication, where one repository pushes artifacts to another, means compromising the source compromises every replica. Pull replication with weak authentication means a rogue server can impersonate the source. Bidirectional replication between data centers, designed for availability, doubles as a malware distribution system once any node is compromised: poison one site's repository and replication helpfully copies the poison everywhere, with the organization's own infrastructure doing the distribution work. Incident responders have learned this lesson repeatedly — in a replicated system, containment means stopping replication first, before the cleanup itself gets overwritten by the next sync cycle.
+
+There is a subtler variant worth naming: **metadata-only poisoning during sync**. If an attacker can alter just the metadata a mirror serves — version lists, dependency declarations, download URLs — without touching artifacts, they can redirect clients to attacker-hosted artifacts, add a malicious dependency to a legitimate package's requirements so it gets pulled in transitively, or hide a security update so clients never learn it exists. Metadata is small, changes constantly, and is rarely audited, which makes it an ideal place to hide.
+
+## Attack three: cache poisoning in pull-through proxies
+
+Caching proxies introduce a classic web security problem into the package world: cache poisoning. The proxy fetches a package from upstream on first request and caches it under some key, usually the URL. If an attacker can cause a malicious response to be stored under a legitimate package's cache key, subsequent clients receive the malicious copy, and the proxy may not revalidate against upstream for hours, days, or ever, depending on its configuration — package artifacts are often treated as immutable and cached indefinitely, which is correct for content-addressed storage and dangerous for anything else.
+
+The techniques mirror web cache poisoning generally. An attacker who can make the proxy fetch from an attacker-controlled origin — through a redirect the proxy follows, a DNS rebinding trick, a request-smuggling or header-injection flaw, or a race condition during cache fill — can plant content. Shared caches add another dimension: in cloud build environments and multi-tenant CI systems, one tenant's poisoned cache entry can be served to another tenant's builds, turning a single compromise into a cross-tenant supply-chain attack. Even the humble HTTP cache headers matter: if upstream responses or intermediary proxies mishandle `Cache-Control`, error responses, or redirects, a transient failure or an attacker's crafted response can become a persistent poisoned entry.
+
+Immutability assumptions cut both ways. Registries like npm treat published version artifacts as immutable — you cannot republish the same version with different content — and proxies reasonably cache forever on that basis. But that means a poisoned entry also lives forever until manually purged, and it means the first fetch is the moment of maximum danger: whoever controls what the proxy sees on that first fetch controls what every later client gets. Attackers who understand this time their poisoning for the release window of a popular package, when thousands of proxies fetch the new version for the first time.
+
+## Attack four: hijacking the path to the mirror
+
+An attacker need not compromise any server if they can control the network path between clients and the mirror, or between the mirror and upstream. DNS hijacking and cache poisoning can resolve a registry or mirror hostname to an attacker server. BGP hijacking can reroute traffic for a registry's IP ranges through attacker infrastructure, a technique that has been demonstrated against cryptocurrency services and content networks and applies equally to package infrastructure. Compromised or malicious network middleboxes — including, historically, some ISP and national-level filtering systems — can intercept and modify plain HTTP traffic, which remains relevant wherever registries or mirrors are still fetched over HTTP, as some Linux distribution mirrors traditionally were, relying on package signatures rather than transport security.
+
+TLS is the primary defense here, and it is a good one when it is actually enforced: certificate validation, no `--insecure` flags in build scripts, no internal mirrors with self-signed certificates that developers are trained to click through, and no fallback to HTTP when HTTPS fails. The failures are usually operational rather than cryptographic. A build script that disables certificate verification to make an internal mirror "just work," a Docker daemon configured with an insecure registry exception, a package manager pointed at an HTTP mirror inside a supposedly trusted network — each converts a network attacker, or anyone who compromises a single host on that network, into a mirror attacker. The history of supply-chain incidents is littered with exactly these small, reasonable-sounding exceptions.
+
+Nation-state and network-level actors deserve explicit mention, because mirrors are geographically distributed and therefore jurisdictionally exposed. A mirror operated in one country can be compelled, infiltrated, or impersonated by that country's authorities, and clients who choose mirrors by proximity may unknowingly choose them by jurisdiction. This is not hypothetical reasoning; the security design of Debian, Tor, and TUF all explicitly assume that mirrors and networks may be hostile, which is precisely why they sign metadata and verify hash chains instead of trusting transport. The design lesson generalizes: the more your threat model includes powerful network adversaries, the less you can rely on TLS-to-the-mirror as your only control.
+
+## Attack five: the mirror as dependency-confusion amplifier
+
+Dependency confusion — publishing a malicious package to a public registry with the same name as a victim's internal package, hoping build tools fetch the public one — is usually discussed as a registry attack, but mirrors and private repositories are where it succeeds or fails. When a private artifact repository proxies public registries and merges the results, the resolution rules decide everything. If the repository checks upstream first, or merges version lists and prefers the highest version, an attacker's public package with a sky-high version number wins over the internal one. If internal package names are not reserved or scoped, the confusion is trivial.
+
+A poisoned or misconfigured mirror amplifies this in both directions. An attacker controlling a mirror can answer queries for internal package names with malicious artifacts even if those names never existed publicly, because clients ask the mirror and believe its answers. Conversely, a well-configured private repository is one of the strongest defenses against dependency confusion: it can enforce that internal namespaces never resolve upstream, that public packages only enter through an approved allowlist, and that every artifact is scanned and recorded before developers can consume it. The same infrastructure is either the vulnerability or the control, depending entirely on configuration — which is why artifact repository configuration deserves the same review rigor as production network configuration.
+
+## Why these attacks are hard to detect
+
+Registry mirroring attacks have a detection problem that package-level attacks do not. When a maintainer account is compromised and a malicious version is published upstream, the whole world can see it: the version exists publicly, researchers diff it, scanners flag it, and the registry can yank it for everyone at once. When a mirror is poisoned, the malicious content exists only where the mirror serves it. Upstream is clean. Public scanners are clean. The package's official hashes are clean. A victim who investigates by downloading the package from the official registry to compare will get the legitimate artifact and may conclude their own machine was compromised by other means. Targeted serving — clean content for investigators, poison for victims — makes even direct examination of the mirror unreliable.
+
+Detection therefore depends on clients verifying content against independent trust anchors and reporting mismatches: lockfile integrity failures, checksum database inconsistencies, signature verification errors, transparency log monitors noticing unexpected entries. Where those mechanisms exist and are enforced, mirroring attacks announce themselves. Where they do not, detection relies on the malware eventually doing something visible, which is detection at the worst possible time. This asymmetry is the strongest argument for verification-by-default: it converts an invisible infrastructure attack into a loud, immediate failure at install time.
+
+There is also a forensic dimension. Builds that record exactly what they consumed — artifact hashes, resolved versions, the mirror or registry endpoint used, timestamps — can answer the incident-response question "were we affected?" in minutes. Builds that record nothing force the organization to assume the worst. Software bills of materials, build provenance attestations in the SLSA and Sigstore style, and artifact repository audit logs are not bureaucratic ornaments; in a mirroring incident they are the difference between a targeted rebuild and a company-wide credential rotation.
+
+<Callout title="The detection asymmetry" tone="yellow">
+  A malicious package published upstream is visible to the whole world. A poisoned mirror is visible only to its victims, and a smart attacker serves clean content to everyone else. Client-side verification against trust anchors the mirror does not control is what turns this invisible attack into an immediate, obvious failure.
+</Callout>
+
+## Defenses that actually work
+
+The defenses form layers, and the order matters: verification first, because it neutralizes whole classes of mirror attacks regardless of how the mirror was poisoned.
+
+**Pin and verify.** Commit lockfiles with integrity hashes and install from them in CI with strict modes such as `npm ci`, hash-checking requirements for pip, or equivalent frozen installs elsewhere. Pull container images by digest, not tag, for anything that matters. Enable signature and checksum verification in package managers that offer it, and treat verification failures as security incidents, not inconveniences to retry past. The operational cost is real — lockfile updates become deliberate acts — but that deliberateness is the point: the moment of accepting new hashes is the moment of extending trust, and it should be reviewable in a pull request like any other code change.
+
+**Control the mirror.** If you run an internal artifact repository, treat it as Tier-0 infrastructure, because it is: patch it aggressively, restrict administrative access, require strong authentication, audit configuration changes, and monitor its storage for unexpected artifact modifications. Configure namespace rules so internal packages never resolve upstream and public packages enter through allowlists or at least through a quarantined repository that is scanned before promotion. Disable insecure-registry exceptions and HTTP endpoints; if developers need an exception to get work done, fix the certificate problem instead of training them to bypass verification.
+
+**Verify provenance.** Prefer packages and images with Sigstore signatures, SLSA provenance, or registry attestations such as PyPI's PEP 740 attestations and npm's provenance statements, and verify them in your pipeline where tooling allows. Provenance binds an artifact to the source repository and build system that produced it, which a poisoned mirror cannot forge. This layer is still maturing across ecosystems, but its direction is clear and adoption is accelerating.
+
+**Monitor and record.** Log what your builds consume, with hashes. Alert on integrity failures, unexpected version changes, and artifacts whose hashes differ between mirrors or from upstream. Periodically compare your internal repository's contents against upstream for high-value packages; a mismatch is either an attack or a serious operational bug, and both deserve investigation. Keep the records long enough to answer forensic questions months later.
+
+**Reduce blast radius.** Build in isolated environments with no production credentials, so a poisoned build-time dependency cannot immediately steal the keys to production. Sign your own release artifacts and verify signatures at deployment, so even a compromised build is caught before it ships. Segment networks so that a mirror compromise does not automatically grant reach into production systems. None of this prevents a mirroring attack; all of it determines whether the attack is an incident or a catastrophe.
+
+```yaml
+# Example: CI that refuses unverified content
+steps:
+  - name: Install exactly what the lockfile pins
+    run: npm ci --ignore-scripts
+  - name: Pull base image by digest, never by tag
+    run: docker pull node@sha256:<expected-digest>
+  - name: Verify provenance attestations
+    run: npm audit signatures
+```
+
+The `--ignore-scripts` flag in that sketch deserves a note: install scripts are the most common execution vector for malicious packages, and disabling them by default in CI, then explicitly allowing the few packages that genuinely need them, removes a large share of the payload-delivery mechanism even if a poisoned artifact gets through. Defense in depth means assuming each layer can fail and making sure the next one catches it.
+
+## A note on public mirrors and trust choices
+
+Most developers do not run mirrors; they choose them, often implicitly. Your Linux distribution chooses a mirror by geography. Your package manager may be configured by your employer, your cloud provider, or a tutorial you followed. Each choice is a trust decision, and it is worth making consciously. Prefer official mirrors listed by the project over random ones found in blog posts. Prefer HTTPS endpoints. Be wary of mirror configuration snippets copied from the internet — a surprisingly common social-engineering vector is the helpful tutorial that instructs you to point your package manager at an attacker-operated "faster mirror," after which no technical attack is needed at all. The same caution applies to container registry mirrors, Go module proxies, and Maven repository URLs in build files inherited from templates: every repository URL in your build configuration is a statement about who you trust with code execution on your machines, and it should be reviewed with that gravity.
+
+For organizations, the calculus usually favors running an internal repository despite the operational cost, because it converts an uncontrolled external dependency into an auditable internal control point — provided it is configured and defended as the critical infrastructure it is. For individuals, the calculus favors verification: lockfiles, hashes, digests, and signatures make the choice of mirror far less consequential, which is exactly how it should be. The goal is not to find a mirror you trust completely. The goal is to need as little trust as possible.
+
+## Frequently asked questions
+
+### What is a registry mirroring attack?
+
+It is an attack in which a copy of a package registry — a public mirror, a corporate artifact repository, a caching proxy, or the network path to one — is poisoned so that clients installing a legitimate package name and version receive attacker-controlled bytes. The upstream registry remains clean, which makes the attack hard to detect from outside the victim population.
+
+### How is this different from a compromised package maintainer?
+
+A compromised maintainer publishes a malicious version to the real registry, where it is visible to everyone, can be scanned and diffed publicly, and can be yanked globally. A mirroring attack never touches the real registry; the malicious content exists only on the poisoned mirror and may be served only to selected victims, so public scrutiny sees nothing wrong.
+
+### Do lockfiles protect against poisoned mirrors?
+
+Yes, for the versions they pin, provided the lockfile contains integrity hashes and your install actually verifies them, as with `npm ci`. Altered bytes then fail verification instead of installing silently. Lockfiles do not protect new resolutions — adding or updating a dependency through a poisoned mirror can bake poisoned hashes into the lockfile — so lockfile changes should be reviewed like code changes.
+
+### Which ecosystems are most resistant to mirror poisoning?
+
+Those designed for hostile mirrors: Debian and Ubuntu APT with its signed hash chain, Go modules with its checksum database and transparency log, and any workflow that pins hashes or digests and verifies signatures or provenance. Ecosystems and configurations that rely only on TLS to the mirror are fully exposed if the mirror itself is compromised.
+
+### Can a mirror attack affect container images?
+
+Yes. Pulling an image by tag from a poisoned registry mirror can deliver an attacker-built image under a trusted name. Pulling by digest prevents substitution, because the digest is a hash of the image content and altered content cannot match it. Verifying image signatures adds a further layer binding the image to its publisher.
+
+### What should I do if I suspect our internal repository was poisoned?
+
+Stop replication and synchronization first so poison does not spread or overwrite evidence, preserve logs and artifact hashes for forensics, compare repository contents against upstream to identify altered artifacts, and use build records to determine which builds consumed them. Treat credentials accessible to affected builds as compromised, rebuild from verified sources, and rotate secrets accordingly.
+
+## Conclusion
+
+Registry mirrors are indispensable infrastructure that quietly concentrates enormous trust. They make global software distribution fast, resilient, and affordable — and, when poisoned, they turn that same distribution machinery into a selective, stealthy malware delivery system that leaves the upstream registry spotless. The techniques are varied: compromising mirror servers, poisoning synchronization and caches, hijacking network paths, abusing dependency resolution, and simply convincing developers to point at the wrong mirror. What they share is a single precondition: clients that accept bytes on the mirror's say-so.
+
+The encouraging conclusion is that this precondition is removable. Signed metadata, hash chains, lockfile integrity, checksum databases, content-addressed digests, and provenance attestations all exist precisely so that mirrors can be treated as untrusted transport — useful for speed, irrelevant for security. Ecosystems that adopted that posture decades ago are largely immune to mirror poisoning; the rest of the industry is moving there now. Your part is operational: pin and verify what you install, configure internal repositories as the critical infrastructure they are, review every repository URL in your build configuration as a trust decision, and record what your builds consume so that, if a mirror ever does turn hostile, you can prove what you ran. Trust the verification, not the copy.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon are handy when auditing packages, hashes, and registry URLs:
+
+- [Password Generator](https://meridianparagon.com/password-generator) — create strong, unique credentials for artifact repository and registry accounts.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes to compare downloaded artifacts against published values.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate identifiers for tracking builds, artifacts, and incident records.
+- [URL Parser](https://meridianparagon.com/url-parser) — break down registry and mirror URLs to verify exactly where your tools are fetching from.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test patterns for scanning logs and configuration files for suspicious repository entries.

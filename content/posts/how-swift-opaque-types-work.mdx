@@ -1,0 +1,292 @@
+import { Callout } from '@/components/Callout';
+
+## Hiding the concrete type without giving up type safety
+
+![Abstract frosted glass boxes hiding glowing geometric shapes, with an orange bird silhouette flying between modular code blocks](/images/how-swift-opaque-types-work.jpg)
+
+Every Swift programmer eventually meets a return type that is painful to write down. You build a view by stacking modifiers in SwiftUI, and the compiler knows the exact nested type, but spelling it out would take half a screen and would break the moment you add one more modifier. You write a factory that returns a collection, and the precise wrapper type is an implementation detail nobody outside the function should depend on. You design a library API and want the freedom to change the concrete type next year without breaking every client. In each case the wish is the same: tell the caller what the value can do, promise that it is one specific type, but keep the name of that type private. Swift's answer to that wish is the opaque type, written with the keyword `some`, as in `some View` or `some Collection`. Opaque types arrived with Swift 5.1 in 2019, closely tied to SwiftUI, and they have since become one of the most important tools in the language for API design, abstraction, and performance.
+
+This article explains how opaque types actually work, not just how to type them. We will look at the problem they solve, the difference between an opaque type and a protocol used as a type with the `any` keyword, what the compiler does behind the scenes, how primary associated types let you constrain the hidden type, where opaque types appear in parameters as well as results, and the limits you will hit in real code. Along the way we will use small, complete examples so you can see exactly what the compiler accepts, what it rejects, and why. By the end, the choice between `some`, `any`, generics, and a plain concrete type should feel like a deliberate design decision rather than a guess.
+
+<Callout title="The one-sentence version" tone="green">
+An opaque type, written with `some`, lets a function promise that it always returns one specific concrete type conforming to a protocol, while hiding that concrete type's name from callers, so the caller gets full static type information and the implementer keeps the freedom to change the hidden type later.
+</Callout>
+
+## The problem: protocols alone cannot be return types in the way you want
+
+To appreciate opaque types, start with the world before them. Swift protocols describe capabilities. A protocol such as `Shape` might require an area, and many types can conform. When you want a function to return "some shape," the natural first attempt is to use the protocol itself as the return type. In modern Swift that is spelled with `any`, and it creates what is called an existential type, a box that can hold any conforming type at runtime.
+
+```swift
+protocol Shape {
+    var area: Double { get }
+}
+
+struct Circle: Shape {
+    var radius: Double
+    var area: Double { Double.pi * radius * radius }
+}
+
+struct Square: Shape {
+    var side: Double
+    var area: Double { side * side }
+}
+
+func makeShape(round: Bool) -> any Shape {
+    if round {
+        return Circle(radius: 2)
+    } else {
+        return Square(side: 3)
+    }
+}
+```
+
+This works, and sometimes it is exactly what you want, because the function genuinely returns different types depending on a runtime condition. But the existential box has costs. The caller no longer knows which concrete type is inside, so the compiler must store the value indirectly, look up method implementations through a protocol witness table at runtime, and give up optimizations that depend on knowing the exact type and size. Worse, some protocols cannot be used this way at all in older Swift, and even today protocols with associated types or `Self` requirements historically could not be used as plain types, because the compiler cannot know, for example, what the element type of a returned collection is. A function returning `any Collection` tells the caller almost nothing useful: a collection of what?
+
+Generics solve a different half of the problem. A generic function lets the caller choose the type, and the compiler specializes the code for that choice, preserving full static information. But generics put the choice in the caller's hands, which is the opposite of hiding an implementation detail. If a view builder is generic over its return type, the caller would have to name the very nested type we wanted to hide. What Swift needed was a third option: the implementer chooses one concrete type, the compiler knows exactly what it is, the caller knows only the protocol it conforms to, and yet no runtime box is required. That is precisely the opaque type. In type theory it is related to the idea of an existential type with a hidden witness that is fixed at compile time, and in Swift's design documents it is called an opaque result type when it appears in return position.
+
+## Writing your first opaque type with some
+
+The syntax is deliberately small. You place `some` before a protocol name, or before a protocol composition, in the return type of a function, a computed property, or a subscript. The function body must return values of one single concrete type on every path.
+
+```swift
+func makeCircle() -> some Shape {
+    Circle(radius: 2)
+}
+
+let shape = makeCircle()
+print(shape.area)
+```
+
+Here the declared return type is `some Shape`. The caller can use everything the `Shape` protocol guarantees, such as the `area` property. The caller cannot refer to `Circle`, cannot access `radius`, and cannot even write down the type of `shape` explicitly in a way that names the hidden type. If tomorrow the implementation changes to return a different conforming type, perhaps a cached wrapper or a more efficient representation, no caller code breaks, because no caller code ever depended on the name. Yet unlike the existential version, the compiler knows the underlying type is `Circle`, knows its size, and can inline and specialize accordingly. The value can be stored directly, without an existential box, and method calls can be resolved statically.
+
+The single-concrete-type rule is the heart of the feature, and it is where beginners most often collide with the compiler. This version fails:
+
+```swift
+// This does not compile.
+func makeShape(round: Bool) -> some Shape {
+    if round {
+        return Circle(radius: 2)
+    } else {
+        return Square(side: 3)
+    }
+}
+```
+
+The error tells you that the function declares an opaque return type but returns different underlying types. That is not an arbitrary restriction; it is the promise that makes everything else work. Because every call returns the same hidden type, two values returned from the same function have the same type as each other, can be stored in the same array without boxing, can be compared if the protocol requires it, and can be passed to generic functions that require matching types. If you truly need to return different types on different paths, you have three honest options. Use `any Shape` and accept the existential box. Wrap the alternatives in an enum that itself conforms to the protocol, which is what SwiftUI does with its internal conditional view types. Or restructure the code so the variation is inside one concrete type. Choosing among those is a design decision, and opaque types force you to make it consciously.
+
+There is a subtle but important point about identity. Each opaque return type is a distinct type, tied to the declaration that produces it. Two functions that both return `some Shape` do not necessarily return the same hidden type, even if today both happen to return `Circle` underneath. The compiler treats their results as different opaque types, because either implementation could change independently. Within one declaration, however, the hidden type is fixed and consistent. This is sometimes described by saying the opaque type has a stable identity known to the compiler but not nameable by the caller. It is also why opaque types compose so well: a function can take the opaque result of another function, wrap it, and return a new opaque type of its own, building layers of abstraction without any layer exposing the ones beneath.
+
+## Why SwiftUI made opaque types necessary
+
+Opaque types were not designed in a vacuum. SwiftUI, announced alongside Swift 5.1, is built on them, and understanding SwiftUI's `View` protocol shows why no other feature would have worked. In SwiftUI, every view declares a `body` property whose type is an associated type conforming to `View`. When you write a view, you declare the body as `some View`, and the compiler infers the concrete nested type produced by your modifiers.
+
+```swift
+import SwiftUI
+
+struct ProfileCard: View {
+    var name: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(name)
+                .font(.headline)
+            Text("Member since 2024")
+                .foregroundStyle(.secondary)
+        }
+        .padding()
+        .background(.thinMaterial)
+        .cornerRadius(12)
+    }
+}
+```
+
+The real type of that body is a deeply nested generic structure involving stacks, text, padding, backgrounds, and corner radius modifiers, each wrapping the previous one. Nobody should have to write that type, and nobody should have to update it when a modifier is added. At the same time, SwiftUI needs the exact type at compile time. The framework builds a view tree whose structure is known statically, diffs old and new trees efficiently, and relies on the type itself to encode the structure of the interface. If `body` returned an existential `any View`, every view would be boxed, the static structure would be erased, and the framework would lose the information it uses for identity, state storage, and efficient updates. If `body` were generic with the caller choosing the type, the whole declarative style would collapse. Opaque types are the missing piece that lets the type be exact for the compiler, invisible to the programmer, and free to change as the view evolves. When people say SwiftUI would not exist in its current form without opaque types, this is what they mean.
+
+The same pattern appears far beyond SwiftUI. A function that returns a transformed collection can return `some Collection` with an element constraint, hiding whether the result is an array, a lazy wrapper, or a custom type. A networking layer can return `some Publisher` in Combine without exposing the operator chain. A parser can return `some Sequence` of tokens. In each case the API surface stays small and stable while the implementation remains free, and performance stays in the static, specialized world rather than the boxed, dynamic one.
+
+## Opaque types versus existentials: some and any
+
+Swift 5.6 introduced the `any` keyword to make existential types explicit, and Swift 5.7 and later releases expanded what existentials can do, including opening them in many contexts. With both keywords available, the contrast between `some` and `any` is now a clean, teachable distinction, and getting it right is central to modern Swift design.
+
+An existential type, written `any Shape`, means: this value holds some conforming type, but which one may vary from value to value and from moment to moment. The type is erased at runtime into a box containing the value plus its witness table. You can store circles and squares together in one array of `any Shape`, reassign a variable from one conforming type to another, and decide the concrete type based on runtime data. The price is indirection, dynamic dispatch, and the loss of static knowledge about associated types and identity.
+
+An opaque type, written `some Shape`, means: this value holds one specific conforming type, fixed by the declaration, identical for every value produced by that declaration, but hidden from the caller. There is no box and no type erasure in the existential sense. The compiler knows the concrete type, can lay out storage directly, can specialize generic code, and knows that two results share a type.
+
+```swift
+var anything: any Shape = Circle(radius: 1)
+anything = Square(side: 2)          // Allowed: the box can hold either.
+
+let fixed = makeCircle()            // some Shape, always the same hidden type.
+// fixed cannot be reassigned to a Square; its type is one specific type.
+```
+
+A useful mental model is about who chooses the type and when. With a generic parameter, the caller chooses, at compile time. With an opaque type, the implementer chooses, at compile time. With an existential, the choice happens at runtime and can change. That single sentence explains most of the behavior differences, including performance, flexibility, and what the compiler can prove.
+
+| Aspect | Opaque type with some | Existential type with any | Generic parameter |
+| --- | --- | --- | --- |
+| Who chooses the concrete type | The implementer | The runtime value | The caller |
+| When the type is fixed | Compile time | Runtime, can vary per value | Compile time |
+| Name visible to caller | No, only the protocol | No, only the protocol | Yes, caller names it |
+| Same type across calls | Guaranteed for one declaration | Not guaranteed | Guaranteed per specialization |
+| Storage | Direct, no box required | Existential box with witness table | Direct |
+| Dispatch | Can be static and specialized | Dynamic through witness table | Static after specialization |
+| Different types in one collection | No, unless wrapped | Yes | No |
+| Best for | Hiding a fixed implementation type | Heterogeneous, runtime-chosen values | Caller-customized algorithms |
+
+Neither `some` nor `any` is simply better. Heterogeneous collections, plugin systems, and genuinely runtime-driven choices need existentials, and Swift's recent work on opening existentials has made them far more capable than they once were. But when the concrete type is actually fixed, reaching for `any` by habit throws away static information and performance for flexibility you do not use. A good rule of thumb is to prefer `some` when one declaration always produces the same type, prefer generics when the caller should choose, and reserve `any` for when values of different conforming types must truly coexist or be swapped at runtime.
+
+## Primary associated types: constraining the hidden type
+
+A plain opaque collection type hides too much. The caller knows it is a collection but not what it contains, which makes the result nearly useless. Swift solves this with primary associated types, introduced in Swift 5.7. A protocol can declare certain associated types as primary, and then callers can constrain them directly in angle brackets after the protocol name, in both opaque and existential positions.
+
+```swift
+func doubled(_ numbers: [Int]) -> some Collection<Int> {
+    numbers.map { $0 * 2 }
+}
+
+let result = doubled([1, 2, 3])
+print(result.count)        // 3
+print(result.first ?? 0)   // 2
+```
+
+Here the caller knows the hidden collection contains `Int` elements, can iterate over integers, can pass the result to generic functions expecting a collection of integers, and still does not know whether the implementation returns an array, a lazy mapped collection, or something custom. The standard library marks the element type of `Sequence` and `Collection` as primary, and frameworks such as Combine and SwiftUI have adopted the feature for their own protocols. You can declare primary associated types in your own protocols as well.
+
+```swift
+protocol DataSource<Element> {
+    associatedtype Element
+    var count: Int { get }
+    func element(at index: Int) -> Element
+}
+
+struct Names: DataSource {
+    let storage = ["Ava", "Ben", "Cleo"]
+    var count: Int { storage.count }
+    func element(at index: Int) -> String { storage[index] }
+}
+
+func makeNames() -> some DataSource<String> {
+    Names()
+}
+```
+
+The names in the angle brackets after the protocol in its declaration are the primary associated types. From then on, an opaque data source of strings is a complete, useful opaque type: the concrete type is hidden, but the element type is part of the contract. This was a major step in making opaque types practical for real APIs, because before it, hiding a collection or a publisher also hid the very information callers needed most. When you design a protocol that you expect to be used with `some`, ask which associated types a caller must know to use the value meaningfully, and make those primary. Associated types that are pure implementation details can stay hidden, which is itself a form of abstraction.
+
+Primary associated types also work with existentials, so an existential collection of integers is now a meaningful type as well. The difference remains the same as before: the existential can hold different collection types at runtime, while the opaque type is one fixed hidden type. In both cases, the element constraint travels with the type and the compiler enforces it.
+
+## Opaque parameter types: some in argument position
+
+Opaque types began as result types, but Swift generalized them. Since Swift 5.7, `some` can also appear in parameter position, where it acts as a lightweight spelling of a generic parameter. These two declarations mean essentially the same thing:
+
+```swift
+func totalArea(of shapes: [some Shape]) -> Double {
+    shapes.reduce(0) { $0 + $1.area }
+}
+
+func totalAreaGeneric<S: Shape>(of shapes: [S]) -> Double {
+    shapes.reduce(0) { $0 + $1.area }
+}
+```
+
+In the first version, the compiler introduces an implicit generic parameter for the `some Shape`, and every element of the array must be the same concrete shape type, chosen by the caller. This is often called an opaque parameter type, though from the caller's perspective it behaves like a generic. It removes boilerplate for the common case where a generic parameter appears once and does not need a name. When the same type must appear in several places, or when you need to refer to the type inside the function body by name, an explicit generic parameter is still the right tool, because each `some` in a parameter list introduces its own independent generic parameter. Two parameters written as `some Shape` are not guaranteed to be the same type, a point that surprises people who expect them to match.
+
+```swift
+// The two parameters may be different concrete types.
+func compare(_ a: some Shape, _ b: some Shape) -> Bool {
+    a.area > b.area
+}
+
+// Here both parameters are guaranteed to share one type.
+func compareSameType<S: Shape>(_ a: S, _ b: S) -> Bool {
+    a.area > b.area
+}
+```
+
+Understanding this distinction matters because it is the mirror image of the result-type rule. In result position, `some` hides a type chosen by the implementer. In parameter position, `some` is shorthand for a type chosen by the caller. The keyword is the same because in both cases the concrete type is not named in the declaration, but the direction of choice flips. Swift's evolution proposals discuss this carefully, and once you see the symmetry, signatures become easy to read: `some` in, caller decides; `some` out, implementer decides; `any` anywhere, runtime decides.
+
+There are also limits on where opaque types can appear. You cannot declare a stored property with an opaque type, because a stored property needs a concrete layout that is part of the enclosing type's definition, and the hidden type would leak into that definition. Computed properties are fine, since they are really functions. You cannot use `some` as the element type of a heterogeneous array literal hoping to mix types, because one opaque type is one concrete type. And an opaque type cannot be used as a generic argument in many positions where the compiler would need to name it, although Swift has steadily relaxed these restrictions, for example by allowing opaque types to be opened and passed to generic functions in more situations. When you hit a limit, the error message usually points at the real issue: somewhere, the code needs either a nameable type, a generic parameter, or a runtime box.
+
+## How the compiler implements opaque types
+
+Under the hood, an opaque result type is represented as a special type whose underlying concrete type is recorded in the function's definition but not exposed in its interface. When the compiler compiles the function, it knows the hidden type and checks that every return path produces it. When it compiles a caller in another module, it treats the result as an abstract type with known protocol conformances and known primary associated types, but unknown identity beyond the declaration it came from. This is similar to how a generic parameter is an abstract type inside a generic function, except the abstraction is over a type chosen by the callee rather than the caller.
+
+Because the concrete type is fixed, the compiler can do things that are impossible with existentials. It can allocate the value inline, pass it by value, inline method calls, and specialize generic functions that receive the opaque value by opening it, which means temporarily treating it as its underlying type inside the specialized code. Opening is also what happens when you pass an opaque value to a generic function: the compiler binds the generic parameter to the hidden type for that call, without ever letting your source code name it. Recent Swift versions extended opening to existentials as well, which is why `any` types became more flexible, but the opaque case remains the most efficient because there is no box to open and no witness table to consult at runtime in the common case.
+
+Module boundaries and resilience add another dimension. In a library built with library evolution enabled, an opaque return type lets the library change its hidden type in a future version without breaking binary compatibility, because clients never depended on the type's layout or name. The client code works with the abstract opaque type and calls through the protocol interface. This is a powerful tool for framework authors, and it is one reason Apple's own frameworks use opaque types in public APIs. The trade-off is that clients cannot rely on identity between opaque types from different declarations, and some optimizations that require knowing the concrete type across module boundaries are limited unless the function is inlinable. For application code compiled as one module, these concerns mostly fade, and opaque types are simply a clean abstraction with no runtime cost.
+
+It is worth contrasting this with type erasure wrappers, the older pattern of wrapping a protocol value in a struct such as `AnyShape` that forwards calls to a stored existential. Type erasure still has uses, especially when you need a nameable, storable, heterogeneous type, but it involves manual forwarding, a box, and dynamic dispatch. Opaque types achieve the hiding part of type erasure automatically, with static dispatch and no wrapper code, at the cost of not being nameable or heterogeneous. Many codebases that once defined `Any`-prefixed wrappers for return types have deleted them in favor of `some`, keeping erasure only where runtime flexibility is genuinely required.
+
+## Designing APIs with opaque types
+
+Good API design with opaque types starts with asking what the caller needs to know. If the caller needs only the protocol's capabilities, return `some Protocol`. If the caller needs to know an element or output type, make sure that associated type is primary and constrain it. If the caller needs to store the value in a property, put it in a heterogeneous collection, or swap implementations at runtime, an existential or a type-erased wrapper may be the honest choice. If the caller should supply the type, use a generic parameter, possibly spelled with `some` in parameter position for brevity.
+
+Consider a small example from data processing. A function that cleans and transforms records might return a lazy sequence to avoid allocating an intermediate array. Exposing the lazy wrapper type in the signature would couple callers to that choice and make the signature hard to read. Returning an opaque sequence keeps the promise narrow.
+
+```swift
+struct Record {
+    var name: String
+    var score: Int
+}
+
+func passingNames(in records: [Record]) -> some Sequence<String> {
+    records.lazy
+        .filter { $0.score >= 50 }
+        .map { $0.name }
+}
+
+for name in passingNames(in: [Record(name: "Ava", score: 80),
+                              Record(name: "Ben", score: 40)]) {
+    print(name)
+}
+```
+
+The caller iterates over strings and never learns that a lazy filter and map chain sits underneath. If profiling later shows that materializing an array is faster for typical inputs, the implementation can change without touching a single call site. This freedom to refactor is the everyday, practical payoff of opaque types, quite apart from SwiftUI.
+
+A few habits make opaque APIs pleasant to use. Prefer returning the narrowest protocol that serves the caller, because every extra requirement is a promise you must keep. Add primary associated type constraints so results are usable without guessing. Avoid returning opaque types from functions whose callers obviously need the concrete type, since forcing them to work around the abstraction breeds casts and frustration. And remember that each opaque declaration is its own type: if two functions must return values that callers can mix freely, they should return a shared concrete type, a shared existential, or be unified behind one declaration. Designing with these rules in mind turns `some` from a syntactic trick into a genuine abstraction boundary.
+
+## Common errors and how to read them
+
+The most frequent error is returning different underlying types from different branches, which we saw earlier. The fix is to unify the branches: wrap them in a common conforming type, use an enum, apply a type-erasing wrapper deliberately, or switch to `any` if runtime variation is real. In SwiftUI, the equivalent problem appears when a view body uses an `if` without an `else`, or returns different view types in branches; the framework's view builder handles many of these cases by wrapping results in conditional content types, which is why SwiftUI code often compiles where a plain function would not. Understanding that the builder is unifying the branches into one hidden type demystifies a lot of SwiftUI behavior.
+
+Another common error is trying to use an opaque type where a concrete type is required, such as declaring a stored property, using it as a dictionary key type without the right constraints, or comparing two opaque values from different declarations for equality when the protocol does not provide it. Each error is the compiler protecting the abstraction: if the operation needs to know the hidden type, either the protocol must guarantee the capability or the design must change. A third category involves associated types: returning an opaque collection without an element constraint and then discovering the caller cannot do anything useful with the elements. The fix is a primary associated type constraint, or a more specific protocol.
+
+Finally, there is the subtle issue of opaque types and optionals. Returning `some Shape` where one path returns a value and another returns `nil` requires the optional to wrap the opaque type in a way the compiler accepts, and in practice people often restructure to return an optional of a concrete or existential type, or make the absence case a conforming empty type. Swift continues to improve these corners, and checking the current language reference for your Swift version is worthwhile when you hit an edge, because opaque types have gained capabilities in almost every release since their introduction.
+
+## Frequently asked questions
+
+### What is the difference between some and any in Swift?
+
+`some` introduces an opaque type: one specific concrete type, chosen by the implementer for a return value or by the caller for a parameter, fixed at compile time but not named in the declaration. `any` introduces an existential type: a runtime box that can hold different conforming types at different times. Prefer `some` when the concrete type is actually fixed, because the compiler keeps full static information and avoids boxing. Use `any` when values of different conforming types must coexist, be stored together, or be swapped based on runtime conditions.
+
+### Why does my function returning some View fail when I use if and else?
+
+Because every return path in a function with an opaque result type must produce the same underlying concrete type. Returning one view type in the `if` branch and a different view type in the `else` branch breaks that promise. Inside a SwiftUI view builder, the framework wraps conditional branches into a single conditional content type, which is why the same code often works in a `body`. In a plain function, unify the branches yourself with a common wrapper type, an enum conforming to the protocol, a type-erasing wrapper, or an existential return type if the variation is genuinely runtime-driven.
+
+### Can I store a value of an opaque type in a property?
+
+Not in a stored property, because a stored property is part of the enclosing type's layout and the hidden type cannot be part of that definition without being named. Computed properties can return opaque types freely, since they behave like functions. If you need to store the value, store the concrete type, store an existential with `any`, store a type-erased wrapper, or make the enclosing type generic over the stored type. Each option makes a different trade-off between abstraction and flexibility.
+
+### What are primary associated types and why do they matter?
+
+Primary associated types are the associated types a protocol author marks as essential for callers to constrain, written in angle brackets after the protocol name in its declaration. They let you write an opaque collection of integers instead of a bare opaque collection, so the concrete collection type stays hidden while the element type becomes part of the contract. Without them, hiding a collection, sequence, or publisher would also hide the information callers need most, which would make opaque types impractical for many real APIs.
+
+### Do opaque types have a runtime performance cost?
+
+In the common case, no. Because the concrete type is fixed and known to the compiler, values can be stored directly, method calls can be resolved statically, and generic code receiving an opaque value can be specialized for the hidden type. This contrasts with existential types, which require a box and dynamic dispatch through a witness table. Across module boundaries in resilient libraries, some calls go through the protocol interface to preserve the freedom to change the hidden type, but even then opaque types avoid the allocation and indirection that existentials typically involve.
+
+### When should I use a generic parameter instead of some?
+
+Use an explicit generic parameter when the caller should choose the type and that same type must appear in several places in the signature, or when you need to name the type inside the function body. Use `some` in parameter position as shorthand for a single-use generic parameter, and `some` in return position when the implementer chooses one fixed hidden type. If neither side chooses at compile time and the type varies at runtime, that is the case for `any`.
+
+## Conclusion
+
+Swift opaque types solve a precise and common problem: how to hide a concrete type behind a protocol without giving up static type information, performance, or the guarantee that every value from one declaration shares the same underlying type. The keyword `some` marks that promise. In return position it lets implementers keep their representation private and change it later, which is what makes SwiftUI's `body` practical and what makes library APIs resilient. In parameter position it offers concise generic signatures. Primary associated types make hidden collections and publishers genuinely usable by exposing the element or output type while keeping the concrete type private. Set against existentials with `any`, which trade static knowledge for runtime flexibility, and against generics, which hand the choice to the caller, opaque types complete a coherent system in which who chooses the type, and when, is visible right in the signature. Learn to read that system, and a large class of Swift API design decisions becomes straightforward: fix the type when you can, hide the name when you should, and reach for runtime flexibility only when the problem truly demands it.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon are handy companions when you are writing, formatting, and checking Swift and other code:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code so nested structures and signatures are easier to read.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model code for your app.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text and inspect the matches.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries into a clean, readable layout.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes for strings and verify checksums quickly.
