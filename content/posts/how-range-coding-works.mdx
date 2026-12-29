@@ -1,0 +1,205 @@
+import { Callout } from '@/components/Callout';
+
+## Compressing a message into a single number
+
+Every lossless compressor, from the one inside a ZIP file to the one that squeezes a video stream, eventually faces the same final problem. A model of the data predicts what comes next and assigns probabilities to the possible symbols: this byte is likely, that byte is rare. Turning those probabilities into actual bits, as few bits as the probabilities allow, is the job of an entropy coder. Huffman coding, the classic solution, gives each symbol a whole number of bits, which is wasteful whenever the ideal cost of a symbol is a fraction of a bit. A symbol that occurs ninety percent of the time ideally costs about 0.15 bits, yet Huffman coding must spend at least one full bit on it. Range coding removes that waste. It represents an entire message as a single number inside an interval, narrowing the interval with every symbol, so that frequent symbols cost a fraction of a bit and the total length of the compressed stream approaches the theoretical entropy limit as closely as integer arithmetic permits.
+
+Range coding was described by G. Nigel N. Martin in a 1979 paper, "Range encoding: an algorithm for removing redundancy from a digitised message," and it belongs to the same family as arithmetic coding, developed independently by Jorma Rissanen and Richard Pasco in 1976. The two are mathematically the same idea; range coding is best understood as a practical, integer-arithmetic formulation of arithmetic coding that works with a low endpoint and a range, emits whole bytes as they become certain, and is fast enough to sit inside real compressors. That practicality is why range coding, often in a binary variant, ended up inside some of the most widely used compression software ever written, including the LZMA algorithm behind 7-Zip and the .xz format, the PPM family of text compressors, and, in closely related form, the entropy coders of modern video standards.
+
+This article explains how range coding works from first principles. We will start with the interval idea and a worked example you can check with pencil and paper, then move to the integer implementation that real encoders use: the low and range registers, renormalization, byte emission, and the notorious carry problem. We will look at the binary range coder that powers LZMA, compare range coding with Huffman coding and with the newer ANS family, survey where it is used today, and finish with the engineering trade-offs and failure modes that decide whether it is the right tool for a given system.
+
+![Editorial illustration of a glowing number line interval being subdivided into unequal colored segments that narrow step by step while binary digits stream out](/images/how-range-coding-works.jpg)
+
+## The core idea: a message is a subinterval of [0, 1)
+
+Range coding begins with a change of perspective. Instead of assigning a codeword to each symbol, it assigns a subinterval of the unit interval [0, 1) to each possible message, with the width of the subinterval equal to the probability of that message. A message that the model considers probable gets a wide interval, and a wide interval can be identified with few bits. A rare message gets a narrow interval and needs more bits to pin down. Compression is then simply the act of naming a number inside the message's interval, and decompression is the act of figuring out which interval that number fell into.
+
+The interval is built incrementally, one symbol at a time. The encoder starts with the whole interval [0, 1). For each symbol, it subdivides the current interval into pieces, one piece per symbol in the alphabet, with widths proportional to the symbols' probabilities as predicted by the model at that moment. It then selects the piece corresponding to the actual symbol, and that piece becomes the new current interval. Each step multiplies the interval width by the probability of the symbol that occurred, so after processing the whole message the width equals the product of the symbol probabilities, which is exactly the probability of the message under the model. The number of bits needed to specify a point inside an interval of width w is about log2(1/w), and summing over symbols gives the familiar entropy total: each symbol effectively costs -log2(p) bits, fractions included.
+
+A small example makes this concrete. Suppose the alphabet has three symbols with fixed probabilities: A with probability 0.5, B with probability 0.3, and C with probability 0.2. The initial interval [0, 1) is divided into A = [0, 0.5), B = [0.5, 0.8), and C = [0.8, 1). Now encode the message BAC.
+
+The first symbol is B, so the interval narrows to [0.5, 0.8), a width of 0.3. Subdividing this interval in the same proportions gives A = [0.5, 0.65), B = [0.65, 0.74), and C = [0.74, 0.8). The second symbol is A, so the interval becomes [0.5, 0.65), width 0.15. Subdividing once more gives A = [0.5, 0.575), B = [0.575, 0.62), and C = [0.62, 0.65). The third symbol is C, leaving the final interval [0.62, 0.65), whose width, 0.03, is exactly 0.3 × 0.5 × 0.2, the probability of the message. Any number in this interval identifies the message uniquely. The value 0.625, for instance, is 0.101 in binary, so the three symbols BAC can be transmitted as the bit string 101 plus enough context for the decoder to know the message length. The ideal cost is -log2(0.03), about 5.06 bits, and the binary fraction 0.101 already lands inside the interval because the interval happens to contain a short dyadic rational. In general the encoder outputs the shortest bit string whose value, read as a binary fraction, lies inside the final interval, possibly spending at most a couple of extra bits beyond the ideal.
+
+Decoding runs the same subdivision in reverse. The decoder reads the transmitted number, 0.625, and asks which piece of the initial subdivision contains it: [0.5, 0.8), so the first symbol is B. It then rescales, subtracting the piece's lower bound and dividing by its width, which maps the number into the chosen subinterval's own coordinate system, or equivalently it subdivides [0.5, 0.8) and asks again: 0.625 lies in [0.5, 0.65), so the second symbol is A. One more round places 0.625 in [0.62, 0.65), giving C. Encoder and decoder stay in lockstep as long as they use identical probability models and identical arithmetic, a requirement that shapes every implementation detail we will meet below.
+
+```text
+Alphabet:  A = 0.5   B = 0.3   C = 0.2        Message: B A C
+
+[0, 1)
+ |-- A [0, 0.5) --|-- B [0.5, 0.8) --|-- C [0.8, 1)
+                     |
+                     v  symbol B
+                  [0.5, 0.8)
+                  |- A [0.5, 0.65) -|- B [0.65, 0.74) -|- C [0.74, 0.8)
+                     |
+                     v  symbol A
+                  [0.5, 0.65)
+                  |- A [0.5, 0.575) -|- B [0.575, 0.62) -|- C [0.62, 0.65)
+                                                              |
+                                                              v  symbol C
+                                                     final interval [0.62, 0.65)
+                                                     transmit 0.625 = binary 0.101
+```
+
+<Callout title="The one-sentence version" tone="green">
+Range coding represents the whole message as a subinterval of [0, 1) whose width equals the message's probability, narrowing the interval by each symbol's predicted probability and outputting just enough bits to name a point inside it, so symbols cost fractional bits and the total approaches the entropy limit.
+</Callout>
+
+## Why fractional bits matter
+
+The advantage over Huffman coding is easiest to see with skewed probabilities. Consider a binary source that produces a 1 with probability 0.9 and a 0 with probability 0.1, like a flag that is almost always set. Its entropy is about 0.469 bits per symbol. Huffman coding, forced to spend a whole bit per symbol, achieves 1 bit per symbol, more than double the optimum. Range coding tracks the interval width as it shrinks by a factor of 0.9 or 0.1 at each step, and the emitted bit count converges to roughly 0.469 bits per symbol over a long message. The saving is not a rounding nicety; it is the difference between a model that knows the data is predictable and a code that can actually cash in that knowledge.
+
+This is precisely the situation modern compressors create on purpose. A good context model, whether it is the match and literal modeling of LZMA, the context mixing of PAQ, or the probability tables of a video codec, produces sharply skewed predictions: the next bit is 1 with probability 0.98, the next byte is a space with probability 0.4, and so on. Huffman coding would throw away much of that sharpness. An arithmetic or range coder preserves it almost perfectly, typically within a fraction of a percent of the model's cross-entropy. That is why essentially every state-of-the-art compressor pairs its model with an arithmetic-style entropy coder, and why the choice of model, not the coder, is where most of the compression ratio is won or lost. The coder's job is to be a transparent pipe between probabilities and bits: lossless, fast, and with negligible overhead.
+
+There is a second, subtler benefit. Because range coding does not assign codewords to symbols, the probability model can change after every symbol at no structural cost. Adaptive models that learn frequencies as they go, context models that switch distributions based on preceding bytes, and models that blend several predictors all feed the same coder. With Huffman coding, a changing model means rebuilding code tables and somehow communicating them, which is why Huffman-based formats update tables in blocks. Range coding's model agility is a large part of why it dominates in compressors that adapt continuously.
+
+## From real numbers to integer registers: low and range
+
+The interval picture uses real numbers, but computers do not have infinitely precise reals, and a message of a million symbols would need an interval width around 2 raised to the power of minus a million. Real range coders therefore keep only a fixed-precision window onto the interval, using integer arithmetic, and emit bits or bytes as soon as the leading digits of the interval become fixed. The standard formulation, the one Martin described and the one most implementations still follow, maintains two unsigned integers: low, the bottom of the current interval scaled to fill a register, and range, the width of the interval in the same scaling. A typical implementation uses 32-bit registers, so low and range describe an interval within a space of 2^32 points, and the true mathematical interval is that window divided by an ever-growing power of 256 as bytes are emitted.
+
+Encoding a symbol works with cumulative frequencies. The model expresses probabilities as integer frequencies: each symbol has a frequency, the frequencies sum to a total, and each symbol also has a cumulative frequency, the sum of the frequencies of all symbols before it. If the total is a power of two, say 2^14 or 2^15, division becomes a shift and the arithmetic is fast. To encode a symbol, the encoder first scales the range by the total, computing a unit step, then moves low up by the symbol's cumulative frequency times that step, and sets the new range to the symbol's frequency times the step. In pseudocode:
+
+```text
+// low, range: 32-bit unsigned integers
+// cumfreq[s]: sum of frequencies of symbols before s
+// freq[s]:    frequency of symbol s, total = sum of all frequencies
+
+encode(symbol s):
+    range = range / total              // integer division, the unit step
+    low   = low + cumfreq[s] * range
+    range = range * freq[s]
+    renormalize()
+
+renormalize():
+    while range < 2^24:                // top byte of interval is settled
+        emit_byte(low >> 24)           // output the leading byte
+        low   = low << 8
+        range = range << 8
+```
+
+Renormalization is the heart of the streaming design. As symbols narrow the interval, range shrinks. When range falls below a threshold, conventionally 2^24 for 32-bit registers, the top byte of low can no longer change no matter what symbols follow, because the entire interval now sits within a single block of size 2^24 in the scaled space. That byte is final, so the encoder emits it, shifts low and range left by eight bits, and continues with a fresh, magnified view of the remaining interval. The decoder performs the mirror operation, shifting in bytes from the compressed stream to keep its own window aligned. Because bytes are emitted as soon as they are certain, the coder streams: it never needs to hold the whole message, and its memory footprint is a handful of registers plus the model.
+
+Two precision details deserve attention. First, the division range / total truncates, so the subdivided pieces do not always sum exactly to the original range, and a symbol with a very small frequency could be assigned a width of zero, which would make it impossible to encode. Implementations prevent this by keeping range large through renormalization, by choosing totals well below the renormalization threshold, and by guaranteeing every symbol that can occur has a frequency of at least one. With range at least 2^24 and a total of at most 2^15, the unit step is at least 512, so even a frequency-one symbol receives a healthy slice. Second, the encoder and decoder must perform bit-identical arithmetic, including the same truncation. Range coding is not a format that tolerates approximately equal implementations; a single differing bit desynchronizes the stream and garbles everything after it. Specifications therefore fix register widths, thresholds, and rounding exactly, and conformance is tested against reference streams.
+
+## The carry problem and how implementations solve it
+
+There is a wrinkle hiding in the pseudocode above, and handling it is what separates textbook descriptions from working code. When the encoder adds cumfreq times the step to low, the addition can overflow the 32-bit register, carrying into a position beyond the top byte. That carry means the byte that was about to be emitted, or even bytes already emitted, should have been one larger. But emitted bytes cannot be taken back. This is the carry propagation problem, and every byte-oriented range coder must solve it.
+
+The classic solution is to delay emission. The encoder holds back the most recent byte, plus a count of following bytes that are all 0xFF, because a carry propagates through a run of 0xFF bytes turning them to 0x00 and incrementing the byte before the run. When the next byte is known to be less than 0xFF, or a carry actually arrives, the held bytes can be flushed with the carry applied. Igor Pavlov's LZMA encoder implements exactly this scheme with a cache byte and a cache size counter: bytes are written through a small state machine that absorbs carries before anything reaches the output stream.
+
+An alternative family of designs avoids carries altogether by construction. Carry-less range coders, popularized by Dmitry Subbotin in the 1990s, keep low from ever overflowing by ensuring the interval stays within bounds where the top bytes of low and low plus range agree before emission, effectively reserving headroom. The arithmetic is slightly different, the emitted stream differs from a carry-propagating coder, but the compression efficiency is essentially identical, and the encoder logic can be simpler and faster. Which variant a format uses is an arbitrary but permanent choice: encoder and decoder must agree, so the decision is baked into every file format and codec specification that uses range coding.
+
+At the end of the message, the encoder flushes. It emits enough bytes of the final low value, typically four or five bytes including any held cache bytes, to pin the decoder's window inside the final interval. The decoder, for its part, needs to know when to stop: either the format stores the original length, or the model includes a special end-of-stream symbol with its own small probability. The flush overhead is a few bytes regardless of message size, which is why range coding's advantage grows with longer inputs and why tiny inputs are sometimes stored uncompressed or with a simpler code.
+
+## The binary range coder: one bit at a time
+
+Many of the strongest compressors do not encode bytes or large alphabets directly. They decompose every decision into a sequence of binary questions, each with its own adaptive probability: is this literal's next bit a 1, given the bits already decoded and the context? Is this match length longer than four? Binary decomposition lets the model attach a separate, finely tuned probability to every single decision, and it makes the coder itself extremely simple, because a binary alphabet needs no cumulative frequency table and no division.
+
+The binary range coder used in LZMA is the canonical example. Each binary context holds a probability estimate for the bit being 0, stored as an 11-bit integer between 0 and 2048. Encoding a bit splits the range at a bound computed by multiplying the range, shifted down by 11 bits, by the probability. If the bit is 0, the interval becomes the lower part; if the bit is 1, low advances past the bound and the interval becomes the upper part. Then the probability estimate adapts toward the bit that occurred, moving by a fraction of the distance, so contexts quickly learn skewed behavior and keep tracking it if the data changes character. Renormalization emits a byte whenever range drops below 2^24, exactly as in the general coder.
+
+```text
+// prob: probability of bit 0, scaled to 0..2048, per context
+// low, range: 32-bit registers; range starts at 2^32 - 1
+
+encode_bit(bit, prob):
+    bound = (range >> 11) * prob
+    if bit == 0:
+        range = bound
+        prob  = prob + ((2048 - prob) >> 5)   // adapt toward 0
+    else:
+        low   = low + bound
+        range = range - bound
+        prob  = prob - (prob >> 5)            // adapt toward 1
+    while range < 2^24:
+        emit_byte_with_carry(low >> 24)
+        low   = low << 8
+        range = range << 8
+```
+
+Binary range coding is also the conceptual ancestor of CABAC, the context-adaptive binary arithmetic coder in H.264 and H.265 video compression. CABAC uses a table-driven, multiplication-free approximation of the same interval subdivision, with probability states and precomputed range subdivisions chosen so the decoder can run at video rates in hardware. The AV1 video codec uses a multi-symbol range coder with cumulative distribution tables and a similar renormalization scheme. The details differ, but the lineage is direct: subdivide an interval by predicted probabilities, emit bytes as they settle, keep encoder and decoder in exact agreement.
+
+## The model does the predicting, the coder does the packing
+
+It is worth separating two components that are often confused. The probability model decides how likely each symbol is, given everything seen so far. The range coder merely converts that stream of probabilities and actual symbols into bits at the rate the probabilities imply. A perfect coder with a poor model compresses badly; a brilliant model with a wasteful coder leaves bits on the table. Range coding's contribution is to make the packing step nearly free of loss, so that all remaining effort belongs in modeling.
+
+Models paired with range coders span a wide range. At the simple end, an adaptive order-0 model counts byte frequencies, rescaling counts periodically so recent data weighs more, and hands cumulative frequencies to the coder; this alone beats static Huffman coding on most text because it adapts and because it spends fractional bits. Context models condition probabilities on preceding symbols: an order-2 model keeps a separate distribution for each pair of previous bytes, and PPM-style models blend predictions from several context lengths, escaping to shorter contexts when a symbol has never appeared in the current one. LZ77-family compressors such as LZMA model a different set of decisions entirely: whether the next item is a literal or a match, the match length, the match distance, and the literal bits themselves, each with its own binary contexts. PAQ-style compressors mix the predictions of dozens of specialized models, including word, sparse-context, and match models, and feed the blended probability to a binary arithmetic coder. In every case the coder is the same small engine; the model is where the intelligence lives.
+
+This separation also clarifies what range coding cannot do. It cannot create compression from nothing: if the model assigns probability 1/256 to every byte, the output is eight bits per byte no matter how elegant the coder. It cannot fix a mismatched model, and it amplifies modeling mistakes in the sense that a symbol assigned a tiny probability costs many bits when it unexpectedly occurs, which is why practical models guarantee every possible symbol a minimum probability and adapt quickly. And it provides no error resilience: because the whole stream is one evolving interval, a single corrupted byte desynchronizes decoding from that point onward, so formats that need robustness add checksums, block structure, or restart points around the coder rather than inside it.
+
+## Range coding compared with Huffman and ANS
+
+Huffman coding remains the right choice in some systems, and the newer ANS family has taken over others, so a clear comparison helps place range coding. Huffman codes are prefix codes with integer-length codewords; they are extremely fast, trivially parallelizable in blocks, and self-synchronizing to a degree, but they waste up to a bit per symbol when probabilities are skewed and they handle changing models awkwardly. Range coding achieves near-entropy rates with fully adaptive models, at the cost of sequential, stateful processing and sensitivity to errors. Asymmetric numeral systems, introduced by Jarek Duda in 2009 and deployed as tANS in Zstandard and rANS in JPEG XL and WebP lossless, achieve similar near-entropy rates with a state machine that encodes symbols in reverse order and decodes them forward, and rANS in particular is fast and can be interleaved across several independent streams for parallelism, something range coding resists because its interval is inherently sequential.
+
+| Property | Huffman coding | Range coding | ANS (tANS / rANS) |
+| --- | --- | --- | --- |
+| Bits per symbol | Whole bits only | Fractional, near entropy | Fractional, near entropy |
+| Adaptive model | Awkward, table rebuilds | Natural, per-symbol updates | Possible, more constrained |
+| Binary skewed decisions | Very wasteful | Excellent | Good, usually via alphabet coding |
+| Speed | Fastest, table driven | Moderate, arithmetic per symbol | Fast, especially rANS decode |
+| Parallelism | Easy across blocks | Hard, single interval | Interleaving independent states |
+| Error resilience | Partial resync possible | None without framing | None without framing |
+| Typical homes | DEFLATE, JPEG, MP3 | LZMA/xz, PPM, video codecs | Zstandard, JPEG XL, WebP lossless |
+
+The practical reading of this table is that range coding still wins where the model is highly adaptive and binary, which is why LZMA-class compressors and video codecs keep it, while ANS wins where decode speed and parallelism matter most with block-adapted models, which is why Zstandard chose FSE, its tANS variant, paired with Huffman for literals. Huffman persists where simplicity, speed, and legacy compatibility dominate.
+
+<Callout title="Coder versus model" tone="blue">
+When a compressor advertises a better ratio, it almost always improved the model, not the coder. Range coding already packs bits within a fraction of a percent of the model's predicted entropy, so further gains come from predicting the data better, not from a cleverer way to write the bits down.
+</Callout>
+
+## Where range coding is used today
+
+The most visible deployment is LZMA, the algorithm by Igor Pavlov behind the 7-Zip archiver and, in its LZMA2 container form, the .xz format used across Linux distributions for kernel images, packages, and backups. Every literal bit, match decision, length, and distance in an LZMA stream passes through the binary range coder described above, with thousands of adaptive probability contexts. When an .xz file beats a .gz file by twenty or thirty percent, part of that margin is better match finding, and part is the range coder cashing in sharply skewed binary predictions that DEFLATE's Huffman stage cannot represent.
+
+Text and general-purpose compressors in the PPM lineage, including PPMd, which is also offered inside 7-Zip, use range-style arithmetic coding to encode symbols predicted by context models with escape mechanisms. PAQ and its descendants, perennial leaders in compression benchmarks, feed context-mixed binary predictions into arithmetic coders of the same family. In media, the entropy stage of H.264 and H.265 is CABAC, a binary arithmetic coder; AV1 uses a multi-symbol range coder with cumulative distribution function tables updated adaptively; JPEG 2000 uses the MQ coder, another binary arithmetic design from the JBIG tradition. Even when the specification says "arithmetic coding," the implementation is almost always the integer low-and-range formulation Martin described, because that is the version that runs fast in software and hardware.
+
+## Performance engineering and common pitfalls
+
+A naive range coder spends a division and a multiplication on every symbol, which at hundreds of millions of symbols per second is a real cost. Implementations therefore lean on the standard tricks. Frequency totals are powers of two so scaling becomes a shift. Binary coders avoid division entirely, using one shift and one multiplication per bit, and CABAC goes further with lookup tables that replace even the multiplication. Renormalization loops are unrolled or replaced with count-leading-zeros instructions that compute how many bytes can be emitted at once. Probability adaptation uses shifts rather than floating point. On the decoder side, the comparison and subtraction are cheap, and the main cost is the serial dependency: each symbol's interval depends on the previous one, so instruction-level parallelism is limited and throughput is bounded by latency chains. This is the fundamental reason range-coded formats decode more slowly than Huffman or ANS formats at the same ratio, and why high-throughput designs interleave multiple independent streams when they need arithmetic coding's ratio at higher speed.
+
+The pitfalls are mostly about exactness and synchronization. Encoder and decoder must initialize registers identically, adapt probabilities in the same order relative to coding each symbol, handle the carry cache the same way, and flush and terminate identically; an off-by-one in any of these produces garbage that may not appear until megabytes into the stream, when a rare carry or renormalization path is first exercised. Probability estimates must never reach zero or the full scale, because a symbol assigned zero width cannot be coded and a probability of exactly one leaves no room for the alternative; clamping and adaptation rates are chosen to guarantee this. Models must give every symbol that can occur a nonzero frequency, including an end-of-stream symbol if the length is not stored separately. And because the format is unforgiving, testing needs round-trip checks on adversarial data: long runs of one symbol to force extreme probabilities, alternating patterns, random data that expands slightly, and empty and one-byte inputs that exercise only the flush path.
+
+## A brief history: from Shannon to your downloads folder
+
+The theoretical foundation is Claude Shannon's 1948 work establishing entropy as the limit of lossless compression. The practical breakthrough came in the mid-1970s, when Rissanen and Pasco independently described arithmetic coding and Martin published range encoding in 1979 as an implementation-oriented variant. The 1987 paper by Witten, Neal, and Cleary, "Arithmetic coding for data compression," with its widely circulated source code, taught a generation of programmers the integer renormalization technique. Through the 1990s, arithmetic coding's patent situation made commercial adopters cautious, while open-source authors embraced range coding in PPM implementations and, most consequentially, Pavlov's LZMA in the early 2000s. Video standardization took the binary arithmetic path with CABAC in H.264, and Duda's ANS, published in 2009 and 2013, later offered a rival with better speed characteristics. The field settled into the current division of labor: Huffman for legacy and simplicity, ANS for fast block coding, and range or arithmetic coding where adaptive binary modeling squeezes out the last few percent.
+
+That history also explains a naming confusion. "Arithmetic coding" and "range coding" are not competing algorithms with different compression power; they are the same interval-subdivision idea, with range coding naming the low-and-range integer formulation and its byte-emission discipline. Given the same model, their output sizes differ by at most a few bytes, so when evaluating a compressor, the productive questions concern its model, speed, and framing, not which label its entropy coder carries.
+
+## Frequently asked questions
+
+### Is range coding the same as arithmetic coding?
+
+Mathematically, yes: both represent the message as a subinterval of [0, 1) narrowed by each symbol's predicted probability, and both achieve the same near-entropy output size for a given model. The difference is formulation. Range coding, from Martin's 1979 paper, keeps explicit low and range integer registers and emits whole bytes as they become certain, while classic arithmetic coding descriptions often emit bits with scaling rules. In practice the terms are used interchangeably, and most production "arithmetic coders" are implemented in the range-coding style.
+
+### Why is range coding better than Huffman coding?
+
+Huffman coding assigns each symbol a whole number of bits, so a symbol with probability 0.9, whose ideal cost is about 0.15 bits, still costs a full bit. Range coding lets symbols cost fractional bits because it encodes the whole message as one number, so the total length approaches the entropy of the source under the model. It also adapts naturally: probabilities can change after every symbol without rebuilding or transmitting code tables, which suits context models and binary decision models that Huffman coding handles poorly.
+
+### What is the carry problem in range coding?
+
+When the encoder adds an offset to the low register, the addition can overflow and carry into bytes that were already determined, meaning an earlier byte should have been one larger. Since emitted bytes cannot be changed, implementations either delay emission with a cache that absorbs carries, as LZMA does, or use carry-less arithmetic that keeps the interval positioned so overflow cannot disturb emitted bytes. Both approaches produce valid streams, but encoder and decoder must implement the same one.
+
+### Where is range coding used in real software?
+
+Most prominently in LZMA, the algorithm behind 7-Zip and the .xz format, where a binary range coder with thousands of adaptive contexts encodes literals and match decisions. PPM-family text compressors and PAQ-style context-mixing compressors use range or arithmetic coding, and video codecs use close relatives: CABAC in H.264 and H.265, a multi-symbol range coder in AV1, and the MQ coder in JPEG 2000. Zstandard and DEFLATE, by contrast, use ANS and Huffman coding respectively, trading a little ratio for decode speed.
+
+### Can a range-coded stream be decoded from the middle?
+
+No. The decoder's interval state depends on every preceding symbol, so decoding must start at the beginning of a stream or block. Formats that need random access, parallel decoding, or error containment split data into independent blocks or chunks, each with fresh coder state, and add checksums so corruption is detected rather than silently garbling the remainder. The small compression loss from resetting the model at block boundaries is the price of that resilience.
+
+### How fast is range coding compared with other entropy coders?
+
+It is generally slower than Huffman decoding and slower than rANS, because each symbol requires arithmetic on the interval registers and the process is inherently sequential, with each step depending on the last. Binary range coders with shift-based probability adaptation are reasonably fast, and table-driven variants such as CABAC run at video rates in hardware, but designs optimizing purely for decode throughput, like Zstandard, choose ANS or Huffman instead. Range coding is chosen when compression ratio with an adaptive model matters more than raw speed.
+
+## Conclusion
+
+Range coding turns probabilities into bits with almost no waste by representing an entire message as a subinterval of [0, 1), narrowing that interval by each symbol's predicted probability, and emitting bytes as the leading digits of the interval become certain. The integer low-and-range formulation, with renormalization and careful carry handling, makes the idea fast and streamable; the binary variant makes it a perfect partner for the adaptive context models inside LZMA and modern video codecs. Its limits are the flip side of its elegance: it is sequential, unforgiving of implementation mismatches, and dependent on framing for resilience and random access. Understanding it clarifies the whole compression landscape, because it separates the two jobs every compressor must do, predicting the data and packing the prediction into bits, and shows that the second job can be done essentially perfectly. That same preference for tools that do one job exactly and get out of the way is what Ayman AL Aziz builds into MeridianParagon, where free browser-based utilities handle everyday data tasks instantly, with no installation and no fuss.
+
+## Free tools to try
+
+These free tools are handy when you are working with the structured data that compressors and models consume:
+
+- [CSV to JSON Converter](https://meridianparagon.com/csv-to-json) — convert CSV data into clean JSON for use in code and APIs.
+- [JSON Formatter](https://meridianparagon.com/json-formatter) — format, validate, and beautify JSON with proper indentation.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — tidy SQL queries into readable, consistently indented form.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text with live match highlighting.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate random UUIDs for identifiers in your projects.

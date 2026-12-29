@@ -1,0 +1,277 @@
+import { Callout } from '@/components/Callout';
+
+## The missing half of CSS scroll snap
+
+CSS scroll snap has been one of the quiet success stories of the modern web platform. With two declarations, a developer can turn an ordinary scrollable region into a polished carousel, a paged gallery, a full-screen section scroller, or a horizontally swiping card rail that settles cleanly on each item instead of stopping awkwardly between two of them. The browser handles the physics, the momentum, the rubber-banding, and the final resting position. No JavaScript library has to intercept touch events, simulate inertia, or fight the native scrolling behavior that users already understand. For a feature that replaces what used to require hundreds of lines of fragile gesture code, scroll snap is remarkably small: a `scroll-snap-type` on the container, a `scroll-snap-align` on the children, and the platform does the rest.
+
+For years, however, scroll snap had a conspicuous missing half. CSS could tell the browser where scrolling should come to rest, but JavaScript had no reliable way to learn where it actually came to rest. If you built a carousel with scroll snap and wanted to highlight the dot indicator for the current slide, update a counter that reads "3 of 8," lazy-load the next image, announce the new slide to assistive technology, or synchronize a thumbnail strip, you had to guess. Developers reached for scroll event listeners and computed which child was closest to the snapport, or they deployed an `IntersectionObserver` with carefully tuned thresholds and hoped the geometry worked out. Both approaches were approximations of information the browser already knew exactly, because the browser was the thing performing the snapping.
+
+CSS scroll snap events close that gap. Two events, `scrollsnapchanging` and `scrollsnapchange`, let a page observe snapping as it happens and after it settles, and each event tells you precisely which element the browser has selected as the snap target in each axis. Instead of reverse-engineering the browser's decision from scroll offsets, you receive the decision itself. That sounds like a small addition, and in API surface it is, but it changes scroll snap from a purely presentational feature into a programmable one. Carousels can keep their indicators in perfect sync, scrollers can react the moment a new target is chosen rather than after motion ends, and interfaces that were previously forced into JavaScript-driven scrolling purely for observability can go back to native scrolling with all of its performance and accessibility benefits. This article explains how scroll snap itself works, how the two events behave, how to use them in real interfaces, how to fall back gracefully where they are unavailable, and where their limits lie.
+
+![Editorial illustration of a horizontal carousel of glowing cards inside a browser window snapping into alignment, with indicator dots below, a highlighted snapped card, and event signal waves radiating from the scroll container](/images/how-css-scroll-snap-events-work.jpg)
+
+## A refresher: how scroll snap decides where to rest
+
+To understand the events, it helps to be precise about the mechanism they report on. A scroll container becomes a snap container when it receives a `scroll-snap-type` value other than `none`. The value names an axis, `x`, `y`, or `both`, and a strictness, `mandatory` or `proximity`. With `mandatory`, the container must come to rest exactly on a snap position whenever scrolling ends, assuming one is reachable. With `proximity`, the browser snaps only when the resting position is already close to a snap position, which suits long documents with section headings where forcing a snap would trap the reader. Children opt in as snap targets with `scroll-snap-align`, which specifies how the child's box aligns with the snapport: `start`, `center`, `end`, or `none`, independently per axis.
+
+The snapport is the region of the scroll container within which alignment is calculated. By default it is the container's padding box, but `scroll-padding` on the container insets it, which is how you keep snapped items clear of a sticky header. Symmetrically, `scroll-margin` on a child expands the area that must fit inside the snapport, which is how you give a snapped card breathing room without changing its layout size. When scrolling ends, or when the browser decides where momentum will carry the scroll position, it selects the snap position that best satisfies these constraints and animates or adjusts the scroll offset so the chosen target aligns as declared. A third property, `scroll-snap-stop`, controls whether a fast fling may skip over intermediate targets: the default `normal` allows skipping, while `always` forces the scroller to stop at each target it passes, which is useful for paged interfaces where skipping a page would confuse the user.
+
+```css
+.carousel {
+  display: flex;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scroll-padding-inline: 1rem;
+  scrollbar-width: none;
+}
+
+.carousel > .slide {
+  flex: 0 0 100%;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+```
+
+Two details of this model matter for everything that follows. First, snapping is a decision the browser makes, not a position the page sets. The browser considers the scroll trajectory, the snap positions, the strictness, and platform conventions, and it picks a target. Second, that decision happens at a specific moment in the scroll lifecycle, and it can change while scrolling is still in progress. A user who flings a carousel hard may pass several slides; the browser's chosen target updates as the gesture evolves, and only when scrolling fully ends is the final target locked in. The two snap events map exactly onto those two moments: one reports the target changing during the scroll, and the other reports the target that scrolling finally settled on.
+
+<Callout title="The one-sentence version" tone="green">
+CSS scroll snap events tell JavaScript which element the browser has chosen as the snap target: `scrollsnapchanging` fires during scrolling whenever that choice changes, and `scrollsnapchange` fires once scrolling ends with the final snapped element.
+</Callout>
+
+## The two events: changing versus change
+
+The naming follows a pattern web developers already know from other platform APIs, where a continuous "changing" event pairs with a final "change" event, much like `input` and `change` on form controls. Understanding the distinction is the key to using the API well, because the two events serve genuinely different interface needs.
+
+`scrollsnapchanging` fires while scrolling is in progress, each time the browser's selected snap target changes. Imagine a horizontal carousel with five slides. The user swipes; as the scroll position crosses the point where slide two becomes the intended resting target, the event fires naming slide two. If the fling is strong enough that the browser revises its intention to slide three, the event fires again naming slide three. The event is, in effect, a live feed of the browser's intentions. This is the right hook for anything that should feel responsive during the gesture itself: highlighting the incoming dot before the slide arrives, cross-fading a background color, scaling up the approaching card, or preloading content for the slide the user is heading toward. Because it fires at the moment the target changes rather than on every animation frame, it is far cheaper than a scroll handler, and because it reports the browser's actual choice, it never disagrees with where the scroller will land if the gesture ends immediately.
+
+`scrollsnapchange` fires after scrolling has ended and the snap position has been reached, naming the element that was finally snapped to. It fires once per scroll gesture, at the moment of settlement. This is the right hook for anything that represents committed state: updating the "current slide" variable that other logic depends on, recording analytics, announcing the new slide in a live region, starting a video that should only play when its slide is fully in place, or fetching data for the settled item. If the user scrolls and the scroller returns to the same target it started from, no final change is reported, because nothing changed; the event is about transitions of the snapped element, not about the mere fact that scrolling occurred.
+
+Both events are fired at the scroll container, and both carry the same payload shape. The event object, an instance of `SnapEvent`, exposes two properties: `snapTargetBlock` and `snapTargetInline`. Each holds the element selected as the snap target in that axis, or `null` if there is no snap target in that axis. The split by axis is important. A container that snaps only horizontally will report its target in `snapTargetInline` (in a horizontal writing mode) and `null` in `snapTargetBlock`. A two-dimensional grid scroller that snaps in both axes can report two different elements, one governing each axis, because the element that determines the vertical resting position need not be the element that determines the horizontal one. Developers used to thinking of "the current slide" as a single element should note that the platform's model is per-axis, and design their state accordingly.
+
+```js
+const carousel = document.querySelector('.carousel');
+
+carousel.addEventListener('scrollsnapchanging', (event) => {
+  const incoming = event.snapTargetInline;
+  console.log('Heading toward:', incoming?.dataset.index);
+});
+
+carousel.addEventListener('scrollsnapchange', (event) => {
+  const settled = event.snapTargetInline;
+  console.log('Settled on:', settled?.dataset.index);
+});
+```
+
+## How the browser chooses, and when the events fire
+
+The precise timing of these events follows the scroll lifecycle, and a few scenarios are worth walking through because they explain behaviors that might otherwise seem surprising.
+
+Consider first a simple swipe on a mandatory carousel where each slide fills the snapport. At rest, slide one is snapped. The user drags left; during the drag, once the scroll position passes the halfway region, the browser's intended target becomes slide two, and `scrollsnapchanging` fires. The user releases, momentum carries the scroller, it settles on slide two, and `scrollsnapchange` fires. If instead the user drags a short distance and releases, so the scroller springs back to slide one, `scrollsnapchanging` may have fired if the drag crossed the threshold where slide two briefly became the target, followed by another `scrollsnapchanging` when the target reverted to slide one, but no `scrollsnapchange` fires at the end, because the final snapped element is the same one the gesture started with. Interfaces that update indicators from `scrollsnapchanging` therefore need to tolerate the indicator moving and moving back, which is actually desirable: the indicator should mirror the gesture, including its reversal.
+
+Consider next a programmatic scroll. When code calls `scrollIntoView()` on a slide, or sets the container's `scrollLeft`, or the user clicks an anchor link that scrolls the container, snapping still applies, and the events still fire. This is a significant advantage over hand-rolled detection, which often had to special-case programmatic scrolling or risk feedback loops where updating state triggered a scroll that triggered a state update. With native events, a "next" button can simply scroll the next slide into view and let the resulting `scrollsnapchange` update the indicators, keeping a single source of truth. The same holds for keyboard scrolling, mouse wheel scrolling, and find-in-page jumps: however the scroll position changes, the snap decision and its events follow.
+
+Consider finally the moment the page first loads or the container first becomes a snap container. The browser performs an initial snap to align the starting position, and the snapped element is established without any user gesture. Developers should not rely on receiving an event to learn the initial state; instead, they should initialize their indicators to the first slide, or to whichever slide the markup designates, and let subsequent events maintain synchronization. Similarly, when layout changes move snap positions, for example when images load and slides resize, the browser re-snaps to keep the current target aligned, a behavior sometimes called snap re-targeting or scroll anchoring interaction. The events focus on target changes driven by scrolling; a layout shift that keeps the same target aligned does not represent a new selection, and treating it as one would cause spurious indicator updates.
+
+| Aspect | `scrollsnapchanging` | `scrollsnapchange` |
+| --- | --- | --- |
+| When it fires | During scrolling, each time the selected snap target changes | After scrolling ends and the snap position is reached |
+| Frequency | Potentially several times per gesture | Once per gesture, only if the final target differs |
+| Payload | `snapTargetBlock` and `snapTargetInline` for the intended target | Same properties, for the final settled target |
+| Best for | Live indicators, previews, preloading, gesture-synchronized effects | Committed state, analytics, announcements, starting media |
+| Fires if scroller returns to start | Yes, as the target changes and reverts | No, because the snapped element did not change |
+
+## Building a carousel with synchronized indicators
+
+The canonical use case is a carousel whose dot indicators always reflect the current slide. With snap events, the implementation is short enough to fit in a few dozen lines, and, more importantly, it is correct by construction: the indicator is driven by the browser's own decision, so it cannot drift from reality the way offset arithmetic can when slides have gaps, margins, variable widths, or `scroll-padding`.
+
+```html
+<div class="carousel" id="carousel">
+  <section class="slide" data-index="0">…</section>
+  <section class="slide" data-index="1">…</section>
+  <section class="slide" data-index="2">…</section>
+  <section class="slide" data-index="3">…</section>
+</div>
+<div class="dots" id="dots">
+  <button aria-label="Go to slide 1"></button>
+  <button aria-label="Go to slide 2"></button>
+  <button aria-label="Go to slide 3"></button>
+  <button aria-label="Go to slide 4"></button>
+</div>
+```
+
+```js
+const carousel = document.getElementById('carousel');
+const slides = [...carousel.children];
+const dots = [...document.getElementById('dots').children];
+
+function setActive(slide) {
+  const index = slides.indexOf(slide);
+  if (index === -1) return;
+  dots.forEach((dot, i) => {
+    dot.classList.toggle('active', i === index);
+    dot.setAttribute('aria-current', i === index ? 'true' : 'false');
+  });
+}
+
+carousel.addEventListener('scrollsnapchanging', (event) => {
+  if (event.snapTargetInline) setActive(event.snapTargetInline);
+});
+
+dots.forEach((dot, i) => {
+  dot.addEventListener('click', () => {
+    slides[i].scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+  });
+});
+
+setActive(slides[0]);
+```
+
+Notice how little geometry appears in this code. There is no division of `scrollLeft` by slide width, no rounding, no handling of gaps or padding, no threshold tuning. The dots update from `scrollsnapchanging`, so they respond the moment the browser commits to a new target during the swipe, which feels instantaneous. Clicking a dot scrolls programmatically, and the resulting snap events update the dots through the same path, so there is no separate bookkeeping for button-driven navigation. If the design instead wants the dots to change only after the slide fully settles, swapping the listener to `scrollsnapchange` is a one-word change with a noticeably different feel: calmer, but slightly lagging behind the gesture. Many polished carousels use both, styling the incoming dot during the gesture and committing `aria-current` only on settlement, so that assistive technology is not spammed with intermediate states.
+
+The same pattern generalizes beyond dots. A counter reading "2 / 4" is the same `setActive` function writing text. A thumbnail strip can scroll the active thumbnail into view when the main carousel settles. A progress bar can set its width from the settled index. A caption region below the carousel can swap its text to describe the current slide. In each case the event supplies the element, and the element's identity, whether read from a `data-index`, its position among siblings, or a `WeakMap` from element to metadata, drives the interface. Because the payload is the element itself rather than an index, the code stays robust when slides are added, removed, or reordered dynamically.
+
+## Beyond carousels: interfaces that snap events unlock
+
+Carousels are the obvious application, but the deeper value of snap events is that they make native scrolling observable everywhere snapping is used, and snapping is used in far more places than carousels.
+
+Full-screen section scrollers, the kind used on product pages where each screenful is a chapter, can update a side navigation, a chapter title, or a background theme as each section becomes the target. Using `scrollsnapchanging` lets the theme begin transitioning while the section is still arriving, which produces the fluid, choreographed feel that previously required a scroll-jacking library. Because the scrolling itself remains native, the page keeps its scrollbar, its keyboard behavior, its find-in-page, and its performance, none of which scroll-jacking preserves.
+
+Horizontal card rails in commerce and media interfaces can lazy-load or hydrate cards as they become targets, preload the next card's image when `scrollsnapchanging` announces the direction of travel, and record which cards were actually settled upon rather than merely passed over. That last distinction matters for analytics quality: a fast fling past ten cards does not mean the user saw ten cards, but the settled target is a card the user genuinely landed on. Snap events give analytics a notion of "viewed" that matches user experience far better than intersection ratios.
+
+Paged reading interfaces, calendars that snap by week or month, timeline scrubbers, and image galleries with filmstrips all share the same structure: a scrollable region, discrete resting positions, and surrounding chrome that must reflect the current position. In each case, snap events replace a bespoke detection algorithm with a platform guarantee. There is also an accessibility dividend. When the settled slide changes, the page can update a polite live region announcing "Slide 3 of 8: title," giving screen reader users the same orientation that sighted users get from the dots. Doing this from `scrollsnapchange` rather than from scroll handlers ensures announcements happen once per settled position, not continuously during motion.
+
+<Callout title="Design rule of thumb" tone="blue">
+Use `scrollsnapchanging` for anything visual that should track the gesture, and `scrollsnapchange` for anything that represents committed state, triggers work, or speaks to the user. If an update would be wrong or noisy when the gesture reverses, it belongs on the final event.
+</Callout>
+
+## The old ways, and why they were fragile
+
+Appreciating the new events requires remembering what they replace, because the fallback techniques are still needed in browsers without support, and because their failure modes explain many carousel bugs seen in production.
+
+The scroll-handler approach listens for `scroll` events and computes the nearest snap position from the current offset. In the simplest carousel, where every slide is exactly the container's width and there are no gaps, the computation is `Math.round(scrollLeft / containerWidth)`. Reality intrudes quickly: gaps between slides, `scroll-padding`, partial-width slides that peek at the next card, variable-width slides, borders, and right-to-left layouts where `scrollLeft` behaves differently across engines all break the simple formula. The handler also fires continuously during scrolling, so it must be throttled or run inside `requestAnimationFrame`, and even then it answers a subtly wrong question. It reports which slide is nearest the snapport right now, not which slide the browser will settle on, so during a fast fling the indicator races through every intermediate slide, and during a slow drag it flips at the geometric halfway point, which may not match the browser's target selection when `proximity` snapping or `scroll-snap-stop` is involved.
+
+The `IntersectionObserver` approach watches each slide and treats the one with the highest intersection ratio, or the one crossing a threshold such as 50 percent visibility, as current. This is cleaner than scroll math and works well for full-width slides, but it still approximates. With peek-style slides, two slides are substantially visible at once and the "current" one is ambiguous. With slides wider than the container, no slide ever reaches a high ratio. Thresholds interact with root margins in ways that need retuning whenever the design changes, and the observer reports visibility, not snapping, so a slide can be reported current even though the scroller will settle elsewhere. Both techniques share a fundamental flaw: they reconstruct, imperfectly and at some runtime cost, a decision the browser has already made perfectly and for free. Snap events simply expose that decision.
+
+There is a third historical approach worth mentioning because it remains relevant for highly custom interfaces: abandoning native scrolling entirely and implementing a transform-based carousel in JavaScript, where the track is translated with CSS transforms and gestures are interpreted manually. This gives total control, including over change notification, but at a steep price: the developer reimplements momentum, overscroll, keyboard support, accessibility semantics, and performance characteristics that native scrolling provides, and usually does so worse. The existence of snap events removes the most common justification for that trade, which was never the motion itself but the need to know where the motion ended.
+
+## Browser support and graceful fallback
+
+Scroll snap itself is supported across all modern browsers, but the snap events are newer. They shipped first in Chromium-based browsers, and support in other engines has been arriving on its own schedule, so at any given moment a production site must assume that some visitors' browsers fire the events and others do not. The good news is that this is an ideal progressive enhancement scenario: the snapping behavior works everywhere, and only the synchronization of surrounding chrome depends on the events. A carousel without snap events still scrolls and snaps beautifully; its dots simply need a fallback mechanism to stay in sync.
+
+Feature detection is straightforward. The `SnapEvent` constructor's presence on `window`, or checking whether the `onscrollsnapchange` property exists on an element, indicates support. The robust pattern is to register the snap event listeners unconditionally, since adding a listener for an event that never fires is harmless, and additionally install a fallback that activates only when support is absent.
+
+```js
+const supportsSnapEvents = 'onscrollsnapchange' in document.createElement('div');
+
+if (supportsSnapEvents) {
+  carousel.addEventListener('scrollsnapchanging', (event) => {
+    if (event.snapTargetInline) setActive(event.snapTargetInline);
+  });
+} else {
+  // Fallback: derive the current slide from scroll position,
+  // throttled to animation frames, and settle on scrollend.
+  let ticking = false;
+  carousel.addEventListener('scroll', () => {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(() => {
+      ticking = false;
+      const index = Math.round(carousel.scrollLeft / carousel.clientWidth);
+      const slide = slides[Math.min(Math.max(index, 0), slides.length - 1)];
+      if (slide) setActive(slide);
+    });
+  }, { passive: true });
+}
+```
+
+A more capable fallback uses `IntersectionObserver` with the carousel as root and a threshold tuned to the slide geometry, which handles gaps and padding better than offset division. Which fallback to choose depends on the layout: full-width slides suit either, peek layouts suit the observer with careful root margins, and variable-width slides suit a nearest-center computation over slide offsets. The important architectural point is that the fallback writes to the same `setActive` function as the native path, so the rest of the interface never knows which mechanism is driving it. When support eventually becomes universal, the fallback branch can be deleted without touching anything else.
+
+It is also worth pairing snap events with the `scrollend` event, which fires when scrolling finishes, in browsers that support it. `scrollend` and `scrollsnapchange` are complementary: `scrollend` tells you motion stopped, whatever the reason and whether or not snapping occurred, while `scrollsnapchange` tells you the snapped element changed. A non-snapping scroller that needs a settlement hook wants `scrollend`; a snapping scroller that needs the current item wants `scrollsnapchange`. Code that needs both, for example to re-enable buttons after any scroll and update indicators after snap changes, can listen to both without conflict.
+
+## Details that matter in production
+
+Several subtleties separate a demo from a production implementation, and most of them come from remembering that the API is per-axis, element-based, and tied to the browser's target selection rather than to visibility.
+
+First, handle `null` targets. A container that snaps only on one axis reports `null` on the other, and a container whose children have `scroll-snap-align: none` in some region may report no target at all for a given axis. Code that assumes `snapTargetInline` is always an element will throw in exactly the edge cases that testing rarely covers, such as a vertical page scroller with horizontal snap rails nested inside it, where events from the inner container must be distinguished from events on the outer one. Relatedly, snap events do not bubble in a way that lets a single document-level listener casually collect them from every scroller; attach listeners to the specific container whose state you are synchronizing, and if you build a reusable component, encapsulate the listener inside it.
+
+Second, respect writing modes and direction. The properties are named for logical axes, block and inline, not physical ones. In a horizontal writing mode, inline is horizontal; in a vertical writing mode, inline is vertical. In right-to-left layouts, the inline axis runs right to left, and the first slide is at the right. Code that reads `snapTargetInline` and maps it to an index through sibling order is direction-agnostic and therefore correct in all these cases, whereas code that also does its own offset math for comparison will eventually contradict the event in some locale. Trust the element; derive everything else from identity.
+
+Third, think about what happens when slides are added or removed while one is snapped. If the snapped element is removed from the DOM, the browser must select a new target and re-snap, and the interface state should follow. Defensive code re-derives the slide list inside the handler rather than caching it forever, or observes mutations and re-syncs. Similarly, if the carousel is inside a tab panel or dialog that is hidden and shown, scroll positions may be reset or restored by the browser, and the indicator should be re-initialized when the component becomes visible rather than assumed to have persisted.
+
+Fourth, mind performance in the changing handler. `scrollsnapchanging` fires far less often than `scroll`, but it still fires during a gesture, so the handler should do minimal work: toggle classes, set text, perhaps kick off a preload. Expensive layout reads inside the handler, such as measuring every slide, can cause jank at the exact moment the user is interacting. Cache element references, avoid forcing synchronous layout, and defer heavy work to `scrollsnapchange` or to idle time.
+
+Fifth, coordinate with reduced-motion preferences. Users who prefer reduced motion should not be subjected to smooth-scroll animations when clicking dots or next buttons, and some designs disable mandatory snapping or `scroll-snap-stop: always` under that preference to make scrolling feel less forced. The events themselves are motion-neutral, but the interface built on them should honor the preference in its programmatic scrolling: check `matchMedia('(prefers-reduced-motion: reduce)')` and use instant scrolling when it matches.
+
+## A two-axis example: snapping in a grid
+
+Most discussions of snap events use a one-dimensional carousel, but the per-axis payload exists because two-dimensional snapping is real: a map-like grid of panels, a spreadsheet-like region, a photo wall that pages in both directions, or a calendar that snaps by day horizontally and by week vertically. In such a container, `scroll-snap-type: both mandatory` and children with `scroll-snap-align: start start` create a grid of resting positions, and each event reports the element governing the block axis and the element governing the inline axis, which may be the same element or two different ones depending on the layout.
+
+```css
+.grid-scroller {
+  overflow: auto;
+  scroll-snap-type: both mandatory;
+  height: 80vh;
+}
+
+.grid-scroller > .panel {
+  scroll-snap-align: start start;
+  width: 100%;
+  height: 100%;
+}
+```
+
+```js
+grid.addEventListener('scrollsnapchange', (event) => {
+  const rowAnchor = event.snapTargetBlock;
+  const colAnchor = event.snapTargetInline;
+  updateCoordinates(rowAnchor?.dataset.row, colAnchor?.dataset.col);
+});
+```
+
+The design lesson is to model state as the platform does. If your interface has a notion of current row and current column, store them separately from the two payload properties. If it has a notion of a single current panel, derive it only when both axes agree on the same element, and decide what to show during diagonal scrolls when they temporarily disagree. Forcing two-axis reality into a one-variable model is the source of many flickering-indicator bugs; the event payload is telling you the truth about the geometry, and the interface should be shaped to receive it.
+
+## Testing and debugging snap behavior
+
+Because snapping involves gesture physics, it is tempting to test only by hand on a phone, but snap events make the behavior far more testable than it used to be. In a browser console, attaching logging listeners to a container immediately reveals the target selection sequence for any gesture, programmatic scroll, or keyboard interaction, which settles arguments about whether the browser or the page code chose a particular resting position. When an indicator is wrong, the log distinguishes the two possible causes instantly: either the event named an unexpected element, which is a layout or snap-configuration issue, or the event named the right element and the handler mishandled it, which is ordinary application logic.
+
+Automated tests can drive the container with programmatic scrolls and await the resulting `scrollsnapchange` as the signal that scrolling has settled, instead of sleeping for arbitrary durations or polling scroll offsets. This is both faster and less flaky: the test clicks the next button, waits for the event naming the expected slide, and asserts on the indicator state. Where the test browser lacks snap event support, the same test can wait for `scrollend` or for the fallback indicator update, which is one more reason to funnel every mechanism through a single state-setting function that tests can observe. Visual regression tests benefit too, because snapping to a named element is a deterministic resting state, whereas a raw scroll offset captured mid-momentum is not.
+
+## Frequently asked questions
+
+### What is the difference between scrollsnapchanging and scrollsnapchange?
+
+`scrollsnapchanging` fires during scrolling, every time the browser's selected snap target changes, so it can fire several times in one gesture and also fires when the target reverts. `scrollsnapchange` fires once after scrolling ends, naming the element that was finally snapped to, and only if that element differs from the one snapped before the gesture. Use the first for gesture-synchronized visuals and the second for committed state.
+
+### How do I know which slide is currently snapped?
+
+Listen for the events on the scroll container and read `event.snapTargetInline` for a horizontal carousel in a horizontal writing mode, or `event.snapTargetBlock` for a vertical one. The property holds the actual element the browser selected, or `null` if there is no snap target in that axis. Map the element to an index through its position among its siblings or a data attribute, and initialize your indicators to the first slide on load rather than waiting for an initial event.
+
+### Do snap events fire for programmatic scrolling and keyboard scrolling?
+
+Yes. The events report the browser's snap target selection however the scroll position changed: touch gestures, mouse wheel, keyboard, anchor navigation, `scrollIntoView()`, or direct assignment to scroll offsets. This lets navigation buttons simply scroll the desired slide into view and rely on the resulting event to update indicators, keeping one source of truth.
+
+### What should I do in browsers that do not support snap events?
+
+Keep the snapping CSS, which works broadly, and add a fallback that derives the current slide from scroll position or an `IntersectionObserver`, writing to the same state function the native events use. Feature-detect with `'onscrollsnapchange' in document.createElement('div')` or by checking for `window.SnapEvent`, and only install the fallback when support is missing. The interface degrades to approximate synchronization rather than breaking.
+
+### Why does my handler sometimes receive a null snap target?
+
+The payload is per-axis. A container that snaps only horizontally reports its target in the inline axis and `null` in the block axis, and regions whose children do not declare snap alignment can produce no target at all. Always guard against `null` before using the element, and read the axis that matches your container's `scroll-snap-type` and writing mode.
+
+### Can I use snap events instead of IntersectionObserver for scroll-spy navigation?
+
+For containers with mandatory snapping, yes, and the result is more accurate because it reflects the browser's chosen resting target rather than visibility ratios. For ordinary long-form pages without snapping, or with proximity snapping where scrolling often ends between targets, an `IntersectionObserver` remains the right tool, and the two can be combined so snap events handle committed positions while the observer handles in-between states.
+
+## Conclusion
+
+CSS scroll snap events complete a feature that was powerful but mute. Snapping always knew where scrolling would rest; now it can say so, continuously through `scrollsnapchanging` as the target evolves during a gesture, and definitively through `scrollsnapchange` when scrolling settles. The payload's per-axis element references replace fragile offset arithmetic and threshold tuning with the browser's own decision, which makes indicators, counters, captions, analytics, and announcements correct by construction across gaps, padding, variable slide sizes, right-to-left layouts, and programmatic navigation alike. The responsible way to adopt the events is as progressive enhancement: native listeners where supported, a well-factored fallback where not, visual updates on the changing event, committed state on the final event, and respect for reduced-motion preferences throughout. Interfaces that once needed scroll-jacking libraries just to know their own position can now scroll natively, performantly, and accessibly, while staying perfectly in sync with themselves. That philosophy, letting the platform do what it already does best and building clean, observable interfaces on top, is the same one Ayman AL Aziz applies at MeridianParagon, where free browser-based tools handle the mechanical parts of front-end work so developers can spend their attention on the experience itself.
+
+## Free tools to try
+
+These free tools pair nicely with building and polishing scroll-driven interfaces:
+
+- [CSS Grid Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — generate grid and flexbox layouts visually and copy the CSS.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — design layered box shadows with a live preview.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — create smooth CSS gradients for cards, rails, and section backgrounds.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — compress your markup for faster page loads.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — shrink stylesheets by removing whitespace and redundancy.

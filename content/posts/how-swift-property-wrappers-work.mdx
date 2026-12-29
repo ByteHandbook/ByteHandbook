@@ -1,0 +1,295 @@
+import { Callout } from '@/components/Callout';
+
+## One annotation that replaces a page of boilerplate
+
+Every Swift codebase eventually grows the same small, tedious patterns around its stored properties. A value must be clamped to a valid range every time it is assigned. A setting must be read from and written to `UserDefaults` under a particular key. A view's state must survive SwiftUI's habit of recreating view structs constantly, and changing it must trigger a re-render. A published value must notify subscribers whenever it changes. Written by hand, each of these behaviors means a private backing store, a computed property with a getter and setter, initialization logic, and a fresh opportunity to make a subtle mistake — repeated at every declaration site, in slightly different forms, across the whole project.
+
+Property wrappers, introduced in Swift 5.1 alongside SwiftUI in 2019 through proposal SE-0258, exist to factor exactly that boilerplate into a reusable type. You write the access logic once, in a struct or class marked with the `@propertyWrapper` attribute, and then apply it at any declaration with a single annotation such as `@State`, `@Published`, `@AppStorage`, or one of your own design like `@Clamped`. The compiler rewrites the declaration behind the scenes: your property becomes a computed property that forwards to the wrapper's storage, and the wrapper itself lives in a hidden backing property. What looks like a simple variable at the call site is really a small, well-defined machine for controlling how a value is stored, transformed, observed, and projected.
+
+This article explains how Swift property wrappers actually work, from the compiler's desugaring to the design decisions that matter in practice. We will dissect the anatomy of a wrapper, examine `wrappedValue` and `projectedValue`, walk through the initializer forms the compiler synthesizes calls for, and look at how the wrappers you already use every day — `@State`, `@Binding`, `@Published`, `@AppStorage`, `@Environment` — are built on the same mechanism. Then we will design several custom wrappers of increasing sophistication, discuss composition and its limits, and finish with the sharp edges: where wrappers cannot be used, how they interact with initialization and protocols, and when a plain computed property or a dedicated type is the better tool.
+
+![Editorial illustration of a glowing Swift code block wrapped in concentric translucent glass layers representing property wrappers, each layer transforming a data orb as it passes through](/images/how-swift-property-wrappers-work.jpg)
+
+## The problem wrappers solve
+
+Consider a settings screen with a dozen preferences. Without wrappers, each preference tends to become a computed property backed by `UserDefaults`:
+
+```swift
+struct Settings {
+    var isDarkModeEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "isDarkModeEnabled") }
+        set { UserDefaults.standard.set(newValue, forKey: "isDarkModeEnabled") }
+    }
+    var username: String {
+        get { UserDefaults.standard.string(forKey: "username") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "username") }
+    }
+    // ... and so on, one pair of accessors per preference
+}
+```
+
+Nothing here is difficult, but everything here is repetitive, and repetition is where inconsistency breeds: one property forgets its default, another uses a mistyped key, a third reads from a different suite. The same shape appears for clamping, for lazy initialization, for thread-safe access, for change notification, and for validation. Before property wrappers, Swift developers attacked this with code generation, with base classes, or simply by accepting the duplication. Objective-C veterans will recognize the pattern from key-value observing and associated objects; Java and Kotlin developers will recognize delegates. Property wrappers are Swift's answer, designed to be type-safe, composable in a limited way, and — crucially — understandable as a pure desugaring into ordinary Swift code. There is no runtime magic and no reflection. Everything a wrapper does could be written by hand; the wrapper just lets you write it once.
+
+That last point is the key to understanding the feature. A property wrapper is not a new kind of storage the runtime manages specially. It is a compile-time transformation with a small, precise contract. Once you can predict the code the compiler generates, every behavior — initialization order, access control, the mysterious underscore-prefixed backing property, the dollar-sign projection — stops being mysterious.
+
+<Callout title="The one-sentence version" tone="green">
+A property wrapper is a type marked `@propertyWrapper` whose `wrappedValue` property becomes the access path for any declaration annotated with it; the compiler stores an instance of the wrapper in a hidden backing property and rewrites reads and writes of your property into reads and writes of that instance's `wrappedValue`.
+</Callout>
+
+## Anatomy of a wrapper
+
+The smallest useful wrapper is a clamping wrapper that keeps a number inside a range:
+
+```swift
+@propertyWrapper
+struct Clamped<Value: Comparable> {
+    private var value: Value
+    private let range: ClosedRange<Value>
+
+    init(wrappedValue: Value, _ range: ClosedRange<Value>) {
+        self.range = range
+        self.value = min(max(wrappedValue, range.lowerBound), range.upperBound)
+    }
+
+    var wrappedValue: Value {
+        get { value }
+        set { value = min(max(newValue, range.lowerBound), range.upperBound) }
+    }
+}
+```
+
+Three ingredients are mandatory or conventional. First, the `@propertyWrapper` attribute on a struct, class, or enum. Second, a property named `wrappedValue` — this is the contract the compiler looks for; its type becomes the type of every property the wrapper is applied to, and it may be a stored property, a computed property, or even a property with `mutating` accessors in a struct wrapper. Third, typically, an initializer whose first parameter is labeled `wrappedValue`, which is how the compiler passes the initial value from the declaration site. Additional initializer parameters become the arguments you supply in the annotation, as in `@Clamped(0...100) var score: Int = 50`.
+
+Using it is deliberately unremarkable:
+
+```swift
+struct Player {
+    @Clamped(0...100) var health: Int = 100
+    @Clamped(0...10) var lives: Int = 3
+}
+
+var player = Player()
+player.health = 140   // stores 100
+player.health = -20   // stores 0
+player.lives += 1     // read, add, write back through the clamp
+```
+
+Notice that `health` behaves exactly like an `Int` everywhere it is used. There is no special syntax for reading or writing, no function call, no unwrapping. That transparency is the design goal: the wrapper changes the semantics of storage without changing the ergonomics of use. It is also, as we will see, the source of the feature's main risk — behavior that is invisible at the call site can surprise readers who do not know what a given wrapper does.
+
+## What the compiler actually generates
+
+The desugaring is worth writing out in full, because almost every question about wrappers reduces to it. The declaration
+
+```swift
+struct Player {
+    @Clamped(0...100) var health: Int = 100
+}
+```
+
+is transformed, conceptually, into:
+
+```swift
+struct Player {
+    private var _health: Clamped<Int> = Clamped(wrappedValue: 100, 0...100)
+
+    var health: Int {
+        get { _health.wrappedValue }
+        set { _health.wrappedValue = newValue }
+    }
+}
+```
+
+The backing property is named with a leading underscore, `_health`, and its type is the wrapper type. The visible property, `health`, is a computed property forwarding to `_health.wrappedValue`. The initial value `100` and the annotation arguments `0...100` are combined into the wrapper's initializer call. If `wrappedValue` has a `mutating` setter in a struct wrapper, the generated setter is `mutating` too, which is why assigning to a wrapped property of a struct requires the struct instance itself to be a `var` — exactly as if you had written the forwarding code by hand.
+
+Two consequences follow immediately. First, the wrapper instance is real storage inside your type. A struct with three wrapped properties contains three wrapper instances, and copying the struct copies the wrappers according to their own value or reference semantics. A struct wrapper is copied; a class wrapper is shared. This is why `@State` is a struct that internally holds a reference to SwiftUI-managed storage — the wrapper is copied freely as views are recreated, but the storage it points to persists. Second, access control follows the generated code. The backing property inherits the access level of the wrapped property in a specific way: if you declare `private var health`, the backing store is private as well, and the common idiom of reaching the wrapper itself through `_health` only works within the access scope where that backing property is visible.
+
+That underscore access is not an implementation detail you are forbidden from touching; it is part of the feature. Within the containing type, `_health` gives you the wrapper instance itself, which is how you call methods on the wrapper or read its extra state. SwiftUI developers use this constantly, whether they realize it or not: initializing a `@State` property inside a view's initializer is done by assigning to `_count = State(initialValue: ...)`, precisely because `count` itself is the computed forwarding property and cannot be assigned before the view is fully initialized.
+
+## projectedValue: the dollar-sign second channel
+
+Many wrappers need to expose something beyond the wrapped value: a binding, a publisher, a way to reset, a validation state. The mechanism is `projectedValue`. If a wrapper defines a property with that name, the compiler synthesizes a second computed property whose name is the original prefixed with a dollar sign. For `@State var count: Int`, `$count` is a `Binding<Int>`. For `@Published var name: String`, `$name` is a publisher that emits every new value. For a custom wrapper, the projection can be anything at all:
+
+```swift
+@propertyWrapper
+struct Validated<Value> {
+    private var value: Value
+    private let isValid: (Value) -> Bool
+    private(set) var lastRejected: Value?
+
+    init(wrappedValue: Value, _ isValid: @escaping (Value) -> Bool) {
+        self.value = wrappedValue
+        self.isValid = isValid
+    }
+
+    var wrappedValue: Value {
+        get { value }
+        set {
+            if isValid(newValue) { value = newValue }
+            else { lastRejected = newValue }
+        }
+    }
+
+    var projectedValue: Validated<Value> { self }
+}
+```
+
+Projecting `self` is a common pattern when the wrapper carries extra state worth inspecting, since `$email.lastRejected` then reads naturally. Other wrappers project a purpose-built type: a binding-like handle, a publisher, an observable object. The projection is read-only from the compiler's perspective — `$count` is a getter that forwards to `_count.projectedValue` — although the projected type itself may be a reference type or a struct with mutating methods reached through a reference. Understanding the projection explains a great deal of SwiftUI's API surface. `@State` wraps a value and projects a `Binding` so child views can mutate the parent's state. `@Published` wraps a value and projects a `Published.Publisher` so subscribers can observe changes. `@Environment` wraps a value read from the environment and projects the wrapper itself in some configurations. In each case there are two channels: the value channel, used by ordinary code, and the projection channel, used by the framework or by code that needs the wrapper's extra capability.
+
+<Callout title="Two channels, one declaration" tone="blue">
+Every wrapped property potentially exposes three names: `count` for the value, `$count` for the projection, and `_count` for the wrapper instance itself. Most code should use the first; framework integration uses the second; initialization and advanced access use the third.
+</Callout>
+
+## Initialization: the four forms
+
+Initialization is where wrappers meet the most compiler machinery, because the compiler must decide how to construct the wrapper instance from whatever you wrote at the declaration site. There are four cases, and a well-designed wrapper provides initializers for the ones it wants to support.
+
+First, an initial value with no arguments: `@Logged var name: String = "Ada"` calls `Logged(wrappedValue: "Ada")`. Second, arguments with no initial value: `@UserDefault("username") var username: String` — here there is no `wrappedValue` to pass, so the compiler calls an initializer matching just the arguments, such as `init(_ key: String)`, and the wrapper must supply its own default or read from storage. Third, both: `@Clamped(0...100) var health: Int = 100` calls `Clamped(wrappedValue: 100, 0...100)`, with the wrapped value first regardless of how the annotation reads. Fourth, neither: `@Logged var name: String` calls `Logged()` if such an initializer exists, or leaves the backing property to be initialized in the containing type's initializer.
+
+That fourth path matters for memberwise initialization. When a struct has wrapped properties without defaults, Swift's synthesized memberwise initializer takes parameters of the wrapped type and constructs the wrappers for you — `Player(health: 80)` works even though the stored property is really `_health: Clamped<Int>`. But there is a catch that bites people: if the wrapper's initializer requires extra arguments, as `Clamped` requires a range, the memberwise initializer cannot invent them, and you must provide defaults at the declaration site or write your own initializer that assigns the backing properties directly. This is also why SwiftUI views so often assign `_state` in custom initializers: it is the only way to seed the wrapper with a value computed from the view's own initializer parameters.
+
+A related subtlety is that the initial value expression is evaluated as part of constructing the wrapper, in the context where stored property initializers normally run. It cannot reference `self` or other properties of the containing instance. Wrappers that need context — a database handle, a defaults suite chosen at runtime, a parent object — must receive it as an annotation argument (which is limited to expressions that do not capture `self`) or be configured after initialization. This constraint shapes real wrapper design: `@AppStorage` takes a key string and an optional store, both expressible at the declaration site, and anything more dynamic is handled by a different mechanism entirely.
+
+## The wrappers you already use
+
+SwiftUI and Combine made property wrappers famous, and examining them shows the range of what the mechanism can express. `@State` is a struct wrapper whose `wrappedValue` getter and setter talk to storage owned by SwiftUI's view graph; the wrapper itself is nearly stateless, which is why copying views is cheap and why state survives view recreation. Its projection, `Binding`, is a pair of getter and setter closures packaged as a value. `@Binding` is the mirror image: it wraps no storage of its own, forwarding reads and writes to a source of truth elsewhere, and projects another `Binding` so bindings can be passed down a view hierarchy. `@StateObject` and `@ObservedObject` wrap reference types and tie their lifetime and change notification into the view update cycle; the difference between them is entirely in who owns the object, a distinction expressed through wrapper initialization and storage semantics. `@Environment` reads a value from the view's environment by key path or type, and its setter, where it exists, writes back. `@AppStorage` and `@SceneStorage` persist values to `UserDefaults` and scene state respectively, and invalidate the view when the stored value changes — including changes made outside the view.
+
+Combine's `@Published` is a class-based design in effect: the wrapper holds the value plus a subject, the setter emits the new value to subscribers before the change lands (which is why `objectWillChange` semantics work the way they do in `ObservableObject`), and the projection is the publisher. `@Published` also illustrates a wrapper restriction: it only works as a property of a class conforming to `ObservableObject` in its intended use, and using it elsewhere compiles but does nothing useful, because the notification plumbing is connected by the framework, not by the wrapper alone.
+
+The lesson across all of these is that wrappers are a delivery mechanism, not a capability in themselves. The capability — persistence, observation, environment lookup — lives in the wrapper type and the framework behind it. The wrapper syntax merely makes applying that capability a one-word annotation with value-like ergonomics.
+
+| Wrapper | Wrapped value | Projection (`$`) | Storage owner |
+| --- | --- | --- | --- |
+| `@State` | The state value | `Binding` | SwiftUI view graph |
+| `@Binding` | The bound value | `Binding` | Somewhere else (source of truth) |
+| `@Published` | The value | Publisher | The containing object |
+| `@AppStorage` | The persisted value | `Binding` | `UserDefaults` |
+| `@Environment` | Environment value | The wrapper / binding | SwiftUI environment |
+| `@Clamped` (custom) | The clamped value | None, unless defined | The wrapper instance |
+
+
+## Designing custom wrappers that earn their keep
+
+Custom wrappers shine when a storage policy repeats across many declarations. Three examples cover most of the design space. The first is persistence, the classic `UserDefaults` wrapper:
+
+```swift
+@propertyWrapper
+struct UserDefault<Value> {
+    let key: String
+    let defaultValue: Value
+    var store: UserDefaults = .standard
+
+    init(_ key: String, defaultValue: Value) {
+        self.key = key
+        self.defaultValue = defaultValue
+    }
+
+    var wrappedValue: Value {
+        get { store.object(forKey: key) as? Value ?? defaultValue }
+        set { store.set(newValue, forKey: key) }
+    }
+}
+
+struct Preferences {
+    @UserDefault("username", defaultValue: "") var username: String
+    @UserDefault("launchCount", defaultValue: 0) var launchCount: Int
+}
+```
+
+Note the initializer shape: no `wrappedValue` parameter, because the value comes from the store, and the declaration supplies the key and default as annotation arguments. A production version would constrain `Value` to types `UserDefaults` supports, or add `Codable` support by encoding to `Data`, and would think carefully about optionals — a wrapper whose `wrappedValue` is `Value?` can delete the key when set to `nil`, which is usually the behavior you want.
+
+The second pattern is transformation and validation: clamping, trimming whitespace, normalizing case, rejecting invalid values, or rounding. These wrappers hold the value themselves and enforce an invariant in the setter, and they are at their best when the invariant is truly universal — every assignment, from any code path, must respect it. The moment some callers legitimately need to bypass the rule, the wrapper becomes an obstacle and the invariant belongs in a dedicated type instead. A `Percentage` struct with a failable initializer, for example, communicates its invariant in the type system, travels through function signatures, and cannot be silently unwrapped into a raw `Double` the way a clamped property can. Wrappers enforce policy at a declaration; types enforce policy everywhere. Choosing between them is a real design decision, not a matter of taste.
+
+The third pattern is access mediation: thread safety, lazy creation, caching, and change logging. A synchronized wrapper, for instance, guards its value with a lock:
+
+```swift
+@propertyWrapper
+final class Synchronized<Value> {
+    private var value: Value
+    private let lock = NSLock()
+
+    init(wrappedValue: Value) { self.value = wrappedValue }
+
+    var wrappedValue: Value {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); defer { lock.unlock() }; value = newValue }
+    }
+}
+```
+
+Making this a class wrapper is deliberate: copies of the containing struct then share the same synchronized storage, which is usually the point. But the example also exposes a classic trap. `counter += 1` on a synchronized property is a separate get and set, each individually locked, with a race in between. The wrapper guarantees atomic reads and writes, not atomic read-modify-write, and no annotation can change that. Honest wrapper design documents exactly which guarantee is provided, and sophisticated designs project a handle — through `projectedValue` — that offers a proper `withLock` or `mutate` operation for compound updates. The same honesty applies to logging wrappers, which observe assignments but not mutations of a reference type stored inside, and to lazy wrappers, which must decide what happens on concurrent first access.
+
+## Composition, and where it stops
+
+Wrappers can be stacked: `@Clamped(0...100) @Logged var score: Int = 0` applies both, with the compiler nesting them so that one wrapper's `wrappedValue` is itself a wrapped property of the other type. In practice, composition is the least-used corner of the feature. The nesting order is easy to get backwards, the initializer argument plumbing becomes confusing — which wrapper receives the initial value, and how are the other's arguments supplied — and debugging through two layers of forwarding accessors is unpleasant. The Swift evolution discussion explicitly left composition simple rather than building a rich algebra, and most production codebases either avoid stacking or use it only in narrow, well-tested combinations. When two policies must combine, writing one wrapper that implements both, or a wrapper whose storage is another wrapper type used explicitly, tends to age better than stacked annotations.
+
+There are also hard limits on where wrappers may appear. A wrapper can only be applied to a stored property in a struct, class, or enum — not to a computed property, not to a local variable in the general case (local wrapper support arrived in a limited form and remains restricted), not to a global in some contexts, and not to a property that is required to satisfy a protocol requirement in the way you might hope: a wrapped property can satisfy a protocol requirement if the wrapped type matches, since the visible property is just a computed property of that type, but the protocol cannot demand a wrapper, and witnesses through wrappers have historically had sharp edges with `mutating` requirements and access levels. Wrappers cannot be applied to `lazy` or `weak` properties, because those are themselves storage policies and the compiler does not combine them. And a wrapper's `wrappedValue` setter being `mutating` propagates: in a class that is fine, but in a struct it means the containing instance must be mutable to assign, which surprises developers who expected reference-like behavior from something that looks like a plain variable.
+
+## Wrappers, value semantics, and identity
+
+Because the wrapper instance is stored inside the containing value, wrappers participate fully in Swift's value semantics, for better and worse. A struct wrapper is copied on assignment, so two copies of a settings struct with a `@Clamped` property evolve independently — exactly right. A class wrapper is shared, so two copies of a struct with a `@Synchronized` property share storage — sometimes exactly right, sometimes a baffling source of spooky action at a distance. Neither behavior is a bug; both are the desugaring doing precisely what hand-written code would do. The design question is whether the wrapper's semantics match the mental model its name suggests. `@State` feels like it belongs to the view, yet the storage belongs to SwiftUI and outlives any particular view struct. `@AppStorage` feels like a local variable, yet every instance with the same key reads and writes the same global store. Good wrapper names and documentation make the sharing model explicit, because the syntax deliberately hides it.
+
+Equatable, Hashable, and Codable synthesis interact with wrappers in ways worth knowing. Synthesized conformances operate on the stored properties, which means the backing wrapper instances — so the wrapper type itself must conform for synthesis to work, and what gets encoded is the wrapper's representation, not the wrapped value. A `@UserDefault` property inside a `Codable` struct will try to encode the key, the default, and the store, which is almost never intended. The usual remedies are to implement the conformance manually using the wrapped values, to exclude the property with custom coding keys, or to keep wrapped properties out of model types that rely on synthesis. Similarly, `Mirror`-based reflection sees the backing properties with their underscore names, which affects debugging output and any library that walks stored properties. None of this is unreasonable once you remember the desugaring — the wrapper instance really is the stored property — but it is a recurring source of surprise for developers who think of the wrapped property as the stored one.
+
+Performance, by contrast, is rarely a concern. A wrapper whose `wrappedValue` is a stored property or a simple computed forwarding accessor compiles down to direct access, especially with whole-module optimization and inlining across module boundaries where the wrapper is marked `@frozen` or its accessors are `@inlinable` in library code. The costs that do exist are the costs of the policy itself: a lock per access, a `UserDefaults` read per access, a subject emission per assignment. `@AppStorage` reading from defaults on every access is fine for view bodies and wasteful in a tight loop, but that is a property of the policy, not of the wrapper mechanism. If you would not write the hand-rolled version in a hot path, do not annotate it there either.
+
+## Testing and debugging wrapped code
+
+Wrappers complicate testing in one specific way: the policy is baked into the declaration, so a test cannot easily substitute a fake. A view model whose properties are `@UserDefault`-backed will read and write the real defaults during tests unless the wrapper accepts an injectable store and the test can reach the backing property to swap it — which, per the access rules, it usually cannot from outside the type. The standard mitigations are to design wrappers with injectable dependencies that default sensibly, to expose a projection that allows configuration, or to keep wrappers in a thin outer layer and put testable logic in plain types underneath. SwiftUI's own wrappers are the extreme case: `@State` and `@Environment` only function inside a view hierarchy managed by the framework, so logic that depends on them is tested by extracting it into observable models or plain functions. The general principle is that wrappers are for wiring and policy at the edges of a system; the core logic should remain reachable without them.
+
+<Callout title="Name the policy, not the mechanism" tone="green">
+The best wrapper names read as declarations of policy — `@Clamped`, `@Trimmed`, `@Persisted`, `@Synchronized` — so that a reader at the declaration site understands the storage contract without opening the wrapper's implementation. If a name needs a paragraph to explain, the behavior is probably too clever for an annotation.
+</Callout>
+
+## When not to use a property wrapper
+
+Wrappers are a factoring tool, and like every factoring tool they can be overapplied. A policy used exactly once is usually clearer written inline as a computed property with a backing store, where the reader sees the whole mechanism in one place. A policy with many configuration knobs becomes an annotation with a long argument list that reads worse than an explicit initializer. A policy that needs the containing instance — its identity, its other properties, its lifecycle — cannot get it, because the wrapper is initialized before `self` exists and never receives a reference to its owner; designs that fight this constraint with weak back-references set after initialization are fragile, and an ordinary stored property managed by the owner is cleaner. And a policy that must be visible in the type system — where functions should accept only validated values, for instance — belongs in a dedicated type, as discussed earlier, because a wrapped property still presents as the raw wrapped type to every consumer.
+
+## How wrappers compare with neighboring features
+
+It helps to place property wrappers among Swift's other abstraction tools. A computed property factors access logic for one declaration; a wrapper factors it across declarations. A type wrapper — a struct like `Percentage` or `UserID` — factors a value's invariants into its type, at the cost of explicit conversion at boundaries. A protocol with a default implementation factors behavior across types, not across properties. Macros, introduced in Swift 5.9, can generate the backing store and accessors with far more flexibility, including attached member macros that resemble wrappers, but they are heavier machinery: they require a compiler plugin, their expansions are less constrained, and for the classic storage-policy problem the wrapper's narrow contract is a virtue. Kotlin's delegated properties and C#'s attributes solve overlapping problems with different trade-offs — delegates are more dynamic, attributes are metadata rather than behavior — and Swift's design sits deliberately at the static, desugarable end of the spectrum. Everything is checked at compile time, everything can be understood as ordinary code, and the runtime cost is the cost of the policy you wrote and nothing more.
+
+## A practical checklist for writing your own
+
+Pulling the threads together, a production-quality wrapper usually answers a short list of questions explicitly. What is the storage and who owns it — the wrapper instance, a shared store, or a framework? What are the value semantics — does copying the containing value copy or share the storage, and does the name make that obvious? Which initializer forms are supported, and can the memberwise initializer still work for containing structs? What does the projection expose, and is that the right public interface? What guarantees does the setter actually provide — atomicity, validation, notification — and what does it pointedly not provide, such as atomic read-modify-write? How do synthesized conformances behave, and should the wrapper conform to `Equatable` or `Codable` in terms of the wrapped value? How will tests substitute or control the policy? And finally, is the policy repeated enough, and stable enough, to justify teaching every reader a new annotation?
+
+A wrapper that answers those questions in its documentation, keeps its implementation small enough to read in one sitting, and names its policy plainly will feel like a natural extension of the language — which is, of course, exactly what `@State` and `@Published` achieved. The mechanism is modest: a type, a `wrappedValue`, an optional projection, and a compiler transformation you can write out by hand. The leverage comes from applying that modest mechanism to the storage policies that otherwise smear themselves, copy by copy, across an entire codebase.
+
+## Frequently asked questions
+
+### What is a property wrapper in Swift?
+
+A property wrapper is a type marked with the `@propertyWrapper` attribute that defines a `wrappedValue` property. Applying it to a declaration, as in `@Clamped(0...100) var health: Int`, makes the compiler store an instance of the wrapper in a hidden backing property `_health` and rewrite reads and writes of `health` into accesses of `_health.wrappedValue`. It factors repeated storage logic — clamping, persistence, observation, synchronization — into one reusable type.
+
+### What is the difference between wrappedValue and projectedValue?
+
+`wrappedValue` is the value channel: it is what ordinary code reads and writes through the property name. `projectedValue` is an optional second channel exposed with a dollar-sign prefix, such as `$count` for a `@State` property, which yields a `Binding`, or `$name` for `@Published`, which yields a publisher. The projection exposes the wrapper's extra capability — binding, observation, extra state — without changing how the value itself is used.
+
+### How do I initialize a wrapped property in a custom initializer?
+
+Assign to the backing property, using the underscore name. Inside a view initializer, for example, `_count = State(initialValue: startingValue)` seeds a `@State` property from an initializer parameter. This works because the backing property is the real stored property; the visible name is a computed forwarding property and cannot be assigned before initialization completes. The same technique applies to custom wrappers: `_health = Clamped(wrappedValue: 80, 0...100)`.
+
+### Can I stack multiple property wrappers on one property?
+
+Yes, Swift allows stacking, as in `@Clamped(0...100) @Logged var score: Int`, and the compiler nests the wrappers so one wrapper's wrapped value is itself wrapped. In practice composition is confusing — argument plumbing and nesting order are easy to get wrong — so most codebases avoid stacking and instead write a single wrapper that implements the combined policy, or use one wrapper type as the storage of another explicitly.
+
+### Why does my Codable struct encode the wrapper instead of the value?
+
+Because synthesized `Codable` conformance operates on stored properties, and the real stored property is the backing wrapper instance, `_health`, not the computed `health`. The wrapper type must therefore conform, and its own representation is what gets encoded. The fixes are to implement the conformance manually using wrapped values, exclude the property with custom coding keys, or keep wrapped properties out of types that rely on synthesis.
+
+### When should I use a wrapper instead of a dedicated type?
+
+Use a wrapper when the policy is about storage at a declaration site — persistence, clamping on assignment, change notification — and consumers should keep seeing the plain value type. Use a dedicated type, such as a `Percentage` struct, when the invariant must travel with the value through function signatures and data structures, so that invalid values cannot be represented at all. Wrappers enforce policy where a property is declared; types enforce it everywhere the value goes.
+
+## Conclusion
+
+Swift property wrappers work by disciplined desugaring. A type marked `@propertyWrapper` declares a `wrappedValue` that becomes the access path for any annotated declaration; the compiler stores the wrapper in an underscore-prefixed backing property, forwards reads and writes through it, passes initial values and annotation arguments to its initializer, and exposes an optional `projectedValue` through the dollar-sign name. Everything else — `@State` surviving view recreation, `@Published` emitting on assignment, `@AppStorage` persisting to defaults, your own `@Clamped` enforcing a range — is policy implemented inside that small contract, with value semantics, access control, and initialization behavior that all follow predictably once you can write out the generated code. Used for genuinely repeated storage policies, named for the policy they enforce, and documented with their exact guarantees, wrappers remove whole categories of boilerplate without hiding anything a reader cannot recover. That preference for removing mechanical repetition so people can focus on the actual problem is shared by Ayman AL Aziz in building MeridianParagon, where free browser tools handle the repetitive text and code chores — formatting, converting, hashing, checking — instantly, leaving your attention for the design decisions only you can make.
+
+## Free tools to try
+
+These free tools pair nicely with writing and maintaining Swift and other code:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code in many languages with consistent indentation.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into model types for Swift and other languages.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — build and debug regular expressions against sample text in real time.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — clean up SQL queries into readable, consistently formatted statements.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA-1, SHA-256, and other hashes for any text instantly.

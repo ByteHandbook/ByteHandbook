@@ -1,0 +1,285 @@
+import { Callout } from '@/components/Callout';
+
+## Properties that hand their work to someone else
+
+Every programmer eventually writes the same property logic again and again. A value should be computed once, but only when somebody first asks for it. A value should notify listeners whenever it changes. A value should reject assignments that break a rule. A value should really live in a map, a bundle, a preferences file, or a database row, even though the rest of the code wants to treat it like an ordinary field. In many languages each of these patterns means hand-written getters, setters, backing fields, flags, and boilerplate that obscures the actual intent of the class. Kotlin takes a different approach: it lets a property delegate its accessors to another object. You write `val name: String by lazy { loadName() }` or `var count: Int by Delegates.observable(0) { _, old, new -> log(old, new) }`, and the compiler generates the plumbing that forwards every read and write to the delegate. The property still looks like a property at every call site. Behind the scenes, a small, reusable object decides what reading and writing actually mean.
+
+Delegated properties are one of Kotlin's signature features, and they sit at the intersection of several language ideas: convention-based operator functions, first-class properties, reflection metadata, and the standard library's ready-made delegates. Understanding them properly means understanding three layers at once. The first layer is the surface syntax — the `by` keyword and the familiar delegates such as `lazy`, `observable`, and map delegation. The second layer is the contract underneath: the `getValue` and `setValue` operator functions that any object can implement to become a delegate, plus the optional `provideDelegate` hook that runs when the property is created. The third layer is the compiled reality: hidden fields, generated accessor methods, and the performance and thread-safety consequences that follow from them. This article walks through all three layers. It explains how delegation works mechanically, tours the standard delegates in depth, shows how to write your own delegates for real problems such as validation, caching, preference storage, and view binding, and finishes with the pitfalls — recursion, thread safety, equality, serialization, and surprising initialization order — that separate code that merely compiles from code that behaves well in production.
+
+![Editorial illustration of a glowing property card delegating its work along luminous threads to a lazy vault, an observable bell, and a map of key-value drawers](/images/how-kotlin-delegated-properties-work.jpg)
+
+## The problem delegation solves
+
+Consider a class that loads a configuration file. Loading is expensive, the configuration might never be needed, and once loaded it should be reused. Without delegation, you write a nullable backing field, a getter that checks for null, loads, stores, and returns, plus synchronization if multiple threads might race. That is perhaps fifteen lines, most of them mechanical, and every class with a lazily loaded member repeats them with small variations that invite small bugs: a missing null check here, a double initialization there, a forgotten `volatile` somewhere else. The same story repeats for observable properties in user-interface code, where every setter must remember to notify; for validated properties, where every setter must remember to check; and for properties backed by a map, where every accessor must remember the key.
+
+Delegation factors that repeated logic into a single object that can be tested once and reused everywhere. The property declaration then states intent instead of mechanism: `by lazy` says "compute on first use," `by Delegates.observable` says "tell me when this changes," `by map` says "store this in the map under my own name." Because the delegate is an ordinary object, it can carry state — the cached value, the listener, the key, the lock — and because the compiler generates the forwarding code, there is no way to forget a step. This is the same spirit as Kotlin's delegation for interfaces with `by` in class headers, applied at the level of a single property: composition expressed declaratively, with the compiler doing the wiring.
+
+It is worth distinguishing delegated properties from two neighboring features. A custom getter (`val area get() = width * height`) computes a value on each access but has no reusable, stateful helper object; it is ideal for simple derived values and awkward for anything needing stored state or reuse across properties. A backing field with manual accessor logic can do anything, but at the cost of boilerplate and repetition. Delegation occupies the sweet spot between them: reusable behavior with state, declared in one line, while the property remains a normal property for callers, for reflection, and for tooling.
+
+<Callout title="The one-sentence version" tone="green">
+A delegated property forwards its getter (and setter, for a `var`) to a delegate object through the `getValue` and `setValue` operator conventions, so reusable behavior such as lazy initialization, change notification, validation, or map-backed storage is declared with the `by` keyword instead of hand-written accessor boilerplate.
+</Callout>
+
+## The contract: getValue, setValue, and provideDelegate
+
+Delegation in Kotlin is convention-based, like operators. There is no interface you must implement. For a read-only property `val p: T by delegate`, the delegate's type must have an operator function `getValue(thisRef: Any?, property: KProperty<*>): T`. For a mutable property `var p: T by delegate`, it must additionally have `setValue(thisRef: Any?, property: KProperty<*>, value: T)`. The `thisRef` parameter receives the object that owns the property (or `null` for top-level and local properties in some cases), and `property` is a reflection object describing the property itself, most usefully its `name`. These functions can be members of the delegate class or extension functions, which is how even a plain `Map` can serve as a delegate: the standard library defines `getValue` extensions for `Map` and `MutableMap`.
+
+When you write `val message: String by lazy { buildMessage() }`, the compiler creates a hidden field holding the delegate instance — conceptually `message$delegate` — and generates a getter that calls `message$delegate.getValue(this, ::message)`. Every read of `message` goes through that call. For a `var`, the generated setter similarly forwards to `setValue`. There is no backing field for the property value itself unless the delegate stores one internally. This compilation model explains most of delegation's behavior: the delegate instance is created when the containing object is initialized (or when a local delegated property declaration executes), it lives as long as the owner lives, and each property gets its own delegate instance unless you deliberately share one.
+
+The third convention, `provideDelegate`, is less known but powerful. If the expression after `by` has a `provideDelegate(thisRef, property)` operator, the compiler calls it during initialization to obtain the actual delegate, passing the owning object and the property metadata. This lets a factory validate how it is being used — for example, checking that a property has the expected name or type — or create a delegate customized with the property's name before any access happens. The standard library's property delegates for maps and the AndroidX `viewModels()` and `activityViewModels()` delegates use related machinery, and libraries for dependency injection and preference storage use `provideDelegate` to bind a delegate to a key derived from the property name at setup time rather than on first access. If `provideDelegate` throws, object construction fails immediately, which is exactly what you want for a misconfigured property: fail fast at startup, not on first read.
+
+```kotlin
+import kotlin.reflect.KProperty
+
+class UppercaseDelegate {
+    private var stored: String = ""
+
+    operator fun getValue(thisRef: Any?, property: KProperty<*>): String {
+        println("Reading ${property.name} from $thisRef")
+        return stored
+    }
+
+    operator fun setValue(thisRef: Any?, property: KProperty<*>, value: String) {
+        println("Writing ${property.name} = $value")
+        stored = value.uppercase()
+    }
+}
+
+class User {
+    var name: String by UppercaseDelegate()
+}
+
+fun main() {
+    val user = User()
+    user.name = "ayman"
+    println(user.name) // AYMAN
+}
+```
+
+That small example contains the whole mechanism. `User` has no field for `name`; it has a field for an `UppercaseDelegate`. The setter normalizes the value, the getter returns it, and both know the property's name through the `KProperty` argument. Everything else in this article — lazy values, observables, map storage, Android view models — is this same pattern with a more interesting delegate object.
+
+## Lazy properties: compute once, on first use
+
+The most widely used delegate is `lazy`, which takes a lambda that computes the value and guarantees it runs at most once, on the first read. Before that first read, no computation happens and no value is stored; after it, reads return the cached result. This is perfect for expensive objects that may not be needed — a parsed configuration, a database connection pool, a compiled regular expression, a heavyweight service client — and for breaking initialization-order problems, because a lazy property can safely reference other properties that are initialized later in the constructor, as long as it is first read after construction finishes.
+
+Thread safety is configurable through `LazyThreadSafetyMode`. The default, `SYNCHRONIZED`, uses a lock so that concurrent first reads from multiple threads still compute the value exactly once; it is the safe choice and the overhead after initialization is a volatile read and a branch. `PUBLICATION` allows the initializer to run concurrently in several threads but publishes only the first completed result, which can be faster when the initializer is cheap, pure, and idempotent, at the cost of possibly doing the work more than once. `NONE` performs no synchronization at all and is appropriate only when you can guarantee single-threaded access, as in much Android main-thread code; using it incorrectly produces the classic race where two threads compute different instances and different callers observe different objects. Choosing the mode deliberately, rather than accepting the default blindly or reaching for `NONE` for speed, is a mark of careful Kotlin code.
+
+Two subtleties deserve attention. First, if the initializer throws, the exception propagates to the reader and the value remains uninitialized, so the next read retries the computation. That is usually desirable — a transient failure should not poison the property forever — but it means a permanently failing initializer throws on every access, which can surprise callers who assume reads are cheap and safe. Second, a lazy property whose initializer reads itself, directly or through a cycle of lazy properties, deadlocks or recurses depending on the mode; the compiler cannot detect this, so cyclic lazy dependencies are a design error to avoid. You can also ask whether a lazy value has been computed yet by keeping a reference to the `Lazy` delegate itself and checking `isInitialized()`, which is handy in teardown code that should only close a resource if it was ever opened.
+
+```kotlin
+class ReportService(private val configPath: String) {
+    // Parsed only if a report is actually requested.
+    private val config: Config by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        ConfigLoader.load(configPath)
+    }
+
+    // Cheap, pure, safe to compute twice under contention.
+    val titleSlug: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        title.lowercase().replace(' ', '-')
+    }
+
+    val title: String = "Quarterly Report"
+}
+```
+
+Note the initialization-order benefit in that example: `titleSlug` is declared before `title`, yet its initializer reads `title` safely because it runs on first access, after the constructor has assigned `title`. With an ordinary initializer, that ordering would read an uninitialized field. Lazy delegation quietly removes a whole class of constructor-ordering bugs, which is one reason it appears so often in Android fragments, view models, and dependency graphs.
+
+## Observable and vetoable properties
+
+`Delegates.observable` creates a delegate that invokes a callback after every assignment, passing the property, the old value, and the new value. It is the standard tool for keeping derived state in sync, logging changes, updating a user interface, or invalidating a cache when an input changes. `Delegates.vetoable` goes one step further: its callback returns a Boolean, and if it returns false, the assignment is rejected and the old value stays. Vetoable properties express validation declaratively — a volume that must stay between 0 and 100, a name that must not be blank, a state machine that only allows certain transitions.
+
+```kotlin
+import kotlin.properties.Delegates
+
+class Player {
+    var volume: Int by Delegates.vetoable(50) { _, old, new ->
+        new in 0..100 // reject anything outside the range
+    }
+
+    var track: String by Delegates.observable("none") { _, old, new ->
+        println("Track changed: $old -> $new")
+        refreshUi()
+    }
+}
+```
+
+A few behavioral details matter. The observable callback fires on every assignment, including assigning the same value again; if you only care about actual changes, compare old and new inside the callback. The callback runs after the new value is stored, so reading the property inside the callback yields the new value, while in a vetoable callback the decision happens before storage. Exceptions thrown by an observable callback propagate to the assigning code after the value has already changed, which can leave the object in a state the caller did not expect; callbacks should generally not throw. And neither delegate is thread-safe by itself: concurrent assignments race exactly as they would with a plain field, so observable properties in multithreaded code still need external synchronization or confinement to one thread, as with Android's main thread or a single-threaded dispatcher in coroutines.
+
+For richer reactive needs, Kotlin developers often graduate from `observable` to `StateFlow` or other observable holders, which support multiple collectors, conflation, and coroutine integration. Delegated observable properties remain ideal for simple, local, synchronous reactions — updating a sibling field, marking a document dirty, refreshing a view — where introducing a flow would be heavier than the problem. Knowing where that boundary lies is part of using delegation well: the delegate should match the complexity of the reaction it implements.
+
+## Map-backed properties and notNull
+
+Delegating to a map is the delegate that surprises newcomers most. If a class holds a `Map<String, Any?>`, properties can delegate to it, and the property's name becomes the key:
+
+```kotlin
+class Settings(private val map: MutableMap<String, Any?>) {
+    var theme: String by map
+    var fontSize: Int by map
+    var notifications: Boolean by map
+}
+
+val settings = Settings(mutableMapOf(
+    "theme" to "dark",
+    "fontSize" to 14,
+    "notifications" to true
+))
+println(settings.theme) // dark
+settings.fontSize = 16  // writes map["fontSize"] = 16
+```
+
+This pattern shines at system boundaries: parsing JSON-like structures, wrapping Android `Bundle` extras or intent parameters, exposing a preferences file as typed properties, or adapting a dynamic configuration source to a static interface. The trade-off is type safety at runtime: the map stores `Any?`, casts happen on read, and a missing key or wrong type surfaces as an exception at access time rather than a compile error. Used at a boundary, with the map populated by a trusted producer, that is a fair price for eliminating dozens of manual key lookups. Used in the core of a domain model, it gives up the compiler's help for no benefit. A read-only `Map` delegate works for `val` properties; a `MutableMap` is required for `var`.
+
+`Delegates.notNull()` solves a different annoyance: a property that cannot be initialized in the constructor — because a framework injects it later, as with Android views or dependency injection — but should never be null once set. Declaring it as a nullable type forces `?.` or `!!` at every use site; `lateinit var` works for reference types but not for primitives such as `Int`. `notNull` works for any type, throws a clear `IllegalStateException` if read before assignment, and keeps the declared type non-nullable so call sites stay clean. It is, in effect, `lateinit` for primitives and for cases where you want the guard without the `lateinit` restrictions.
+
+
+## Writing your own delegates
+
+The real power of the feature appears when you write delegates for your own domain. Because a delegate is just a class with two operator functions, the design space is wide: validation, transformation, caching with expiry, persistence, encryption at rest, audit logging, feature-flag lookup, and more. A well-designed delegate is small, focused, and reusable across many properties and classes, turning a cross-cutting concern into a one-line declaration.
+
+Consider a delegate that persists a property in a key-value store, deriving the key from the property name. With `provideDelegate`, the binding happens at construction, and reads and writes go straight to storage:
+
+```kotlin
+import kotlin.reflect.KProperty
+
+class PreferenceDelegate<T>(
+    private val store: MutableMap<String, Any?>,
+    private val default: T
+) {
+    private lateinit var key: String
+
+    operator fun provideDelegate(thisRef: Any?, property: KProperty<*>): PreferenceDelegate<T> {
+        key = property.name
+        return this
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    operator fun getValue(thisRef: Any?, property: KProperty<*>): T =
+        (store[key] as? T) ?: default
+
+    operator fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {
+        store[key] = value
+    }
+}
+
+class AppPreferences(store: MutableMap<String, Any?>) {
+    var darkMode: Boolean by PreferenceDelegate(store, false)
+    var username: String by PreferenceDelegate(store, "guest")
+}
+```
+
+Real implementations would swap the map for `SharedPreferences`, a file, or a database, and would handle type conversion explicitly instead of an unchecked cast. The shape, however, is exactly this. Notice how the delegate encapsulates the storage policy while the containing class reads like a plain data holder. Tests can supply an in-memory map; production supplies the real store; no call site changes.
+
+Another classic is a caching delegate with a time-to-live, useful for values that are expensive to compute and may go stale — an exchange rate, a feature flag snapshot, a parsed template:
+
+```kotlin
+class Cached<T>(private val ttlMillis: Long, private val compute: () -> T) {
+    private var value: T? = null
+    private var computedAt: Long = 0
+
+    @Synchronized
+    operator fun getValue(thisRef: Any?, property: KProperty<*>): T {
+        val now = System.currentTimeMillis()
+        val current = value
+        if (current == null || now - computedAt >= ttlMillis) {
+            val fresh = compute()
+            value = fresh
+            computedAt = now
+            return fresh
+        }
+        return current
+    }
+}
+
+class Pricing {
+    val rates: Map<String, Double> by Cached(ttlMillis = 60_000) { fetchRates() }
+}
+```
+
+Delegates can also be defined as extension functions on existing types, which is how the standard library makes `Map` work and how libraries add delegation to their own types without modifying them. You can likewise define `getValue` for a `StateFlow` to read its current value as a property, or for an atomic reference. The convention-based design means any type can become a delegate source, including types you do not own.
+
+Local delegated properties deserve a mention too. Inside a function, `val result by lazy { expensive() }` defers computation until `result` is first used, and if an early return avoids the use, the work never happens. This is a clean way to structure functions with conditionally needed expensive values, replacing nullable locals and manual null checks. The delegate instance lives in a local variable captured by the generated code, and the same `getValue` contract applies, with `thisRef` being `null`.
+
+<Callout title="Design guideline" tone="blue">
+Write a custom delegate when the same accessor behavior appears on three or more properties, or when the behavior is subtle enough — locking, expiry, persistence, validation — that you want it implemented and tested exactly once. For a one-off simple transformation, a custom getter is clearer.
+</Callout>
+
+## Delegates in the wild: Android and libraries
+
+Delegated properties are load-bearing in the Android ecosystem. The `by viewModels()` and `by activityViewModels()` delegates create or retrieve a `ViewModel` scoped correctly to a fragment or activity, surviving configuration changes, with none of the manual `ViewModelProvider` boilerplate. Navigation arguments can be delegated so a fragment's arguments arrive as typed properties. View binding and older synthetic-view approaches have used delegates to find views lazily and cache them, clearing the cache when the view is destroyed to avoid leaks. In each case the pattern is the same: a lifecycle-aware, stateful helper hides behind an ordinary-looking property, and the declaration line documents the scoping decision.
+
+Dependency injection libraries use delegates to resolve services lazily from a container, so a class declares `private val repository: Repository by inject()` and the delegate performs the lookup on first access, which conveniently sidesteps constructor-ordering problems in frameworks that instantiate objects reflectively. Serialization and ORM libraries use delegates to track dirty fields or to load relations on demand. The common thread is that delegation is Kotlin's sanctioned extension point for property behavior: instead of annotations processed by code generation or runtime proxies, a library ships a delegate class and the compiler wires it in with full type checking. That is a notably more transparent mechanism than reflection-based magic, because the delegate is ordinary code you can read, debug, and step into.
+
+## What the compiler generates, and what it costs
+
+Understanding the generated code keeps performance expectations honest. For each delegated property, the compiler emits a private final field for the delegate and accessor methods that forward to it. Reading a lazy property is therefore a method call into the `Lazy` implementation, which checks a volatile field and returns the cached value — a handful of instructions, easily inlined by the JIT in hot code on the JVM, and negligible next to almost any real work. Observable and vetoable delegates add a callback invocation per write. Map delegates add a hash lookup and a cast per access. None of this is free in the strictest sense, and in a tight inner loop over millions of iterations a plain field will always win, but for the overwhelming majority of properties the cost is unmeasurable, and the clarity gained is substantial.
+
+There are allocation considerations as well. Each delegated property allocates its delegate object at construction time, plus a `KProperty` reference that the compiler typically caches in a static field rather than allocating per access. A class with twenty lazy properties allocates twenty small `Lazy` objects even if none is ever read. For ordinary application classes this is irrelevant; for objects created in huge numbers — particles, tokens, graph nodes — it can matter, and plain fields with manual lazy logic, or a single shared delegate design, may be preferable. Delegation is a tool for clarity and reuse, not a mandate for every property.
+
+Equality, hashing, and `toString` interact with delegation in a way that occasionally surprises. A data class includes its primary-constructor properties in `equals`, `hashCode`, and `toString`; a delegated property declared in the class body is not a constructor property, so it is excluded — usually what you want for a cached or derived value, but worth remembering if you expected it to participate. Similarly, serialization frameworks that inspect fields may see the delegate field rather than the property value, so delegated properties often need explicit handling or exclusion in serialized classes. The property is real; its storage is simply somewhere else, and tools that look at storage instead of accessors will find the delegate.
+
+## Pitfalls and sharp edges
+
+Several failure modes recur often enough to catalog. The first is infinite recursion: inside a custom getter or delegate, referring to the property itself instead of the backing storage recurses until the stack overflows. In a delegate, always store the value in the delegate's own field, never by assigning to the delegated property. The second is capturing `this` too early: a delegate created during construction that immediately reads other properties of the owner may observe them before initialization, because property initializers run in declaration order. Lazy delegates avoid this by deferring reads; eager delegates must be designed with ordering in mind, and `provideDelegate` implementations should validate and bind, not read owner state.
+
+The third is thread safety assumed rather than provided. Only `lazy` with its default mode synchronizes; observable, vetoable, map, and most custom delegates do not. A property that is written from a background thread and read from the main thread needs the same visibility guarantees as any shared mutable state — confinement, synchronization, atomics, or flows. The fourth is surprising side effects on read: a lazy initializer that performs I/O makes an innocent-looking property read block, throw, or trigger network traffic, which can baffle callers and profilers alike. Document expensive lazy properties, keep initializers as pure as practical, and consider an explicit function when the work is heavy enough that callers deserve to see it coming.
+
+The fifth is sharing one delegate instance among several properties unintentionally. Writing `val a by sharedDelegate; val b by sharedDelegate` makes both properties read and write the same storage, which is occasionally a deliberate aliasing trick and usually a bug. Factory functions such as `lazy { }` and `Delegates.observable(...)` return a fresh delegate per call, so the normal style is safe; the danger arises only when a delegate is stored in a variable and reused. Finally, remember that a `val` delegated property is not necessarily immutable or constant: `val` means no setter is generated, but the delegate can return different values on different reads, as a caching or map-backed delegate does. Code that assumes a `val` never changes — for example, using it as a map key or caching it in a `when` — should check what the delegate actually does.
+
+| Delegate | Read behavior | Write behavior | Thread-safe by default | Typical use |
+| --- | --- | --- | --- | --- |
+| `lazy` | Computes once on first read, then caches | No setter (`val`) | Yes, with default mode | Expensive or optional initialization |
+| `Delegates.observable` | Returns stored value | Stores, then runs callback | No | UI refresh, logging, cache invalidation |
+| `Delegates.vetoable` | Returns stored value | Callback may reject the value | No | Validation and state rules |
+| `Delegates.notNull` | Throws if never assigned | Stores value | No | Late injection, primitive `lateinit` |
+| `Map` / `MutableMap` | Looks up property name as key | Writes under property name | No | Bundles, JSON-like data, preferences |
+| Custom delegate | Whatever you implement | Whatever you implement | Only if you add it | Persistence, caching, DI, binding |
+
+## Testing delegated properties
+
+Delegates are easy to test in isolation precisely because they are ordinary objects: instantiate the delegate, call `getValue` and `setValue` with a dummy `thisRef` and a property reference, and assert behavior. For lazy properties, a counter inside the initializer verifies compute-once semantics, and a latch-based test with several threads verifies the synchronization mode. For observable and vetoable properties, tests assert that callbacks fire with correct old and new values and that rejected assignments leave state untouched. For persistence delegates, an in-memory fake store keeps tests fast and deterministic. At the class level, tests should treat delegated properties as properties — set them, read them, assert outcomes — rather than reaching into delegate internals, so that swapping a delegate implementation does not break the test suite. One caution: because a lazy initializer runs on first read, a test that never reads the property never exercises the initializer, so coverage tools will happily report the initializer as untested even when the class is otherwise well covered. Read the property in at least one test.
+
+## Delegation versus the alternatives
+
+It helps to place delegated properties on a spectrum. Plain fields are fastest and simplest when no special behavior is needed. Custom getters and setters handle simple derived values and light validation inline. Delegates handle reusable, stateful behavior declared in one line. Observable holders such as `StateFlow` handle multi-observer reactive state with coroutine support. Code generation and annotation processing handle cross-cutting concerns that must touch many classes at compile time. Choosing among them is mostly a matter of matching mechanism weight to problem weight. Delegation's distinctive advantage is that it is a language-level, type-checked, debuggable mechanism with no runtime reflection and no build-time magic: the `by` clause is visible in the source, the delegate class is ordinary Kotlin, and the generated forwarding is predictable. Its distinctive limitation is that it operates per property; behavior that must coordinate across many properties — transactions, whole-object validation, change batching — needs a different tool, or a delegate that shares state through a common coordinator object.
+
+Compared with Java, where the same patterns require explicit getter and setter methods and often a small framework, Kotlin delegation compresses the declaration without hiding the implementation. Compared with languages that offer property wrappers, such as Swift, the idea is recognizably similar, with Kotlin's convention-based contract being more open: any object with the right operator functions qualifies, including maps and types from libraries that were never designed with delegation in mind, via extension functions. That openness is why the ecosystem has produced delegates for view models, navigation arguments, preferences, injection, and more, all using the same two operator functions you saw in the first example.
+
+## Frequently asked questions
+
+### What is a delegated property in Kotlin?
+
+A delegated property is a property whose getter, and setter if it is a `var`, are forwarded to a delegate object declared after the `by` keyword. The delegate implements the `getValue` and `setValue` operator conventions, receiving the owning object and a `KProperty` describing the property. The compiler generates a hidden field for the delegate and accessor methods that call it, so call sites use the property normally while the delegate decides what reading and writing do.
+
+### How does `by lazy` work, and is it thread-safe?
+
+`lazy` returns a delegate that runs its initializer on the first read, caches the result, and returns the cached value thereafter. With the default `LazyThreadSafetyMode.SYNCHRONIZED`, concurrent first reads are locked so the initializer runs exactly once. `PUBLICATION` mode may run the initializer in several threads but publishes one result, and `NONE` mode does no synchronization and is only safe for single-threaded access. If the initializer throws, the property stays uninitialized and the next read retries.
+
+### What is the difference between observable and vetoable delegates?
+
+`Delegates.observable` runs a callback after a new value has been stored, receiving the property, old value, and new value; it cannot prevent the change. `Delegates.vetoable` runs its callback before storing and only accepts the assignment if the callback returns true, making it suitable for validation rules such as ranges or allowed state transitions. Neither is thread-safe by itself, and observable callbacks fire even when the assigned value equals the old one.
+
+### Can I write my own property delegate?
+
+Yes. Define a class with `operator fun getValue(thisRef: Any?, property: KProperty<*>): T` and, for mutable properties, `operator fun setValue(thisRef: Any?, property: KProperty<*>, value: T)`. No interface is required. You can also add `provideDelegate` to customize or validate the delegate at property creation time, for example binding it to the property's name. The functions may be members or extension functions, which is how maps and library types become delegates.
+
+### Does delegation hurt performance?
+
+Only marginally in typical code. Each delegated property holds a delegate object, and access is a method call into it; a synchronized lazy read after initialization is a volatile check and a branch. Map delegation adds a hash lookup and cast per access, and observable delegates add a callback per write. In extremely hot loops or objects created in huge numbers, plain fields are leaner, but for ordinary application properties the cost is negligible next to the clarity gained.
+
+### Why does my delegated property cause infinite recursion or unexpected values?
+
+Recursion usually means the delegate or a custom accessor refers to the property itself instead of its own stored field, so each access triggers another access. Unexpected changing values from a `val` happen because `val` only removes the setter; the delegate may still return different results over time, as caching, map-backed, or preference delegates do. Sharing one delegate instance between two properties also makes them alias the same storage, which is rarely intended.
+
+## Conclusion
+
+Kotlin delegated properties work by forwarding a property's accessors to a delegate object through the `getValue` and `setValue` operator conventions, with `provideDelegate` available to bind and validate the delegate when the property is created. The standard library builds the most common patterns on that contract: `lazy` for compute-once initialization with configurable thread safety, `observable` and `vetoable` for change notification and validation, `notNull` for late-assigned values including primitives, and map delegation for boundary data stored by name. Custom delegates extend the same mechanism to persistence, expiring caches, dependency injection, and Android view models, all declared in one line and implemented as ordinary, testable Kotlin classes. The costs are modest — a delegate object per property and a forwarded call per access — and the sharp edges are knowable: recursion through the property itself, initialization-order traps, assumed thread safety, and `val` properties whose delegate returns changing values. Used where behavior is reusable or subtle, delegation turns accessor boilerplate into a clear statement of intent. That preference for stating intent once and letting reliable machinery do the repetitive work is one Ayman AL Aziz also builds into MeridianParagon, where free browser tools handle everyday formatting and conversion chores instantly so your attention stays on the code that actually needs it.
+
+## Free tools to try
+
+These free tools pair nicely with writing and reviewing Kotlin and other code:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code in many languages.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model classes, including Kotlin data classes.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions with live match highlighting.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries for readability and review.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes of text instantly in your browser.

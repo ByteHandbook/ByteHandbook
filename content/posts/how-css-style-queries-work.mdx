@@ -1,0 +1,232 @@
+import { Callout } from '@/components/Callout';
+
+## Styling components by the state of their parent, not the size of the screen
+
+Every experienced front-end developer knows the small frustration that CSS style queries were built to remove. You have a card component. Sometimes it sits in a featured slot and should look bold: a stronger border, a filled button, a badge that pops. Sometimes the same card sits in a quiet sidebar and should recede. The traditional solutions all push bookkeeping onto you. You add a modifier class to the card itself, such as `card--featured`, and remember to apply it everywhere the card is used. Or you write descendant selectors from the parent, such as `.featured-slot .card .button`, which couples the parent's class name to the internals of every child component. Or you reach for JavaScript, toggling classes down the tree whenever state changes. Each approach works, and each one scatters the same decision across markup, stylesheets, and sometimes scripts.
+
+CSS style queries offer a cleaner contract. A parent declares a piece of state as a custom property, for example `--variant: featured`, and descendants ask a question about that state directly in CSS: `@container style(--variant: featured)`. Inside that block, the card's button, badge, and title restyle themselves. Change the custom property on the parent, and the whole subtree updates, with no extra classes, no JavaScript, and no selector that needs to know the parent's class name. The parent announces intent; the children decide how to respond. That separation is exactly how component APIs are supposed to feel, and style queries bring it into the stylesheet itself.
+
+Style queries are part of the container queries family, the same feature that lets a component respond to the width of its container instead of the width of the viewport. Size queries ask, "how much room do I have?" Style queries ask, "what mode am I in?" The syntax shares the `@container` at-rule, but the mechanics differ in important ways: style queries need no `container-type` declaration, they currently work only with custom properties, and the value comparison has subtleties around registration and computed values that are worth understanding before you rely on them in production. This article explains how style queries work under the hood, how the browser evaluates them, where they shine in real design systems, where they fall short, and how to adopt them safely now that they are supported across the major browser engines.
+
+![Editorial illustration of nested web interface panels where a parent container switches its theme and the child cards, buttons, and badges inside adapt their styling in response](/images/how-css-style-queries-work.jpg)
+
+## The problem style queries solve: context without class plumbing
+
+To appreciate style queries, it helps to name the pattern they replace. Design systems are full of contextual variants: a button that inverts on a dark surface, a form field that compacts inside a dense data table, a navigation item that highlights inside a promotional banner, a card that emphasizes its call to action when it is the featured item in a list. In each case, the component itself is identical; only its context changes. CSS historically had no way for a component to sense context except through the cascade of inherited properties and through selectors written by someone who knew both the ancestor and the descendant.
+
+Inherited custom properties got us halfway there. A dark section could set `--surface: #111` and `--ink: #f5f5f5`, and children could consume those variables with `var()`. That handles values that flow neatly into a single property. It breaks down when the response is structural rather than a simple value swap: showing or hiding an element, switching a layout from row to column, adding a border only in one mode, changing several unrelated properties at once, or applying a different shadow, radius, and font weight as a coordinated set. You can encode each of those as yet another custom property, but soon the parent is setting a dozen variables that exist only to be forwarded, and the component's stylesheet becomes a maze of `var()` fallbacks.
+
+The class-based alternative has the opposite problem. Modifier classes are explicit and easy to grep, but they must be applied to every element that needs to change, or the stylesheet must reach down from the parent with descendant selectors. Descendant selectors create coupling in both directions: rename the parent's class and the child's styles silently stop applying; reuse the child somewhere else and you must remember which ancestor classes it secretly depends on. In a large codebase with components owned by different teams, that invisible coupling is a steady source of regressions.
+
+Style queries cut through both problems by making context a first-class, queryable thing. The parent sets one meaningful token of state. Each descendant that cares writes its own response next to its own base styles, in its own file, using a query that names the state rather than the ancestor. The parent does not need to know which descendants respond, and the descendants do not need to know which element set the state, only what the state is. That is the same decoupling that made container size queries such a relief for layout, applied now to theme, density, emphasis, and mode.
+
+<Callout title="The one-sentence version" tone="green">
+A CSS style query lets descendants restyle themselves based on the value of a custom property set on an ancestor, written as `@container style(--variant: featured)`, with no extra classes and no JavaScript.
+</Callout>
+
+## How a style query is evaluated
+
+The mechanics are simpler than most people expect, and the first surprise is what you do not have to do. With container size queries, you must opt an element into being a container by setting `container-type: inline-size` or `container-type: size`, because size containment has layout consequences the browser cannot assume. Style queries carry no such consequences, so every element is a style query container by default. The default value of `container-type` is `normal`, and `normal` still allows style queries; it only opts out of size, scroll-state, and anchored queries. In practice this means you can write a style query today, against any ancestor, without touching the ancestor's styles at all beyond setting the custom property you want to query.
+
+The second key rule is direction. A style query is evaluated against an ancestor of the element being styled, never against the element itself. If a card sets `--variant: featured` on itself, a rule inside `@container style(--variant: featured)` cannot style that same card, because the query looks upward for a container whose computed value matches. The rule can style the card's children, because for them the card is an ancestor. This is the same rule that governs size queries, and it exists for a sound reason: allowing an element to style itself based on its own queried value could create circular dependencies, where applying the rule changes the value that triggered the rule. By forcing the query to look at an ancestor, the specification keeps evaluation stable and one-directional, from context down to content.
+
+When the query is unnamed, as in `@container style(--variant: featured)`, the browser finds the nearest ancestor container — which, since every element qualifies, is effectively the parent element — and checks the computed value of `--variant` on it. Because custom properties inherit by default, the value set on a grandparent flows down through the parent, so the nearest ancestor usually carries the intended value even if it did not set the property itself. This inheritance is what makes the feature feel effortless: set `--theme: dark` on a section, and every descendant's style query sees `dark`, because each element in between inherits and re-exposes the same computed value.
+
+You can also name containers. Setting `container-name: sidebar` on an element, or using the `container` shorthand, lets a query target a specific ancestor: `@container sidebar style(--density: compact)`. Named queries matter when nested contexts could both set the same property and you need to be precise about which layer of context you are responding to. A card inside a compact table inside a comfortable page might legitimately need to respond to the table's density rather than the page's, and naming the table's container makes that intent explicit instead of depending on whichever ancestor happens to be nearest. Naming is optional, but in design systems with layered contexts it quickly becomes good hygiene.
+
+The comparison itself is against the computed value of the custom property on the container. For an unregistered custom property, the value is essentially a token stream, and the match is textual after normalization: `--variant: featured` matches `style(--variant: featured)`. Whitespace differences are normalized away, but `featured` and `Featured` are different values, and a value like `1.0` will not match `1` unless the property is registered with a type that makes them numerically equal. That last point leads directly to the role of `@property`, which we will return to shortly, because registration changes both comparison semantics and what queries are possible.
+
+Finally, style queries compose with the rest of CSS the way you would hope. Multiple conditions can be combined with `and`, `or`, and `not`, so `@container style(--variant: featured) and style(--density: comfortable)` is valid. Style conditions can be combined with size conditions in a single query, letting a component respond to both its available width and its mode at once. And the rules inside a style query participate in the normal cascade: specificity, source order, layers, and inheritance all behave as usual. A style query is a condition on when rules apply, not a separate styling system, which is why it integrates so smoothly with existing stylesheets.
+
+## A worked example: one card, several contexts
+
+Abstract mechanics become clear with a concrete component. Imagine a pricing card used in three places: a standard grid, a featured slot in the middle of that grid, and a compact comparison table. The markup for the card never changes. Only the context around it does.
+
+```html
+<section class="pricing" style="--variant: standard">
+  <article class="card">
+    <span class="badge">Pro</span>
+    <h3>Pro plan</h3>
+    <p class="price">$12</p>
+    <a class="button" href="/signup">Start trial</a>
+  </article>
+</section>
+```
+
+The card's stylesheet defines its base appearance, then layers contextual responses using style queries. Notice that the queries live with the component, and they name states, not ancestors:
+
+```css
+.card {
+  border: 1px solid #d8dce3;
+  border-radius: 16px;
+  padding: 24px;
+  background: #ffffff;
+}
+
+.card .badge {
+  background: #eef1f6;
+  color: #3c4656;
+  border-radius: 999px;
+  padding: 2px 10px;
+}
+
+.card .button {
+  background: #ffffff;
+  border: 1px solid #2563eb;
+  color: #2563eb;
+}
+
+@container style(--variant: featured) {
+  .card {
+    border-color: #2563eb;
+    box-shadow: 0 16px 40px rgb(37 99 235 / 0.18);
+  }
+  .card .badge {
+    background: #2563eb;
+    color: #ffffff;
+  }
+  .card .button {
+    background: #2563eb;
+    color: #ffffff;
+  }
+}
+
+@container style(--variant: compact) {
+  .card {
+    padding: 12px;
+    border-radius: 10px;
+  }
+  .card .price {
+    font-size: 1rem;
+  }
+}
+```
+
+Wait — there is a subtlety in this example that catches almost everyone the first time. The rule `@container style(--variant: featured) { .card { ... } }` styles the card based on a query evaluated against the card's ancestors. That works here because `--variant` is set on the section, an ancestor of the card. If instead you set `--variant: featured` directly on the card element and expected the card itself to restyle, nothing would happen, because an element cannot query itself. The children of the card — the badge and button — would respond, since the card is their ancestor, but the card's own border would not change. The fix is a small shift in thinking: state lives on a wrapper, and the component responds to its wrapper. In component frameworks this is natural, because the component's root element is usually rendered inside a slot, a list item, or a layout region that can carry the state. When you truly need the state on the same element, setting the property on the component root and querying it from the children still covers most of the visual changes, and the root's own styles can read the same property through `var()` where a value swap is enough.
+
+The payoff of this structure shows up when contexts multiply. A dark section sets `--theme: dark`; a dense table sets `--density: compact`; a featured slot sets `--variant: featured`. A card placed in a featured slot inside a dark section responds to both, because each query checks the inherited computed values independently. No one had to anticipate that combination, write a combined class like `card--featured-dark`, or thread three props through three layers of components. Context composes for free, which is precisely the property that class plumbing lacks and that real interfaces constantly need.
+
+## What you can query today: custom properties only
+
+The specification for style queries is ambitious. In principle, a style query can test any property: `style(display: flex)`, `style(font-weight: bold)`, even `style(color: red)`. In practice, browsers today support querying custom properties only. A query against a standard property simply never matches in current implementations, so `style(display: flex)` is not a tool you can use yet, however tempting it looks. This limitation is deliberate. Custom properties are author-defined state with no layout side effects, which makes them safe to query without risking the circular dependencies that querying, say, `width` or `display` could create. The working group chose to ship the safe, high-value subset first, and that subset turns out to cover the overwhelming majority of contextual styling needs, because context is usually something the author declares rather than something the layout computes.
+
+Within custom properties, there are three forms of query to know. The basic form tests equality with a value: `style(--variant: featured)`. The valueless form tests whether the property has a value at all: `style(--variant)`. And the newer range form compares values with operators: `style(--columns >= 3)`, `style(--level > 2)`, `style(--ratio < 1.5)`. The range form is powerful for numeric state such as a column count, a severity level, or a zoom factor, but its support is younger: it arrived in Chromium 142 and Firefox 151, and Safari does not support it yet, so it should be treated as a progressive enhancement rather than a baseline technique for now.
+
+The valueless form hides a trap worth memorizing. For an unregistered custom property, `style(--variant)` is true whenever the property's computed value is anything other than the guaranteed-invalid value — and since custom properties inherit and are often set somewhere up the tree, the query can be true far more often than you expect. Worse, if you assign the property anywhere in a rule that applies, even to an empty-ish value, descendants may see it as set. The reliable way to use valueless queries is to register the property with `@property` and give it a defined initial value, so that "set" and "unset" have precise meanings. Registration, it turns out, is the key to using style queries with confidence, so it deserves its own discussion.
+
+## Registering properties with @property makes queries predictable
+
+The `@property` rule lets you register a custom property with a syntax, an initial value, and an inheritance flag. For style queries, registration buys you three things. First, typed comparison: a property registered as `<number>` compares numerically, so `--level: 1.0` and `style(--level: 1)` agree, and range queries behave like arithmetic instead of string matching. Second, a guaranteed initial value: every element has a defined computed value even when no ancestor set the property, which makes valueless and equality queries behave predictably instead of depending on whether someone, somewhere, assigned the property. Third, control over inheritance: setting `inherits: false` stops the value from flowing to descendants unless they set it themselves, which is occasionally exactly what you want for state that should apply to one level of context only — though for style queries, where descendants are the ones responding, you will usually keep inheritance on.
+
+```css
+@property --variant {
+  syntax: "<custom-ident>";
+  inherits: true;
+  initial-value: standard;
+}
+
+@property --level {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+```
+
+With `--variant` registered this way, `style(--variant: standard)` is a meaningful query that matches the default state, `style(--variant: featured)` matches only when an ancestor explicitly opted into the featured mode, and a typo like `--variant: fetured` becomes an invalid value that falls back to the initial value instead of silently matching nothing. That last behavior is quietly valuable in a design system: registered properties turn silent failures into defined defaults, and defined defaults are much easier to debug than a query that mysteriously never matches.
+
+Registration also unlocks animation and transitions of custom properties, which pairs beautifully with style queries. When a parent flips `--theme` from light to dark, descendants can transition their colors smoothly because the underlying values are typed. The style query decides which rules apply; the registered property system makes the change between states feel polished rather than abrupt. Neither feature requires the other, but together they make contextual theming feel like a designed system instead of a pile of overrides.
+
+Registered properties are global, so design systems should document their contextual state properties, namespace them if needed, and register them in one place — they are the vocabulary of context in your system.
+
+## Style queries versus the alternatives
+
+It is worth placing style queries next to the other tools that solve nearby problems, because choosing well among them is most of the craft. Media queries respond to the viewport and to user preferences such as `prefers-color-scheme` and `prefers-reduced-motion`; they describe the device and the user, not the component's surroundings. Container size queries respond to the space a component is given; they describe layout context. Style queries respond to author-declared state on an ancestor; they describe semantic context. The `:has()` selector lets a parent respond to its descendants, which is the opposite direction: it answers "what is inside me?" rather than "what surrounds me?" And plain custom properties with `var()` flow values downward for direct consumption, which is ideal when a child needs a value, while style queries are ideal when a child needs to make a decision.
+
+| Technique | Question it answers | Direction | Typical use |
+| --- | --- | --- | --- |
+| Media query | What is the viewport or user preference? | Environment to component | Responsive breakpoints, dark mode preference |
+| Container size query | How much room does my container give me? | Ancestor size to descendant | Component layout that adapts to its slot |
+| Container style query | What mode or state did my ancestor declare? | Ancestor state to descendant | Variants, themes, density, emphasis |
+| `:has()` selector | What do my descendants contain? | Descendant to ancestor | Form group reacting to an invalid field |
+| `var()` consumption | What value did my ancestor set? | Ancestor value to descendant property | Theming tokens, spacing scales |
+
+Seen this way, style queries are not a replacement for anything; they fill a gap that previously forced awkward workarounds. The decision rule is simple. If a child needs a value, pass it with a custom property and consume it with `var()`. If a child needs to branch — different structure, different set of properties, elements shown or hidden — query the state with a style query. If the branch depends on space, use a size query, and if it depends on both space and state, combine them in one `@container` rule. Most mature components end up using several of these together, each for the question it answers best.
+
+## Real-world patterns: themes, density, and emphasis
+
+The patterns that benefit most from style queries are the ones design systems already struggle with. Theming is the headline example. Instead of a `.dark` class that every component must know about, a section declares `--theme: dark`, and each component defines its own dark response next to its base styles. Nested themes work naturally: a light card inside a dark section inside a light page simply sets `--theme: light` on its wrapper, and its descendants follow the nearest declaration. Anyone who has fought specificity wars between `.dark .card` and `.light .card` will recognize how much simpler this is. The component owns its appearance in each theme; the page owns only the decision of which theme each region uses.
+
+Density is the second classic case. Enterprise interfaces often offer comfortable and compact modes, and implementing density with classes means either a global class that every component's stylesheet must reference with long descendant selectors, or a prop threaded through every component in the tree. With style queries, the application shell sets `--density: compact` once, and tables, lists, forms, and toolbars each tighten their own padding, font size, and row height in response. A single region, such as a settings panel, can opt back into comfortable density by setting the property locally, without any component needing to know that the exception exists.
+
+Emphasis and variant systems are the third. Marketing pages constantly feature one item among many: the recommended plan, the highlighted testimonial, the promoted article. Style queries let the list declare which slot is featured while the item component decides what featuring looks like — a stronger shadow, a filled button, a visible badge, a slightly larger title. Because the response lives in the component, the featured treatment stays consistent everywhere the component is featured, and updating the treatment means editing one file instead of hunting down every page that applied a modifier class.
+
+Beyond these, style queries shine wherever state is declared once and consumed in many places: a checkout flow that sets `--step-state: complete` so checkmarks appear and fields collapse; a dashboard that sets `--alert-level: critical` so panels gain warning borders; a reading interface that sets `--reading-mode: focus` so sidebars fade and line length narrows. In each case the alternative is prop drilling or class plumbing, and in each case the style query version is shorter, more local, and easier to reason about, because the question "what happens in this mode?" is answered in the component's own stylesheet.
+
+## Browser support and safe adoption
+
+Style queries for custom properties shipped first in Chromium 111 in March 2023, followed by Safari 18 in September 2024, and Firefox completed the picture with version 151 in May 2026, at which point the feature became Baseline newly available across the major engines. That timeline matters for adoption strategy. The feature is now present in current versions of every major browser, but "newly available" is not the same as "universally present in your audience": users on older Safari versions, older Firefox releases, and embedded web views will still encounter pages without style query support for some time. The right posture is progressive enhancement, and style queries are unusually well suited to it.
+
+The reason is the failure mode. A browser that does not understand `@container style(...)` simply ignores the rules inside it, exactly as it ignores any unknown at-rule. So if your base styles describe a complete, usable default appearance, and style queries only enhance that appearance for particular contexts, unsupported browsers degrade gracefully to the default. The featured card looks like a normal card; the compact table looks comfortable; the dark section — well, here you must be careful. If dark theming is implemented only through style queries, an unsupported browser would show light components on a dark background, which could be unreadable. The safeguard is to pair style queries with `var()` consumption for the essential values: let the section set `--surface` and `--ink` custom properties that components consume directly for background and text color, so the fundamental contrast works everywhere, and use style queries for the structural and decorative responses layered on top. Values through variables, decisions through queries — the same division of labor as before, now doubling as your fallback strategy.
+
+Feature detection deserves a note, because the obvious tool does not work. `@supports` tests properties and values, not at-rules, so there is no direct `@supports` test for style queries. In practice you rarely need one, precisely because the ignore-unknown-rules behavior is the fallback. Where you do need to know, a common trick is to set a custom property inside a style query and read it back from JavaScript with `getComputedStyle`, or to use the query itself to reveal an enhancement-only element. Most teams find they do not need detection at all once the base-plus-enhancement structure is in place.
+
+Two engine quirks are worth knowing. In Safari, the document element itself cannot act as a query container, so state set on `:root` is queried through `body` and below; descendants still see the inherited value, but a rule trying to style `body` itself from a `:root` property will not match. The practical fix is to set page-level state on `body` or a top-level wrapper rather than relying on `:root` as the container, or to accept that the outermost element is styled by other means. The second quirk is the range syntax mentioned earlier: comparisons such as `style(--level > 2)` work in Chromium 142 and Firefox 151 but not yet in Safari, so numeric branching should either be expressed as discrete equality states for now — `--level: high` rather than `--level: 3` — or layered as an enhancement over an equality-based default.
+
+<Callout title="Adopting style queries safely" tone="blue">
+Make the base styles complete without any queries, pass essential theme values through custom properties consumed with `var()`, and let style queries add contextual decisions on top. Browsers without support then show a correct default instead of a broken page.
+</Callout>
+
+## Performance, specificity, and debugging
+
+A reasonable worry with any new conditional system is performance. Style queries ask the browser to track custom property values on ancestors and re-evaluate descendant rules when those values change. In practice, browsers already track custom property inheritance for `var()` resolution, and style query evaluation rides on the same machinery: when a queried property changes on a container, the engine invalidates styles for the affected subtree, much as it does when a class changes on a parent. The cost is proportional to the size of the subtree whose context changed, which is the same cost profile as the class-based approach it replaces. The one habit to avoid is flipping queried properties on a very high ancestor — the application root, say — in response to frequent events like scrolling or pointer movement, because that invalidates styles across the whole page on every change. Contextual state like theme, density, and variant changes rarely, and for rare changes the cost is negligible.
+
+Specificity behaves exactly as it does for media queries: the `@container` condition adds no specificity of its own, so a rule inside a style query competes with rules outside it based on the selector alone, with source order breaking ties. This has a practical consequence for organizing stylesheets. Because `.card` inside a query and `.card` outside it have equal specificity, the contextual rule must come after the base rule to win, which is the natural order if you write base styles first and contextual responses second, ideally in the same file. Cascade layers give you a stronger tool when you need it: placing contextual overrides in a later layer guarantees they win over base styles regardless of order, which many design systems adopt as a convention. Either way, the mental model is familiar — style queries decide whether a rule applies, and the ordinary cascade decides which applicable rule wins.
+
+Debugging style queries is mostly a matter of checking three things in order. First, confirm the property is actually set on an ancestor of the element you are styling, remembering that the element cannot query itself; this single mistake accounts for most "my style query does nothing" reports. Second, confirm the value matches exactly, including case, and consider registering the property so that invalid values fall back visibly instead of failing silently. Third, confirm you are querying a custom property, not a standard property, since the latter never matches in current browsers. Browser developer tools help here: the computed styles pane shows the inherited custom property values on any element, and inspecting the container tells you what value the query is seeing. If the value is right and the query still does not match, check whether a nearer ancestor is shadowing the property with a different value — inheritance means the closest declaration wins, and a wrapper you forgot about may be resetting the state.
+
+## When style queries are the wrong tool
+
+For all their elegance, style queries are not always the answer, and knowing their boundaries keeps a codebase honest. If the state is intrinsic to the component rather than contextual — a button's own disabled state, an accordion item's own open state — it belongs on the component itself, expressed with attributes and pseudo-classes like `:disabled` or `[aria-expanded="true"]`, not declared on a parent for children to query. Style queries are for context imposed from outside; using them for a component's own state fights the direction of the feature and produces the self-query problem immediately.
+
+Similarly, if the response is a single value change, a custom property consumed with `var()` is simpler than a query block. Reaching for `@container style()` to change one color is ceremony without benefit, and it forfeits the fallback advantage that variable consumption gives you in older browsers. Reserve queries for branching: multiple properties changing together, elements appearing or disappearing, layout modes switching. And if the branch depends on information CSS cannot see — data from an API, user permissions, application logic — that decision belongs in your component code, which can then declare the resulting state as a custom property for CSS to query. The clean architecture is that application logic decides what mode the interface is in, writes that decision as state on a container, and style queries translate the state into appearance. Each layer does the job it is good at.
+
+
+## Frequently asked questions
+
+### Do I need to set container-type to use style queries?
+
+No. Every element is a style query container by default, because the default `container-type: normal` allows style queries while opting out of size queries. You only set `container-type: inline-size` or `size` when you also want size queries against that element. For pure style queries, just set the custom property on an ancestor and query it from descendants.
+
+### Why does my style query not style the element that sets the property?
+
+Because a style query is always evaluated against an ancestor of the element being styled, never against the element itself. If a card sets `--variant: featured` on itself, its children can respond to that state, but the card's own styles cannot. Move the state to a wrapper element, or style the card's root through `var()` consumption and reserve the query for its children.
+
+### Can I query regular CSS properties, like display or color?
+
+Not in current browsers. The specification allows style queries against any property, but implementations today support custom properties only, so `style(display: flex)` never matches. Declare the state you care about as a custom property — `--layout: flex`, for example — and query that instead.
+
+### How do style queries differ from container size queries?
+
+Size queries ask how much space a container provides and require `container-type` to be set; style queries ask what value a custom property has on an ancestor and require no setup. They share the `@container` at-rule and can be combined in a single condition, so a component can respond to its available width and its declared mode at the same time.
+
+### Should I register the properties I query with @property?
+
+For anything beyond a quick experiment, yes. Registration gives the property a type, an initial value, and predictable comparison semantics, so defaults are explicit, invalid values fall back instead of failing silently, and numeric or valueless queries behave reliably. Treat the registered properties as your design system's documented vocabulary of context.
+
+### What happens in browsers without style query support?
+
+Rules inside an unsupported `@container style()` block are ignored, so descendants keep their base styles. Design the base appearance to be complete on its own, pass essential theme values through custom properties consumed with `var()`, and treat style queries as the enhancement layer.
+
+## Conclusion
+
+CSS style queries complete a story that container queries began. Size queries freed components from the viewport, letting them respond to the space they are actually given. Style queries free components from class plumbing, letting them respond to the mode their context declares. The mechanism is small — a custom property on an ancestor, a `style()` condition on descendants — but the architectural effect is large: context becomes a named, queryable part of the stylesheet, components own their responses to that context, and combinations of theme, density, and variant compose without anyone having to anticipate them. With support now spanning the major engines, the remaining work is judgment: keeping the vocabulary of state small, registering properties so defaults are explicit, passing essential values through variables, and reserving queries for genuine branching. That same preference for clear, self-contained tools is what Ayman AL Aziz builds into MeridianParagon, where free browser utilities handle the mechanical parts of web work so developers can spend their attention on design decisions like these.
+
+## Free tools to try
+
+These free tools pair nicely with building and refining component styles:
+
+- [CSS Grid & Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — visually build grid and flexbox layouts and copy the generated CSS.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — tune offset, blur, spread, and color to craft the perfect card shadow.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — create smooth CSS gradients for featured surfaces and banners.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — compress your markup by removing unnecessary whitespace and comments.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — shrink your stylesheets for faster loading in production.

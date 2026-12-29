@@ -1,0 +1,250 @@
+import { Callout } from '@/components/Callout';
+
+## The code that writes your code, at compile time
+
+Every Rust developer has used a procedural macro, usually without thinking about it. When you write `#[derive(Debug, Clone, Serialize)]` above a struct, you are invoking one. When you annotate a function with `#[tokio::main]` or `#[test]`, you are invoking one. When a web framework lets you write `#[get("/users")]` above a handler and somehow a router appears, a procedural macro did that work. These little annotations are not compiler magic in the vague sense, and they are not text substitution in the style of the C preprocessor. They are ordinary Rust functions, compiled into a special kind of library, that the compiler loads and runs during compilation. They receive pieces of your source code as structured data, and they return new pieces of source code, which the compiler then treats as if you had written them yourself.
+
+That description sounds simple, and the core idea really is simple: a procedural macro is a function from token stream to token stream. But the consequences are enormous. Because the macro runs at compile time with the full power of Rust available to it, it can parse a struct definition, inspect every field and its type, and generate hundreds of lines of trait implementations that would be tedious and error-prone to write by hand. Because its output is fed back into the compiler's normal pipeline, the generated code is type-checked, borrow-checked, and optimized exactly like handwritten code, with no runtime cost for the abstraction. And because macros operate on tokens rather than on raw text, they respect Rust's syntax and hygiene rules in ways that make them far safer than textual macros in older languages.
+
+This article explains how Rust procedural macros actually work, from the moment the compiler encounters an annotation to the moment generated code is type-checked. We will look at the three kinds of procedural macros, the token stream data model that everything is built on, the standard ecosystem of `proc-macro2`, `syn`, and `quote`, and the practical engineering of writing, testing, and debugging macros that other people can depend on. Along the way we will build real examples, discuss hygiene and error reporting, and finish with guidance on when a procedural macro is the right tool and when a simpler mechanism, such as a declarative macro, a trait, or plain generics, will serve you better. If you have ever wondered what `derive` is really doing, or why macro errors sometimes point at strange locations, or how frameworks achieve their apparently magical ergonomics, this is the machinery underneath.
+
+![Editorial illustration of a Rust compiler pipeline where annotated source code enters a glowing macro forge and expanded trait implementations emerge as structured token streams](/images/how-rust-procedural-macros-work.jpg)
+
+## Where procedural macros sit in the compilation pipeline
+
+To understand procedural macros, it helps to know roughly what the Rust compiler, `rustc`, does with your source files. Compilation begins with lexing: the raw text of a file is split into tokens, the smallest meaningful units of the language, such as identifiers, keywords, punctuation, literals, and lifetimes. Those tokens are parsed into an abstract syntax tree, or AST, which represents items, expressions, types, and patterns as nested structures. Macro expansion happens during and interleaved with parsing: when the parser encounters a macro invocation, it hands the relevant tokens to the macro, receives replacement tokens, and parses those in place. Only after expansion is complete does the compiler move on to name resolution, type checking, borrow checking, and eventually code generation through LLVM.
+
+This ordering explains both the power and the limits of procedural macros. A macro sees syntax, not types. When your derive macro receives a struct definition, it knows the names and written types of the fields, but it does not know what those types resolve to, whether they implement particular traits, or how large they are. That information does not exist yet, because type checking has not run. Conversely, because expansion happens before type checking, the code a macro generates participates fully in everything that follows. If the generated code has a type error, the compiler reports it. If it violates borrowing rules, the borrow checker rejects it. There is no separate, unchecked world for generated code, which is a major reason Rust macros feel safer than code generation approaches that produce files outside the compiler's view.
+
+Procedural macros also explain a structural rule that surprises newcomers: they must live in a crate of their own, declared with `proc-macro = true` in its `Cargo.toml`. The reason is that a procedural macro is, mechanically, a dynamically loaded library that the compiler executes. The compiler needs to build that library first, for the host machine running the compiler, even when cross-compiling for a different target. It then loads the library and calls the macro functions as it expands code in dependent crates. A crate cannot use its own procedural macros, because the macros would need to be compiled before the crate that defines them, a chicken-and-egg problem. This is why ecosystems grow companion crates with names ending in `-derive` or `-macros`: `serde` pairs with `serde_derive`, `thiserror` is itself mostly a macro crate re-exported through a thin facade, and large frameworks split their macro crates from their runtime crates for the same reason. The facade pattern, where the main crate re-exports the macros so users see one dependency, is now so standard that most developers never notice the split.
+
+<Callout title="The one-sentence version" tone="green">
+A Rust procedural macro is a Rust function, compiled into a special library the compiler loads, that receives source code as a stream of tokens during compilation and returns new tokens that the compiler parses, type-checks, and compiles as if you had written them.
+</Callout>
+
+## The three kinds of procedural macros
+
+Rust provides three flavors of procedural macro, distinguished by how they are invoked and what they receive. All three are functions from token stream to token stream, but their signatures and use cases differ.
+
+The first and most familiar is the derive macro, invoked through `#[derive(Name)]` on a struct, enum, or union. A derive macro receives the tokens of the annotated item, the whole struct or enum definition including its other attributes, and returns additional code, typically trait implementations, that is added alongside the original item. Crucially, a derive macro cannot modify or remove the item it annotates; it can only add new items next to it. That restriction is deliberate. It means `#[derive(Debug)]` can never change the meaning of your struct definition itself, which keeps reasoning about code manageable. Derive macros can also declare helper attributes, custom annotations that are allowed on the item and its fields only because the derive is present. When you write `#[serde(rename = "user_name")]` on a field, `serde` is a helper attribute registered by the `Serialize` and `Deserialize` derives, and the compiler permits it precisely because those derives declared it.
+
+The second flavor is the attribute macro, invoked as `#[name]` or `#[name(arguments)]` on an item such as a function, struct, module, or impl block. Unlike a derive, an attribute macro receives two token streams, the arguments inside the parentheses and the annotated item itself, and its output completely replaces the item. This replacement power makes attribute macros the tool for transformation: `#[tokio::main]` rewrites an `async fn main` into a synchronous `main` that builds a runtime and blocks on the original body; `#[test]` registers a function with the test harness; routing attributes in web frameworks wrap a handler function and generate registration code. The flip side of replacement power is responsibility. An attribute macro that drops part of the original item, or emits it in a form that breaks other attributes, produces confusing errors, and the order in which stacked attribute macros expand, outermost first, becomes something users must think about.
+
+The third flavor is the function-like macro, invoked with the familiar bang syntax, `name!(...)`, and usable in item, expression, type, and pattern positions depending on what it expands to. Function-like procedural macros receive the tokens inside the delimiters and return replacement tokens. They are the procedural counterpart of declarative `macro_rules!` macros, chosen when the input syntax is complex enough to deserve a real parser rather than pattern matching. SQL query macros that parse and validate SQL at compile time, HTML templating macros that turn markup-like syntax into builder calls, and regular-expression macros that compile a pattern into a state machine are classic examples. Because the input is arbitrary tokens, a function-like macro can define a small domain-specific language, as long as that language can be lexed as Rust tokens.
+
+| Kind | Invocation | Input | Output replaces or adds |
+| --- | --- | --- | --- |
+| Derive macro | `#[derive(Name)]` | The annotated struct, enum, or union | Adds new items beside the original |
+| Attribute macro | `#[name(args)]` | Arguments plus the annotated item | Replaces the annotated item entirely |
+| Function-like macro | `name!(...)` | Tokens inside the delimiters | Replaces the invocation |
+
+Choosing among the three is usually dictated by the ergonomics you want. If users are annotating a data type to gain behavior, derive is right, and its add-only restriction is a feature. If users are annotating a function or module to transform how it runs, an attribute macro fits. If users are writing a little language inline, function-like is the natural shape. Many mature crates use more than one: a framework might offer a derive for request types, an attribute for handlers, and a function-like macro for building routes.
+
+## Token streams: the data model underneath everything
+
+Everything a procedural macro touches is a token stream, so it is worth understanding exactly what that is. A `TokenStream`, from the compiler's built-in `proc_macro` crate, is a sequence of token trees. A token tree is one of four things: an identifier, such as `struct`, `User`, or `count`; a punctuation character, such as `+`, `::` being two punctuation tokens, or `->`; a literal, such as `42`, `"hello"`, or `3.14`; or a group, a delimited sequence of token trees wrapped in parentheses, brackets, braces, or an invisible delimiter that exists only for hygiene purposes. This recursive structure is the key insight. The compiler has already lexed the source and matched delimiters before your macro runs, so your macro never sees unbalanced parentheses or unterminated strings. It sees a tree it can walk.
+
+```rust
+// The tokens of:  struct Point { x: i32, y: i32 }
+// roughly form this token tree sequence:
+//
+// Ident("struct") Ident("Point") Group(Brace, [
+//     Ident("x") Punct(':') Ident("i32") Punct(',')
+//     Ident("y") Punct(':') Ident("i32") Punct(',')
+// ])
+```
+
+Notice what is not in this representation. There are no comments; they are stripped during lexing, except documentation comments, which become `#[doc = "..."]` attributes. There is no whitespace information beyond what spans record. There is no type information, no resolved paths, no knowledge of what `i32` means beyond its spelling. A macro that wants to understand a struct must parse these tokens into a richer structure itself, which is exactly what the `syn` crate does, as we will see shortly.
+
+Each token also carries a span, metadata recording where in the source it came from. Spans are the unsung heroes of macro ergonomics. When generated code contains an identifier whose span points into the user's source, error messages underline the user's code, and tools like rust-analyzer can navigate from generated code back to definitions. When a macro creates fresh identifiers, it chooses their spans, and that choice determines both error locations and hygiene behavior. A span also carries a syntax context, an invisible tag recording which macro expansion a token came from. Hygiene, Rust's system for preventing accidental name capture between macro-generated code and user code, is implemented through these contexts. Two identifiers with the same spelling but different syntax contexts are different names as far as resolution is concerned, at least for local variables and labels, which is why a macro can introduce a temporary variable named `result` without colliding with a user's variable of the same name, provided it creates the identifier with the right span.
+
+<Callout title="Syntax in, syntax out" tone="blue">
+Procedural macros operate before type checking. They can inspect how code is written, including field names, written types, and attributes, but they cannot ask what a type resolves to or whether it implements a trait. Generated code that needs such knowledge must express it as ordinary Rust, such as a trait bound, and let the type checker answer.
+</Callout>
+
+## The standard toolkit: proc-macro2, syn, and quote
+
+In principle you could write a procedural macro using only the compiler's `proc_macro` crate, walking token trees by hand and assembling output token by token. In practice, almost nobody does, because the ecosystem provides three crates that together form a complete workbench, and understanding them is understanding how real macros are built.
+
+The first is `proc-macro2`. The compiler's `proc_macro` types have an awkward restriction: they can only be used inside a macro invocation running within the compiler, which makes code that manipulates them impossible to unit test in an ordinary test binary. `proc-macro2` provides mirror types, `TokenStream`, `Ident`, `Span`, and friends, that work anywhere, with conversions to and from the compiler's types at the boundary. The standard pattern is to write all macro logic against `proc-macro2` and `syn`, and keep the actual `#[proc_macro_derive]` function as a thin shell that converts input, calls the logic, and converts output back. This makes the logic testable, reusable, and independent of compiler internals.
+
+The second is `syn`, a parser for Rust syntax. `syn` turns a token stream into a richly typed abstract syntax tree: `DeriveInput` for a struct or enum being derived upon, `ItemFn` for a function, `Expr` for expressions, `Type` for types, and hundreds of other node types that mirror Rust's grammar. Parsing with `syn` means your macro works with structured data, fields with names and types and attributes already separated, instead of scanning punctuation. `syn` is also a printer: its AST nodes implement `ToTokens`, so they can be turned back into token streams, which means a macro can parse an item, modify part of the tree, and emit the whole thing. Feature flags control how much of the grammar `syn` parses, so a derive macro that only needs `DeriveInput` can avoid compiling the full expression grammar, a meaningful saving in compile time, since macro crates are compiled on every clean build of every dependent project.
+
+The third is `quote`, which solves the output side. Writing token streams by hand is miserable; `quote!` lets you write a template that looks like Rust code, with interpolation holes marked by `#`, and produces a token stream. Inside a `quote!` block, `#name` splices in the value of a variable, `#(#items),*` repeats a pattern over a collection with separators, and the rest is taken literally as tokens. Together, `syn` for input and `quote` for output give macro authors a workflow that feels like writing a small compiler front end: parse, analyze, generate.
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, DeriveInput};
+
+#[proc_macro_derive(Describe)]
+pub fn derive_describe(input: TokenStream) -> TokenStream {
+    // Parse the annotated item into a structured AST.
+    let input = parse_macro_input!(input as DeriveInput);
+    let name = &input.ident;
+
+    // Generate an impl block, interpolating the type name.
+    let expanded = quote! {
+        impl #name {
+            pub fn describe(&self) -> &'static str {
+                stringify!(#name)
+            }
+        }
+    };
+
+    TokenStream::from(expanded)
+}
+```
+
+This tiny derive, applied to `struct User { ... }`, generates an inherent `describe` method returning `"User"`. Real derives follow the same skeleton with more analysis in the middle: match on whether the input is a struct, enum, or union; iterate over fields or variants; parse helper attributes for options; collect generated fragments; and splice them into a final `quote!`. The skeleton is so universal that recognizing it makes reading other people's macro crates much easier. The notable parts are always the analysis and the shape of the generated code, not the plumbing.
+
+## A realistic derive, step by step
+
+Let us build something closer to a real-world macro: a derive that generates a builder pattern for a struct, or, to keep the example focused, a derive that implements a `FieldNames` trait returning the names of a struct's fields. This is the kind of metadata generation that serialization, ORM, and form libraries all need, and it exercises the full workflow.
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, Data, DeriveInput, Fields};
+
+#[proc_macro_derive(FieldNames)]
+pub fn derive_field_names(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    let name = &input.ident;
+
+    let fields = match &input.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(named) => &named.named,
+            _ => {
+                return syn::Error::new_spanned(
+                    &input,
+                    "FieldNames only supports structs with named fields",
+                )
+                .to_compile_error()
+                .into();
+            }
+        },
+        _ => {
+            return syn::Error::new_spanned(
+                &input,
+                "FieldNames only supports structs",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+
+    let field_names: Vec<String> = fields
+        .iter()
+        .map(|f| f.ident.as_ref().unwrap().to_string())
+        .collect();
+    let count = field_names.len();
+
+    let expanded = quote! {
+        impl #name {
+            pub const FIELD_NAMES: [&'static str; #count] =
+                [#(#field_names),*];
+        }
+    };
+
+    TokenStream::from(expanded)
+}
+```
+
+Several details in this example generalize to nearly every macro you will write. First, error handling is explicit and user-facing. When the input is not a shape the macro supports, the macro returns a `compile_error!` token stream built from a `syn::Error` whose span points at the offending item. The user sees a clean diagnostic underlining their struct, with a message explaining the restriction, instead of a panic inside the macro, which the compiler would report as an opaque "proc macro panicked" failure. Good macro authors treat error messages as part of the API, because for many users the error message is the documentation they actually read.
+
+Second, generics are the silent complexity. Our example ignores them, which means it breaks on `struct Wrapper<T> { value: T }`, generating an impl that mentions `Wrapper` without its type parameter. Handling generics correctly means splitting the input's generics into the three pieces an impl needs, using `input.generics.split_for_impl()`, which yields the impl generics, the type generics, and the where clause, and splicing each into the right place. It also raises a design question that every derive must answer: what bounds to require? A derive that generates code calling a method on each field typically adds bounds requiring each field type to implement the relevant trait. Adding bounds to type parameters is the simple approach, but it can be over-restrictive, demanding bounds that the generated code does not actually need for every parameter. The sophisticated approach, used by `serde`, adds bounds based on how each parameter is actually used in field types. This is one of the places where derive quality separates mature crates from quick hacks, and where users feel the difference as mysterious "trait not implemented" errors mentioning types they never wrote.
+
+Third, the generated code must be robust to the user's environment. If generated code refers to a trait or type by a bare name, that name must resolve in the user's module, which it may not. Well-behaved macros refer to items through absolute paths anchored at the crate that defines them, often via a re-export trick: the facade crate re-exports its dependencies under a hidden module, and generated code refers to `::mycrate::__private::SomeTrait`, guaranteeing resolution regardless of what the user has imported. Similarly, generated code should avoid assuming a prelude beyond the standard one, should qualify method calls to avoid ambiguity when users have their own traits in scope, and should use fully qualified syntax, `<Type as Trait>::method(...)`, when there is any chance of collision. These hygiene-adjacent disciplines are invisible when they work and infuriating when they do not, which is why experienced macro authors are conservative about every name they emit.
+
+## Attribute and function-like macros in practice
+
+Attribute macros reward a closer look because their replacement semantics create both their power and their pitfalls. Consider a simplified timing attribute that wraps a function body with measurement code:
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, ItemFn};
+
+#[proc_macro_attribute]
+pub fn timed(_args: TokenStream, input: TokenStream) -> TokenStream {
+    let mut function = parse_macro_input!(input as ItemFn);
+    let block = &function.block;
+    let name = function.sig.ident.to_string();
+
+    let wrapped = quote! {
+        {
+            let __start = ::std::time::Instant::now();
+            let __result = (|| #block)();
+            eprintln!("{} took {:?}", #name, __start.elapsed());
+            __result
+        }
+    };
+    function.block = syn::parse2(wrapped).expect("valid block");
+    TokenStream::from(quote!(#function))
+}
+```
+
+Even this sketch surfaces real design questions. Wrapping the body in a closure changes the meaning of `return` statements inside it: a `return` that was meant to exit the function now exits only the closure, silently altering behavior. Serious instrumentation macros therefore generate code that preserves control flow, often by renaming the original function and emitting a wrapper with the original signature that calls it. Async functions complicate matters further, since timing must measure the future's execution, not its creation, which is why `#[tokio::main]` and tracing instrumentation macros contain careful handling of `async` signatures. Attribute macros must also preserve the item's visibility, documentation, other attributes, and generics, and decide what to do when applied to something unexpected. The general lesson is that transforming code is harder than generating code beside it, and attribute macros should be as small and predictable as their purpose allows.
+
+Function-like macros, by contrast, shine when the input is a small language. A macro that parses a route pattern such as `route!(GET /users/:id)` or a query in a domain syntax can validate structure at compile time, produce excellent errors pointing at the exact offending token, and generate efficient code with no runtime parsing. The parsing itself is usually done with `syn`'s `Parse` trait: you define structs representing your grammar and implement parsing for them, composing `syn`'s built-in parsers for identifiers, literals, and punctuation. This is where `syn` stops being merely a Rust parser and becomes a parser-combinator library for token streams, and it is why compile-time-checked SQL, HTML templates, and configuration languages in Rust feel so polished. The trade-off is that every custom syntax is a language users must learn and tools must understand; rust-analyzer and formatters handle macro interiors with varying grace, so a domain syntax should earn its keep by catching errors or removing boilerplate that ordinary Rust syntax cannot.
+
+## Hygiene, spans, and why names do not collide
+
+Hygiene deserves its own discussion because it is the property that makes Rust macros composable, and because misunderstanding it produces a distinctive class of bugs. In an unhygienic macro system, like the C preprocessor, a macro that introduces a variable named `tmp` will capture or be captured by a user's `tmp`, and the resulting bugs depend on names the macro author never saw. Rust's hygiene system attaches a syntax context to identifiers, recording the expansion that produced them. When the compiler resolves a local variable, it considers both spelling and context, so a macro-introduced `tmp` and a user-written `tmp` are distinct bindings that cannot interfere.
+
+Spans also drive the quality of diagnostics beyond hygiene. When generated code fails to type-check, the compiler underlines the span of the relevant tokens. If those tokens came from the user's input, because the macro spliced pieces of the parsed AST into its output, the underline lands on the user's field or type, exactly where they can act. If the tokens were invented by the macro with call-site spans, the underline covers the whole macro invocation, which is less precise but still comprehensible. The worst outcome, errors pointing inside the macro crate's own source, happens when spans are mishandled, and it is a reliable sign of a macro that was not tested from a user's perspective. Tools help here: `cargo expand` prints the fully expanded code for a crate, letting authors and users see exactly what a macro generated, and it is the single most valuable debugging tool in the macro author's kit. Reading expansions of popular derives is also the fastest way to learn idioms, because you see the generated code that thousands of projects depend on.
+
+## Compile time, caching, and the cost of macros
+
+Procedural macros are not free, and their cost structure shapes how ecosystems use them. A macro crate and its dependencies, typically `syn`, `quote`, and `proc-macro2`, must be compiled for the host before any crate using the macro can be expanded. `syn` in particular is a large crate, and although its feature flags let authors trim the grammar, a full-featured `syn` is a noticeable chunk of a clean build. This is why macro authors are encouraged to enable only the `syn` features they need, why some high-profile crates have invested in lighter parsers or in `syn` alternatives for narrow jobs, and why the community tracks macro compile time as a real cost rather than an afterthought. Once built, running the macro itself is usually fast; parsing a struct and generating an impl is trivial next to type checking and code generation. The expansion happens on every build where the using crate is recompiled, however, and incremental compilation treats macro output as part of the crate, so a macro that generates enormous amounts of code imposes type-checking and code-generation costs on every downstream build.
+
+## Testing and debugging macros like a professional
+
+Because macros generate code, testing them means testing generated code, and the ecosystem has converged on a few effective techniques. The lightest is the trybuild crate, which compiles small test files and compares the compiler's output against saved snapshots. For success cases, the file must compile; for failure cases, the saved `.stderr` snapshot must match the actual diagnostic, which turns error-message quality into a regression-tested property. This is how mature macro crates guarantee that a refactoring did not degrade their errors. Snapshot testing of expansions is the complementary technique: expand a representative input, format the output, and diff it against a golden file, so unintended changes in generated code are caught in review.
+
+## When to reach for a procedural macro, and when not to
+
+With the machinery understood, the design question becomes when this power is warranted. Procedural macros earn their complexity when there is a structural pattern repeated across many types or functions, where the generated code is a mechanical function of the annotated item's shape. Deriving trait implementations from field structure, generating builders, registering handlers, validating a domain syntax at compile time: these are the canonical wins, because the alternative is boilerplate that humans write badly and maintain worse. Macros also shine when compile-time validation can turn runtime failures into build errors, as with checked SQL queries or route patterns, because moving an error earlier is almost always a kindness to the person who would otherwise debug it in production.
+
+They are the wrong tool when the pattern can be expressed with ordinary language features. If a trait with a default implementation, a generic function, or a declarative `macro_rules!` macro solves the problem, prefer it: declarative macros are defined in the same crate that uses them, need no extra dependency, compile faster, and are easier for users to inspect. Procedural macros are also wrong when the generated code is so clever that users cannot predict it, because unpredictability breaks the mental model that makes Rust code maintainable; a macro should feel like a tireless assistant writing the obvious code, not like a second language hiding inside the first. Finally, macros are wrong when they need information that only type checking provides, such as which trait a type implements, because that information is unavailable at expansion time, and workarounds based on naming conventions are fragile. In those cases, the idiomatic answer is to generate code that asks the type system, through bounds and specialization-like patterns, rather than trying to guess its answers during expansion.
+
+## Frequently asked questions
+
+### What is the difference between declarative and procedural macros?
+
+Declarative macros, defined with `macro_rules!`, work by pattern matching on token trees and substituting templates. They are defined in ordinary crates, need no extra compilation step, and are ideal for repetitive syntax patterns. Procedural macros are Rust functions compiled into a special library that the compiler loads and executes; they can parse input into a full syntax tree, run arbitrary logic, and generate code programmatically. Choose declarative macros first, and reach for procedural macros when you need real parsing, inspection of item structure such as struct fields, or complex generation logic.
+
+### Why must procedural macros live in their own crate?
+
+Because the compiler must build the macro as a library for the host machine and load it before expanding code that uses it. A crate cannot use its own procedural macros, since the macros would need to exist before the crate defining them is compiled. The standard solution is a dedicated macro crate, often re-exported through a facade crate so users see a single dependency and a single import path.
+
+### Can a procedural macro see types or trait implementations?
+
+No. Macros run during parsing and expansion, before name resolution and type checking. They see syntax: names as written, field types as written, attributes, and structure. They cannot determine what a type resolves to or whether it implements a trait. Generated code that depends on such facts must express the dependency as ordinary Rust, such as trait bounds, and let the type checker verify it.
+
+### What do syn and quote each do?
+
+`syn` parses token streams into a structured abstract syntax tree of Rust code, so a macro can inspect fields, variants, signatures, and attributes as typed data instead of scanning punctuation. `quote` does the reverse: it lets you write a template that looks like Rust code, with `#` interpolation holes, and produces a token stream. Together with `proc-macro2`, which provides testable token types outside the compiler, they form the standard toolkit for writing procedural macros.
+
+### How do I see what a macro actually generated?
+
+Use `cargo expand`, which prints your crate's code after macro expansion, formatted for reading. It is the fastest way to debug surprising errors, verify that a derive generated the bounds and paths you expected, and learn idioms by reading the expansions of well-known derives. For a single item, you can also ask the compiler for expanded output with nightly flags, but `cargo expand` is the practical everyday tool.
+
+### Do procedural macros slow down the final program?
+
+No. Macros run at compile time, and the code they generate is compiled and optimized like handwritten code. There is no runtime interpreter, registry, or overhead unless the generated code itself introduces some, for example by allocating or registering handlers. The costs of macros are paid during compilation, in build time and in the volume of generated code the compiler must process, not at runtime.
+
+## Conclusion
+
+Rust procedural macros are best understood as small compilers that live inside the big one. The compiler lexes your code into token trees, hands the relevant pieces to a Rust function it has loaded from a macro crate, and parses whatever tokens that function returns, subjecting the result to the full rigor of name resolution, type checking, and borrow checking. Derive macros add implementations beside a type, attribute macros transform items, and function-like macros give small domain languages a compile-time home. The `proc-macro2`, `syn`, and `quote` toolkit turns this mechanism into a practical workflow of parsing, analyzing, and generating, while spans and hygiene keep generated names from colliding with yours and keep error messages pointed at code you can fix. The costs are real but bounded: an extra crate, compile-time weight, and a responsibility for error quality that macro authors must take seriously. Used where structural repetition or compile-time validation justifies them, and avoided where traits, generics, or declarative macros suffice, procedural macros remove mechanical work without removing safety, which is the central bargain of Rust itself. That same bargain, automating the mechanical so people can focus on the meaningful, is what Ayman AL Aziz builds into MeridianParagon, where free browser tools handle formatting, conversion, and cleanup tasks in seconds, right where you work.
+
+## Free tools to try
+
+These free tools pair nicely with the code and data you handle while building Rust projects:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and clean up source code for readability before sharing or reviewing it.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed code structures for your language of choice.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — build and debug regular expressions against sample text in real time.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries into a clean, consistent, readable layout.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes for text and data to verify integrity at a glance.

@@ -1,0 +1,247 @@
+import { Callout } from '@/components/Callout';
+
+## Reading your code before the compiler finishes with it
+
+Every serious Kotlin codebase eventually relies on code that nobody wrote by hand. A Room database generates its implementation from an annotated interface. A dependency injection framework wires together objects whose constructors it discovered by scanning annotations. A JSON library produces adapters for data classes it has never seen before. In each case, some tool had to look at your source code during compilation, understand the declarations it found there, and write new source files that the compiler then compiled as if you had typed them yourself. That tool is an annotation processor, and in the Kotlin world the modern way to build one is Kotlin Symbol Processing, universally known as KSP.
+
+KSP is an API, developed by Google, that lets a library inspect Kotlin declarations — classes, functions, properties, types, annotations — directly, in Kotlin's own terms, and generate new files in response. It exists because the older route, kapt, forced Kotlin code through a Java-shaped funnel: kapt generated Java stub files from your Kotlin sources and then ran Java annotation processors against those stubs. That worked, and it carried the ecosystem for years, but it was slow, it lost Kotlin-specific information in translation, and it could not participate in Kotlin Multiplatform at all. KSP removes the translation layer. The processor runs inside the Kotlin compilation itself, sees symbols as the Kotlin compiler sees them, and generates code that flows back into the same build.
+
+This article explains how KSP actually works under the hood: the symbol model it exposes, the processing rounds it runs, how incremental compilation decides what can be skipped, and how it compares with kapt and with compiler plugins. We will walk through writing a small processor end to end, look at how major libraries such as Room use the API in production, and finish with the practical engineering — Gradle setup, debugging, and performance habits — that separates a processor that merely works from one that keeps a large build fast.
+
+![Editorial illustration of Kotlin source code flowing through a glowing compiler pipeline of symbol nodes and gears into generated source files and class diagrams](/images/how-kotlin-symbol-processing-works.jpg)
+
+## Why annotation processing exists at all
+
+Annotation processing solves a specific, recurring problem: boilerplate that is mechanical, derivable from declarations you already wrote, and painful to maintain by hand. Consider a data class representing a user profile. Serializing it to JSON by hand means writing field-by-field conversion code that must be updated every time a field is added, renamed, or retyped — and if you forget, the bug is silent. A processor that reads the data class and generates the adapter eliminates that entire class of error. The generated code is ordinary Kotlin or Java, checked by the same compiler, visible in your IDE, and debuggable with ordinary tools. That last point matters more than it might seem: unlike runtime reflection, which discovers structure while the app is running and pays for it in startup time and obfuscation headaches, annotation processing moves the work to build time, where it costs nothing at runtime and where mistakes surface as compile errors instead of crashes.
+
+The Java ecosystem standardized this idea decades ago with the annotation processing API in `javax.annotation.processing`, where processors receive elements representing declarations and generate new source files through a filer. When Kotlin arrived, libraries written for Java — Dagger, Room's first incarnation, Moshi's codegen — needed to work with Kotlin sources, and kapt (the Kotlin Annotation Processing Tool) was the bridge. Kapt compiles your Kotlin code into Java stub files: skeleton `.java` files that preserve the declarations Java processors expect to see, with method bodies emptied out. The Java processor then runs against those stubs exactly as it would against real Java code, and the files it generates are compiled together with your Kotlin sources.
+
+The bridge worked, but it exacted a price on every build. Generating stubs means running a substantial part of the Kotlin compiler frontend just to produce throwaway files, then running the Java compiler's processing machinery, then compiling everything for real. Google reported that builds using KSP instead of kapt could be up to twice as fast, and anyone who has profiled a large Android build has seen kapt tasks near the top of the list. Worse, the stub translation is lossy. Kotlin features with no Java equivalent — suspend functions, type aliases, extension functions, nullable types with precise variance, sealed hierarchies in their full form — are approximated or erased in stubs, so processors either could not see them or saw a distorted version. And because kapt is fundamentally a JVM-and-Java mechanism, it has nothing to offer Kotlin Multiplatform targets such as iOS or JavaScript, where there is no Java compiler in the picture at all.
+
+<Callout title="The one-sentence version" tone="green">
+KSP is a Kotlin-native API that lets libraries inspect your declarations as compiler symbols during compilation and generate new source files in response — no Java stubs, no reflection, and full access to Kotlin-specific language features.
+</Callout>
+
+## The symbol model: declarations as data
+
+The heart of KSP is its symbol model, a set of interfaces in the `com.google.devtools.ksp.symbol` package that describe your code the way the Kotlin compiler understands it. Where the Java API talks about elements and type mirrors, KSP talks about declarations and types in Kotlin vocabulary. A `KSClassDeclaration` represents a class, interface, object, enum, or annotation class, and exposes its kind, its modifiers, its type parameters, its primary constructor, its supertypes, and the declarations nested inside it. A `KSFunctionDeclaration` describes a function, including whether it is suspending, whether it is an extension, and what its parameters and return type are. A `KSPropertyDeclaration` covers properties, with accessors, mutability, and backing-field information. Every declaration knows its package, its qualified name, its annotations with their argument values, its visibility, and the file it came from.
+
+Types get the same first-class treatment. A `KSType` knows its declaration, its type arguments with their variance, and whether it is marked nullable — information that simply does not exist in a Java stub, where `String` and `String?` collapse into the same type with maybe an annotation attached. Type references (`KSTypeReference`) preserve how the type was written in source, while resolved types give you the semantic meaning after aliases and substitutions are worked out. This distinction is a recurring theme in the API: KSP gives you both the syntactic view, close to the source text, and the resolved semantic view, and lets the processor choose whichever it needs.
+
+The entry point for finding things is the `Resolver`. A processor asks the resolver for symbols annotated with a particular annotation, for declarations in a package, for a class by its qualified name, or for all files in the current compilation. This query-driven design is a deliberate contrast with the Java API and with compiler plugins: instead of walking the entire syntax tree and filtering, the processor declares what it cares about and KSP hands it exactly those symbols. The resolver also answers type questions — assignability, supertype relationships, star projections — so a processor can ask "does this class implement that interface?" without reimplementing the type system.
+
+```text
+Your Kotlin sources
+        |
+        v
+Kotlin compiler frontend  ---- symbols ---->  Your KSP processor
+        ^                                          |
+        |                                          | queries Resolver
+        |                                          | inspects KSClassDeclaration etc.
+        |                                          v
+        +----------- generated .kt files ----  CodeGenerator
+```
+
+One boundary is absolute, and understanding it prevents a great deal of confusion: KSP processors can generate new code, but they cannot modify existing code. A processor cannot add a method to your class, rewrite a function body, or change a type. It reads declarations and writes new files. This is a deliberate design decision shared with Java annotation processing, and it keeps the mental model simple — the code you wrote is the code that runs, plus clearly separated generated files you can open and read. If you need to transform existing code, you need a compiler plugin, which is a far more powerful and far more fragile tool, as we will discuss later.
+
+## Rounds, deferral, and generated code feeding back in
+
+Compilation with KSP proceeds in rounds. In the first round, your processor sees the symbols from your original sources. It generates files. Those generated files may themselves contain annotations that other processors — or the same processor — need to handle, so KSP runs another round in which the newly generated symbols are visible. Rounds continue until a round produces no new files, at which point compilation proceeds with the complete set of sources. This round-based design is inherited from Java annotation processing, and it is what allows processors to compose: a dependency injection processor can generate a component class that a second processor then processes further, without either knowing about the other.
+
+The subtlety is that in an early round, a symbol may reference a type that does not exist yet because another processor has not generated it. A class annotated for injection might depend on a generated factory that will only appear in round two. If your processor tries to resolve that type in round one, resolution fails or returns an error type, and naive processors crash or generate broken code. KSP's answer is deferral: the `process` function returns a list of symbols it could not handle yet, and KSP presents those symbols again in the next round, when more of the program exists. The companion helper is validation — `symbol.validate()` checks whether all types referenced by a declaration resolve successfully, and the standard pattern is to defer any symbol that does not validate, rather than guessing. Getting this right is the difference between a processor that works on a toy project and one that survives a real codebase where five processors interact.
+
+There is a second, quieter contract around rounds: a processor must not generate the same file twice, and it should only generate a file once it has everything it needs. KSP enforces this by throwing an exception if a processor tries to create a file that already exists. Combined with deferral, the discipline is: wait until your inputs are complete, then write each output exactly once. Processors that aggregate information across many symbols — generating one registry file listing every annotated class, for example — face an extra question: when is the set complete? The answer is the `finish` callback, invoked after the last round, which is where aggregating processors write their summary files. But code generated in `finish` cannot itself be processed further, so aggregating processors must be designed with that finality in mind.
+
+<Callout title="Defer, do not guess" tone="blue">
+The most common KSP bug is treating an unresolvable type as a fatal error instead of a signal to wait. If a symbol does not validate in the current round, return it from `process` and let KSP present it again once the missing generated code exists.
+</Callout>
+
+## Writing a processor: the moving parts
+
+A KSP processor has three pieces: a provider, the processor itself, and a service registration that lets KSP discover it. The provider implements `SymbolProcessorProvider` and creates processor instances, receiving the environment — options passed from Gradle, the code generator, and a logger. The processor implements `SymbolProcessor`, whose `process` function receives the resolver and returns deferred symbols. Discovery uses the standard Java service loader mechanism: a file under `META-INF/services` naming the provider class. That is the entire skeleton; everything else is your logic.
+
+Here is a minimal but realistic example. Suppose we want every class annotated with `@JsonSerializable` to get a generated `toJson` extension function. The processor finds annotated classes, reads their properties, and writes a file per class.
+
+```kotlin
+class JsonProcessor(
+    private val codeGenerator: CodeGenerator,
+    private val logger: KSPLogger,
+) : SymbolProcessor {
+
+    override fun process(resolver: Resolver): List<KSAnnotated> {
+        val symbols = resolver
+            .getSymbolsWithAnnotation("com.example.JsonSerializable")
+            .filterIsInstance<KSClassDeclaration>()
+
+        val deferred = mutableListOf<KSAnnotated>()
+        for (symbol in symbols) {
+            if (!symbol.validate()) {
+                deferred += symbol
+                continue
+            }
+            generateSerializer(symbol)
+        }
+        return deferred
+    }
+
+    private fun generateSerializer(cls: KSClassDeclaration) {
+        val packageName = cls.packageName.asString()
+        val className = cls.simpleName.asString()
+        val properties = cls.getAllProperties()
+            .filter { it.isPublic() }
+            .toList()
+
+        val file = codeGenerator.createNewFile(
+            dependencies = Dependencies(aggregating = false, cls.containingFile!!),
+            packageName = packageName,
+            fileName = className + "Json",
+        )
+        file.writer().use { out ->
+            out.appendLine("package $packageName")
+            out.appendLine()
+            out.appendLine("fun $className.toJson(): String {")
+            out.appendLine("    return buildString {")
+            out.appendLine("        append(\"{\")")
+            properties.forEachIndexed { index, prop ->
+                val name = prop.simpleName.asString()
+                val comma = if (index < properties.lastIndex) "," else ""
+                out.appendLine(
+                    "        append(\"\\\"$name\\\": \\\"\" + $name + \"\\\"$comma\")"
+                )
+            }
+            out.appendLine("        append(\"}\")")
+            out.appendLine("    }")
+            out.appendLine("}")
+        }
+    }
+}
+
+class JsonProcessorProvider : SymbolProcessorProvider {
+    override fun create(environment: SymbolProcessorEnvironment): SymbolProcessor =
+        JsonProcessor(environment.codeGenerator, environment.logger)
+}
+```
+
+Several details in this small example carry real weight. The `Dependencies` argument tells KSP which source files the generated file depends on, which is the foundation of incremental processing discussed below; getting it wrong silently destroys build performance or, worse, correctness. The `validate` check and deferral list implement the round discipline. And the string-template code generation, while fine for an illustration, is exactly what production processors avoid: most use KotlinPoet, Square's code generation library, which models files, types, and functions as objects and handles imports, formatting, and name collisions automatically. Hand-rolled string building breaks the moment a property name collides with a keyword or a type needs an import you forgot; KotlinPoet's `FileSpec` and `TypeSpec` builders exist precisely to absorb those edge cases, and its KSP integration can convert a `KSType` directly into a KotlinPoet `TypeName`.
+
+The processor itself is compiled as a separate module — typically a plain JVM library — and applied to the consuming module through Gradle. The consuming build applies the KSP plugin and adds the processor to the `ksp` configuration:
+
+```kotlin
+plugins {
+    kotlin("jvm") // or kotlin("android"), or multiplatform
+    id("com.google.devtools.ksp") version "2.0.21-1.0.27"
+}
+
+dependencies {
+    implementation(project(":annotations"))
+    ksp(project(":processor"))
+}
+
+ksp {
+    arg("json.indent", "2") // options reach the processor via environment
+}
+```
+
+Note the version format: KSP versions are paired with Kotlin versions, because KSP hooks into compiler internals that change between Kotlin releases. The first part of the version is the Kotlin version it targets, the second is KSP's own release number. This coupling is the single most common source of KSP build failures — upgrading Kotlin without upgrading KSP, or vice versa — and it is why many teams pin both together in a version catalog and upgrade them in the same commit.
+
+## Incremental processing: why dependencies matter
+
+Annotation processing has a reputation for making builds slow, and the main defense is incrementality: when you change one file, the build should redo only the work affected by that change. KSP supports incremental processing, but it cannot magically know what your processor read. That knowledge comes from the `Dependencies` you declare when creating each file. When you create a generated file, you state which source files it was derived from, and whether it is isolating or aggregating. An isolating output depends only on its listed inputs: if none of those inputs changed, KSP can keep the previously generated file and skip your processor for that symbol entirely. An aggregating output depends on the whole compilation — a registry listing every annotated class is the canonical example — so any relevant change forces regeneration.
+
+This declaration is a contract, and breaking it has two failure modes, both nasty. Declare too few dependencies, and KSP may reuse a stale generated file after an input you secretly read has changed, producing wrong code with no error. Declare aggregating when isolating would do, and every edit anywhere re-runs your processor over everything, quietly taxing every build. The discipline production processors follow is to track precisely which files contributed to each output — including files of supertypes and referenced types, not just the annotated class itself — and to prefer isolating outputs wherever the design allows. Room, for instance, generates per-database and per-entity outputs with careful dependency tracking, which is part of why large Room codebases rebuild quickly despite heavy code generation.
+
+KSP also caches across builds and integrates with Gradle's up-to-date checks: if neither sources nor processor nor options changed, the KSP task is skipped altogether. The practical upshot for library authors is that incremental correctness is a feature you must design for, not a default you inherit. Test it deliberately: change a property in an annotated class and confirm the generated file updates; change an unrelated file and confirm your processor does not rerun. Teams that skip this testing ship processors that either corrupt builds intermittently or make every build pay full price, and both outcomes erode trust in code generation generally.
+
+## KSP versus kapt versus compiler plugins
+
+It helps to place KSP among its alternatives, because the three tools overlap in purpose but differ sharply in power, stability, and cost.
+
+| Aspect | kapt | KSP | Kotlin compiler plugin |
+| --- | --- | --- | --- |
+| Input model | Java stubs generated from Kotlin | Kotlin symbols directly | Full compiler IR and frontend |
+| Kotlin features visible | Approximated or lost | Native: nullability, suspend, aliases | Everything, including bodies |
+| Can modify existing code | No | No | Yes |
+| Multiplatform support | No, JVM only | Yes | Yes, with per-target work |
+| API stability | Stable Java API | Stable, versioned with Kotlin | Internal, breaks across releases |
+| Build speed | Slowest, stub generation | Up to about 2x faster than kapt | Fast, but complex to write |
+| Typical use | Legacy Java processors | Code generation from annotations | Language extensions, Compose compiler |
+
+Kapt remains relevant only where a processor exists solely as a Java processor and has not been ported. The ecosystem has largely moved: Room, Moshi, Glide, and Hilt all offer KSP processors, and Google has positioned KSP as the successor path for Android code generation. If you are choosing today for a Kotlin codebase, KSP is the default answer, and kapt is a legacy compatibility measure.
+
+Compiler plugins sit at the other extreme. A plugin can do anything the compiler itself can do — the Jetpack Compose compiler is a plugin, rewriting composable functions and injecting state management into code you wrote. That power comes with corresponding fragility: plugins depend on internal compiler APIs that change without compatibility guarantees, so they must be rebuilt and often adjusted for every Kotlin release, and debugging them means debugging the compiler. KSP's deliberately narrow scope — read declarations, generate files, through a stable public API — is precisely what makes it maintainable by ordinary library teams. The rule of thumb is simple: if generating new files from annotations solves your problem, use KSP; reach for a plugin only when you must transform existing code or extend the language.
+
+## KSP2 and the Analysis API
+
+The original KSP implementation was built on the Kotlin compiler's classic frontend, the same descriptor-based machinery the old compiler used. As JetBrains rewrote the compiler around the new K2 frontend and its Analysis API, KSP needed a corresponding rewrite, delivered as KSP2. From a processor author's perspective, KSP2 is mostly invisible: the same symbol interfaces, the same Gradle plugin, the same rounds and deferral semantics. Underneath, symbols are now backed by the Analysis API, which resolves code the way the IDE does, with better performance characteristics and a future aligned with where Kotlin tooling is going.
+
+The transition mattered practically in a few ways. KSP2 became the default with Kotlin 2.0-era releases, and a small number of behaviors changed around edge cases — how certain error types surface, how Java sources in mixed compilations are presented, and performance characteristics on very large modules. For most processors, upgrading was a version bump and a test run. The deeper significance is strategic: because KSP2 rides on the Analysis API, the same API powering IDE features, symbol resolution in processors benefits from the same investment JetBrains makes in editor performance and correctness. When you write a processor today, you are programming against an API whose implementation is shared with the tools your users stare at all day, which is a healthier foundation than a fork of compiler internals ever was.
+
+Multiplatform is the other structural advantage worth emphasizing. Because KSP runs as part of Kotlin compilation rather than as a Java tool bolted onto it, a processor can run for common code and for each platform target — Android, iOS, JVM, JavaScript, WebAssembly — generating platform-appropriate code for each. Libraries such as Koin, Realm Kotlin, and Apollo Kotlin use KSP to generate code across targets from a single annotated model. Under kapt this was simply impossible; there was no Java compiler in an iOS build to run a processor. For the growing number of teams sharing business logic across platforms, KSP is often the only code generation option that fits the architecture.
+
+## How major libraries use KSP in production
+
+Looking at how established libraries use the API clarifies what it is good at. Room is the flagship example. You declare entities, DAOs, and a database class with annotations; Room's KSP processor reads those declarations, verifies them — checking that queries reference real columns, that entities have primary keys, that type converters exist for unsupported types — and generates the database implementation, DAO implementations, and migration helpers. The verification half is as important as the generation half: because the processor sees full type information, it can reject invalid schemas at compile time with precise error messages pointing at your source, which is a dramatically better experience than a runtime SQL exception. Room's migration from kapt to KSP was also one of the proof points that KSP could handle a large, demanding processor without regressions.
+
+Dependency injection shows a different pattern. Hilt and Dagger generate component implementations by analyzing the full graph of bindings reachable from entry points — an inherently aggregating computation, since adding one binding anywhere can change the generated graph. Their processors demonstrate KSP handling whole-program analysis, deferral while other processors generate bindings, and careful incremental design so that graph recomputation happens only when inputs actually change. Koin's compiler plugin and annotation processing take yet another angle, generating module definitions from annotated classes so that the runtime container needs no reflection scanning.
+
+Serialization and networking libraries round out the picture. Moshi's codegen generates JSON adapters from data classes, reading constructor parameters, nullability, and default values — exactly the Kotlin-specific information kapt used to mangle. Apollo generates type-safe GraphQL models, though it works from schema files as much as from annotations. In each case the pattern is the same: declarations the developer already wrote are the single source of truth, and the processor derives the mechanical code that must stay in sync with them. When you evaluate whether KSP fits your own problem, that pattern is the test: if the code you are tired of writing is a deterministic function of declarations you already maintain, a processor is likely the right tool.
+
+## Debugging and performance in practice
+
+Processors run inside the compiler, which makes debugging less obvious than debugging an application. The practical toolkit has a few standard pieces. First, the logger: `KSPLogger` provides error, warning, and info channels that surface as compiler diagnostics, and attaching the offending symbol to a log call makes the IDE underline the exact declaration at fault. Good processors treat diagnostics as a user interface, because for most users the error message is the documentation. Second, generated sources are written to a build directory — typically under `build/generated/ksp` — and browsing them is the fastest way to understand what your processor actually produced, as opposed to what you intended. Third, for stepping through processor code itself, you can run the Gradle build with a debug agent attached to the Kotlin compile daemon, or write unit tests that compile sample sources with the processor applied in-process, using libraries such as kotlin-compile-testing with its KSP support. The unit test route is where serious processor projects invest, because it turns "does my processor handle this shape of input" into a fast, repeatable check.
+
+Performance work follows a similar discipline. The dominant costs are usually not the processor's own logic but resolution: asking the resolver to resolve types repeatedly, walking all declarations when a targeted query would do, or forcing validation of symbols you will not process. The habits that keep processors fast are to query narrowly by annotation, to cache resolved types within a round, to avoid `getAllProperties` style traversals when declared members suffice, and above all to declare dependencies accurately so incremental builds skip work entirely. It is also worth remembering the multiplier effect: your processor runs in every consumer's build, on every module that applies it, so an inefficiency that costs you a second in testing costs the ecosystem thousands of hours. Library authors who profile with Gradle build scans and treat processor time as a budget line tend to produce processors nobody complains about.
+
+Finally, a word on options and configuration. Processors receive string options from the Gradle `ksp` block, which is the sanctioned channel for configuration — output package names, feature flags, schema locations. Because options participate in up-to-date checking, changing an option correctly invalidates previous outputs. Reading configuration from files or environment variables behind Gradle's back breaks that contract and produces the classic "works after clean, wrong incrementally" bug, so the rule is absolute: everything that affects output must arrive through declared inputs.
+
+## Limitations worth knowing before you commit
+
+KSP's narrow scope is a virtue, but its edges should be understood before a team builds on it. The most fundamental limit, already noted, is that processors generate new files and cannot modify existing declarations. If your design requires adding members to a user's class or rewriting a function body, KSP cannot do it, and workarounds that generate subclasses or extension functions should be evaluated honestly against simply using a compiler plugin or a different design.
+
+A second limit is what symbols expose: declarations, not bodies. A processor can see that a function exists, its signature, its annotations, and its documentation, but not the statements inside it. This is intentional — bodies are implementation, and processors that depended on them would be brittle — but it rules out use cases like generating code based on what a function does rather than what it declares. Relatedly, KSP sees the current compilation's sources and the compiled dependencies' declarations, but annotation values and default arguments from dependencies are available only in the forms the API exposes, and some information, such as the exact source text of a default value expression, is not part of the model.
+
+Third, the version coupling with Kotlin is real operational overhead. Every Kotlin upgrade requires a matching KSP release, and occasionally a processor must adapt to API or behavior changes. The ecosystem has settled into a rhythm where KSP releases track Kotlin releases closely, but teams on the bleeding edge of Kotlin sometimes wait for KSP, and teams pinned to old Kotlin versions find newer processors dropping support. Planning upgrades as a unit — Kotlin, KSP, and the processors you depend on — avoids most of the pain.
+
+Fourth, generated code is still code. It must be compiled, it appears in stack traces, it can collide with names the user chose, and it needs the same care with visibility and API surface as hand-written code. Processors that generate public API by accident, or that leak internal types into signatures, create compatibility burdens for their consumers. The mature libraries treat generated code as part of their public contract, with the same review discipline as the rest of the API.
+
+None of these limits diminish KSP's central achievement: it made compile-time code generation in Kotlin fast, Kotlin-aware, and multiplatform, through a stable API that ordinary teams can build on. The migration of the Android and Kotlin library ecosystem from kapt to KSP over the past few years is the evidence. If you write Kotlin and rely on Room, Hilt, Moshi, or a dozen other libraries, KSP is already running in your build, reading your declarations and writing the code you did not have to.
+
+## Frequently asked questions
+
+### What is the difference between KSP and kapt?
+
+Kapt is a bridge that generates Java stub files from Kotlin sources so that Java annotation processors can run against them. KSP is a Kotlin-native API: processors inspect Kotlin declarations directly as symbols, with full access to nullability, suspend functions, type aliases, and other Kotlin features, and generate files without any stub step. KSP builds are typically much faster — Google reported up to roughly twice as fast — and KSP works for Kotlin Multiplatform targets where kapt cannot run at all.
+
+### Can a KSP processor modify my existing classes?
+
+No. KSP processors can only generate new files; they cannot add members to existing classes, change function bodies, or alter types. This is a deliberate design choice that keeps generated code separate and readable. If you need to transform existing code, you need a Kotlin compiler plugin, which is far more powerful but depends on internal compiler APIs and is much harder to maintain across Kotlin releases.
+
+### Why does my processor sometimes see unresolved types?
+
+Because compilation proceeds in rounds, and a type your symbol references may be generated by another processor in a later round. The correct response is deferral: check `symbol.validate()`, and return symbols that do not yet validate from your `process` function so KSP presents them again in the next round once the missing code exists. Treating unresolved types as fatal errors is the most common cause of processors failing in real multi-processor builds.
+
+### How does incremental processing work with KSP?
+
+When your processor creates a file, it declares `Dependencies`: the source files the output was derived from, and whether the output is isolating or aggregating. KSP uses this to skip reprocessing symbols whose inputs have not changed. Accurate dependency declarations are essential — declaring too few risks stale generated code, while declaring everything aggregating forces full reprocessing on every change and slows every build.
+
+### Why must KSP versions match my Kotlin version?
+
+KSP hooks into Kotlin compiler internals that change between releases, so each KSP release targets a specific Kotlin version; the version number encodes both, as in `2.0.21-1.0.27`. Upgrading Kotlin without a matching KSP release is the most common KSP build failure. Teams typically pin Kotlin and KSP together in a version catalog and upgrade them in the same change.
+
+### Should I write my own KSP processor?
+
+Write one when the code you are tired of maintaining is a deterministic function of declarations you already write — adapters, registries, builders, bindings — and when compile-time errors would be better than runtime surprises. Budget for the real costs: diagnostics that users can act on, incremental correctness, tests that compile sample inputs, and tracking Kotlin releases. For a handful of classes, hand-written code or a small script is cheaper; for a pattern repeated across a codebase or shipped in a library, a processor pays for itself quickly.
+
+## Conclusion
+
+Kotlin Symbol Processing works by giving libraries a direct, Kotlin-shaped view of your declarations during compilation and a disciplined way to answer with generated files. The symbol model exposes classes, functions, properties, and types with their nullability, variance, and annotations intact; the resolver lets processors ask for exactly the symbols they care about; rounds and deferral let multiple processors compose even when they generate code for each other; and declared dependencies make incremental builds skip work safely. Compared with kapt's Java stubs, KSP is faster, sees more, and runs everywhere Kotlin runs, including multiplatform targets. Compared with compiler plugins, it trades transformative power for a stable API that library teams can maintain. That trade has proven to be the right one for the ecosystem: the code generation behind Room, Hilt, Moshi, and much of modern Kotlin now flows through KSP. It is the same philosophy Ayman AL Aziz applies at MeridianParagon — let machines do the mechanical derivation from what you have already declared, whether that is a database implementation or a formatted document, so human attention goes to the decisions only humans can make.
+
+## Free tools to try
+
+These free tools pair nicely with the code you write and the processors you build:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and clean up source code in many languages instantly.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn a JSON sample into typed model classes for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — pretty-print SQL queries with consistent indentation.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA-1, SHA-256, and other hashes for any text.

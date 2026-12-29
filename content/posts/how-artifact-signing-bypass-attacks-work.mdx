@@ -1,0 +1,159 @@
+import { Callout } from '@/components/Callout';
+
+## The signature was valid; the system still shipped the wrong thing
+
+Modern software supply chains run on artifacts: container images, language packages, firmware bundles, model files, and release tarballs that move from a build system through registries and caches into production. Artifact signing was supposed to make that journey trustworthy. A builder signs a digest of the artifact, often alongside provenance describing where and how it was built, and every consumer verifies the signature before running anything. Frameworks such as Sigstore, in-toto, and SLSA turned this into practical infrastructure: keyless signing with short-lived certificates, transparency logs that make signatures publicly auditable, and policy engines that refuse unsigned images at admission time.
+
+And yet, incident after incident shows signed pipelines shipping compromised or unintended artifacts — not because the cryptography failed, but because the verification around it was bypassed. An artifact signing bypass attack is any technique that gets a consumer to accept an artifact that the signing system never actually vouched for, or that vouches for something other than what the consumer believes. The signature mathematics remains sound; the failure lives in identity checks that match too broadly, policies that fail open, mutable tags resolved after verification, parsers that disagree about what was signed, caches that serve different bytes than the ones checked, and build systems whose signing authority can be borrowed by untrusted code.
+
+This article explains how artifact signing bypass attacks work, class by class, and how to defend against each. We will start with what a correct verification actually establishes, then walk through the bypass families: absent or optional verification, identity and issuer confusion, time-of-check to time-of-use gaps, canonicalization and parser differentials, transparency-log and revocation gaps, confused-deputy builders, and policy-engine failure modes. We will finish with a defense checklist organized by where in the pipeline each control belongs. The goal is not to discourage signing — signing is essential — but to make verification worthy of the signatures it checks.
+
+![Editorial illustration of a sealed software package with a glowing cryptographic signature shield while a shadowy bypass path slips around a verification checkpoint](/images/how-artifact-signing-bypass-attacks-work.jpg)
+
+## What verification is supposed to prove
+
+A signature over an artifact digest proves a narrow statement: whoever controlled a particular signing key, or a particular workload identity in keyless systems, attested to this exact digest. Everything else consumers care about is inference layered on top. That the signer was the legitimate release pipeline, not a developer laptop or a fork's CI job. That the digest corresponds to the bytes about to run, not a tag that can be repointed. That the provenance attestation describes this artifact, built from this source, on a builder that meets policy. That the signature was made while the identity was authorized, and has not been revoked. That no one has quietly substituted a different artifact between verification and execution.
+
+Bypass attacks live in the gap between the narrow cryptographic statement and the broad inference. This framing predicts where to look: every step that translates "a valid signature exists" into "this workload is safe to run" is a potential bypass surface. Mature supply-chain programs therefore treat verification as a policy decision with many inputs — signer identity, issuer, source repository, builder, digest, provenance predicates, transparency evidence, freshness — rather than a boolean signature check. Frameworks encode this: SLSA levels describe provenance strength, in-toto layouts describe expected supply-chain steps and who may perform them, and Sigstore's policy tooling checks certificate identity and issuer, not merely signature validity.
+
+<Callout title="The one-sentence version" tone="green">
+Artifact signing bypass attacks rarely break cryptography; they exploit the translation layer between a valid signature and a trust decision — optional checks, loose identity matching, mutable references, parser disagreements, stale caches, and builders that sign whatever untrusted code asks them to.
+</Callout>
+
+## Bypass class one: verification that is absent, optional, or fail-open
+
+The most common bypass is embarrassingly simple: somewhere in the chain, nobody verifies. A deployment script pulls an image by tag and runs it. A package manager is configured with signature checking disabled to get an install working. An admission controller runs in audit mode forever, logging violations nobody reads. A verification step exists in CI but its failure is swallowed by a shell pipeline that continues anyway, or marked continue-on-error during a migration and never revisited. Attackers do not need to defeat controls that are configured to advise rather than enforce.
+
+Fail-open design is the subtler variant. Admission webhooks are a classic example: if the policy webhook times out or errors, the API server's failure policy decides whether the workload is admitted anyway. Many clusters ship with failure policy set to ignore, because a broken webhook that blocks all deployments is an availability incident — but that choice means an attacker who can induce webhook errors, or simply wait for an outage, bypasses signing policy entirely. The same pattern appears in package mirrors that serve unsigned content when the upstream signature service is unreachable, and in update clients that fall back to plain HTTP or unverified downloads on error. Every fallback path is an attack path, and attackers are patient about triggering fallbacks.
+
+The defense is to make verification mandatory and fail-closed at the points that matter, and to be honest about the availability trade-off. Admission policies for production namespaces should deny on webhook failure, with the webhook itself run redundantly and monitored like the critical infrastructure it is. CI verification steps should gate promotion, with failures blocking the pipeline rather than decorating it. Where fail-open is genuinely unavoidable, it should be loud: alerting, time-boxed, and recorded as accepted risk rather than discovered during an incident review.
+
+## Bypass class two: identity and issuer confusion
+
+Keyless signing replaced long-lived private keys with workload identity: a CI job proves who it is through an OIDC token, a certificate authority issues a short-lived certificate binding that identity to an ephemeral key, and the signature plus certificate are recorded in a transparency log. Verification must therefore check not just that the certificate chains to the trusted authority, but that the identity inside it is exactly the identity policy expects — the right repository, the right workflow, the right ref — and that the OIDC issuer is the expected one.
+
+Loose matching is where bypasses breed. A policy that accepts any certificate from the public Sigstore instance accepts signatures from anyone on the internet, because keyless signing is deliberately open: any GitHub Actions workflow in any repository can obtain a certificate. A regular expression intended to match a release workflow may match more than intended — unanchored patterns, unescaped dots, wildcards over repository names that an attacker can register lookalikes of. Checking the identity but not the issuer lets an attacker stand up their own OIDC provider, mint tokens claiming the victim's identity string, and obtain certificates that satisfy a naive check. Checking the repository but not the workflow lets a pull-request workflow, running untrusted code, sign artifacts that policy treats as releases. Checking the workflow but not the ref lets a signature from a feature branch or a fork satisfy a policy meant for protected release tags.
+
+The pattern generalizes beyond Sigstore. Traditional key-based systems have the same confusion in different clothes: a keyring containing many keys where any signature verifies, a trusted key shared across teams and environments so a staging signature satisfies production policy, a signing key whose authorized use is described in a wiki rather than enforced in policy. The defense is exactness: pin issuer and identity as precisely as the platform allows, anchor regular expressions, prefer structured identity claims over string matching where available, separate identities per environment and per release channel, and test policies with negative cases — signatures that should be rejected — not only with the happy path.
+
+```bash
+# Verification that checks identity and issuer, not just validity
+cosign verify \
+  --certificate-identity "https://github.com/example/app/.github/workflows/release.yml@refs/tags/v1.4.2" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  registry.example.com/app@sha256:<digest>
+```
+
+Note the digest reference in that command. It is not decoration, which brings us to the next class.
+
+## Bypass class three: mutable references and time-of-check gaps
+
+A signature covers a digest — an immutable hash of exact bytes. Humans and deployment systems, however, love tags and version names: `app:latest`, `app:1.4.2`, a package version, a release asset filename. Tags are mutable pointers. If verification resolves a tag to a digest, verifies the signature on that digest, and then a later step resolves the same tag again for execution, an attacker who can repoint the tag between the two resolutions wins. Even without a race, any workflow that verifies one reference and deploys another — verify the image in CI, deploy by tag in production — has a structural gap: the thing verified and the thing run are connected only by a name someone else may control.
+
+This is the classic time-of-check to time-of-use problem wearing registry clothes, and it appears everywhere artifacts move. A lockfile records a version but not a hash, so a re-published package with the same version installs silently. A download script verifies a checksum file, then downloads the artifact from a mirror that serves different bytes. A cache keyed by name rather than digest serves a poisoned entry to consumers who verified the genuine digest upstream. Registry replication and pull-through caches add more places where name-to-digest mapping can diverge between verification and use.
+
+The defense is digest pinning end to end. Verify by digest, deploy by digest, record digests in lockfiles and deployment manifests, and treat tags as human conveniences that are resolved once, at the boundary, by a trusted component. Admission controllers should rewrite or require digest references so the cluster runs exactly what policy verified. Package ecosystems increasingly support hash-pinned installs; using them converts a mutable-name risk into an immutable-content guarantee. Where digests cannot be pinned, the residual risk should be named plainly: you are trusting everyone who can move the name.
+
+## Bypass class four: parser differentials and canonicalization gaps
+
+Signatures sign bytes, but consumers interpret structures. When the verifier and the consumer parse the same artifact differently, an attacker crafts an artifact that looks benign to one and malicious to the other, with a valid signature over the ambiguous whole. This family is old — it haunted XML signatures, where canonicalization rules for what exactly is signed are intricate — and it recurs in modern formats. JSON attestations with duplicate keys may be read one way by the policy engine and another by a downstream tool. Archive formats with duplicate entries, overlapping headers, or ambiguous path handling can extract differently in the verifier's sandbox and the production runtime. Container image manifests, OCI layouts, and multi-architecture indexes offer rich structure: a signature over an index, a platform-specific manifest selected later, annotations that one tool honors and another ignores.
+
+Signature stripping and downgrade belong here too. If a format supports both signed and unsigned variants, or multiple signature algorithms of differing strength, an attacker who can modify the artifact in transit may strip the strong signature and present a weak or absent one to a consumer whose policy accepts either. Algorithm confusion — treating a public key as a shared secret, accepting `none` algorithms in token formats — is the same idea: the verifier's flexibility becomes the attacker's menu. Attestation formats add another layer: a provenance statement may be validly signed yet refer to a different subject digest than the artifact at hand, and a verifier that checks the signature without binding the subject has verified an irrelevant truth.
+
+Defenses are about strictness and binding. Verifiers should reject ambiguous encodings rather than guess: duplicate keys, unknown critical fields, trailing data. Policy must bind every attestation to the exact digest being admitted and check the predicate type and content, not merely the envelope signature. Algorithm allowlists should be explicit and minimal. And the whole verification path should be fuzzed and tested with malformed artifacts, because parser differentials are found by adversarial inputs, not by reading specifications hopefully.
+
+| Bypass class | What the attacker exploits | Core defense |
+| --- | --- | --- |
+| Absent or fail-open verification | Audit-only policy, error fallbacks | Mandatory, fail-closed enforcement |
+| Identity confusion | Loose identity or issuer matching | Pin issuer, workflow, and ref exactly |
+| Mutable references | Tags repointed after verification | Digest pinning end to end |
+| Parser differentials | Verifier and consumer parse differently | Strict parsing, subject binding |
+| Transparency gaps | Logs unchecked, revocation ignored | Require log evidence, check freshness |
+| Confused-deputy builder | Untrusted code borrows signing authority | Isolated builders, scoped identity |
+| Policy engine flaws | Exceptions, stale caches, race conditions | Negative tests, cache by digest |
+
+## Bypass class five: transparency, freshness, and revocation gaps
+
+Transparency logs exist so that signing events cannot happen in secret: every certificate and signature is appended to a public, tamper-evident log, and monitors can watch for unexpected signatures under an identity. But a log only helps if verification requires evidence of inclusion and someone actually monitors. A verifier configured to skip transparency checks — sometimes for offline or performance reasons — accepts signatures that were never logged, defeating the detection model. An organization that never monitors the log for its identities will not notice an attacker who obtains a legitimately issued certificate through a compromised workflow; the evidence sits public and unread.
+
+Freshness and revocation are the temporal side. Short-lived certificates reduce revocation pressure, but the verification must still establish that the signature was made during the certificate's validity window, typically via a trusted timestamp or log inclusion time; otherwise an expired certificate's key, later compromised, can backdate signatures. Long-lived keys raise the stakes: if a signing key is compromised and revoked, consumers who cache verification results indefinitely, or who never refresh trust roots, keep accepting signatures from the revoked key. Trust-root rotation itself is a bypass surface — a verifier with stale roots may trust an authority the organization has retired, or reject the new one and tempt operators into disabling checks.
+
+The defense is to treat time and transparency as policy inputs. Require log inclusion proofs where the ecosystem provides them, monitor logs for your identities with alerting on unexpected signers, enforce timestamp validation, keep trust roots updated through a managed channel, and bound verification caches by time as well as by digest. Signing systems are long-lived infrastructure; their bypasses often arrive through neglect of exactly these maintenance paths.
+
+## Bypass class six: the confused-deputy builder
+
+The most sobering bypasses do not attack verification at all; they attack the signer. If untrusted code can influence what a trusted builder builds or signs, the resulting signature is genuine, the provenance may even be accurate, and the artifact is still malicious. This is the confused-deputy problem: the builder holds signing authority, and attacker-controlled inputs — a pull request, a dependency's install script, a poisoned cache, a compromised action or base image — persuade the deputy to exercise that authority on the attacker's behalf.
+
+Build systems are rich in such persuasion paths. CI workflows that run on pull requests with access to signing credentials, or that check out untrusted code in a privileged context, hand the deputy to strangers. Dependency confusion and typosquatting feed malicious packages into otherwise legitimate builds, which then sign the result faithfully. Shared build caches let one job poison artifacts or intermediate outputs that a later release job reuses and signs. Reusable workflow actions pinned by mutable tag can be repointed upstream, changing what the release pipeline executes while its identity stays reassuringly constant. Provenance that records the top-level repository but not the actual dependencies, parameters, and builder environment gives consumers a true statement too weak to act on.
+
+SLSA's higher levels exist precisely to close these paths: isolated, ephemeral builders; provenance generated by the builder rather than the build script; hermetic builds with pinned dependencies; and signing authority that untrusted code cannot reach. The practical defenses follow: separate signing identity from test and pull-request identities, grant signing credentials only to protected refs and reviewed workflows, pin third-party actions and base images by digest, isolate caches by trust level, and verify provenance predicates — source, builder, parameters — in policy rather than treating any valid attestation as sufficient. A signature tells you who vouched; provenance, checked properly, tells you whether the vouching means anything.
+
+<Callout title="Signatures authenticate; provenance explains" tone="blue">
+A valid signature without checked provenance proves only that some authorized identity signed some digest. Policy should ask the harder questions: built from which source, by which builder, with which inputs, under which workflow — and reject artifacts whose answers do not match the release you intended.
+</Callout>
+
+## Bypass class seven: policy engines, caches, and exception paths
+
+Between the signature and the running workload usually sits a policy engine — an admission controller, a package proxy, a deployment gate — and policy engines have their own failure modes. Exception mechanisms are the first: allowlists for images that cannot yet be signed, namespace exemptions, break-glass annotations. Each exception is a standing bypass with a name; attackers look for workloads that can claim an exempt identity, annotations they can set themselves, or forgotten exceptions for projects that no longer exist. Exceptions should be narrow, owned, expiring, and alerted on use.
+
+Caching is the second. Verification is expensive enough that systems cache decisions, and a cache keyed by tag or name rather than digest reintroduces mutable-reference risk inside the policy layer. A cache without expiry keeps approving artifacts after policy tightens or keys are revoked. A cache shared across tenants without proper keying lets one tenant's approval bless another's artifact. The third failure mode is partial evaluation: policy checks the image signature but not the init containers, sidecars, or ephemeral containers in the same pod; checks the package but not its install scripts; checks the manifest but not the referenced configuration. Attackers route through the unchecked component, which is usually adjacent to the checked one and just as privileged.
+
+Finally, policy code itself is code, with bugs. Regular expressions that match too much, comparisons that fail on case or trailing slashes, digest strings compared as prefixes, error branches that return allow. The remedy is the same as for any security-critical code: negative test suites full of artifacts that must be rejected, fuzzing of the parsing and matching layers, code review by people who think like bypassers, and telemetry on every allow decision so anomalies are visible. If you cannot enumerate what your policy rejects, you do not know what it accepts.
+
+## A defense checklist by pipeline stage
+
+At build time, isolate the builder, scope signing identity to protected release workflows, pin dependencies and actions by digest, and generate provenance from the builder with source and parameter details. At publish time, sign digests rather than names, record signatures and attestations in transparency logs, and protect registry accounts and tag-mutation rights as signing-adjacent assets. In transit, prefer digest references everywhere, hash-pin lockfiles, and treat mirrors and caches as untrusted transport whose content is verified on arrival.
+
+At admission or install time, verify fail-closed: signature validity, exact issuer and identity, subject binding for every attestation, provenance predicates against policy, transparency inclusion, timestamp and revocation freshness. Apply policy to every executable component, not only the headline artifact. Cache decisions by digest with bounded lifetime. Make exceptions narrow, expiring, and loud. Continuously, monitor transparency logs for your identities, rotate trust roots through managed updates, run negative tests against policy whenever it changes, and rehearse key or identity compromise as an incident with a known playbook.
+
+None of this requires exotic tooling; it requires refusing to treat "signed" as a synonym for "trusted." The organizations that get bypassed are rarely missing signatures. They are missing the exactness around them. A useful internal metric is the fraction of production workloads whose running digest can be traced, on demand, to a verified signature, a checked provenance statement, and an approved source revision. If that trace takes archaeology, the chain has gaps an attacker can use; if it takes one query, verification is doing its job. Measure the trace, publish it to the teams who own each stage, and treat every untraceable workload as a defect with an owner and a deadline rather than as background noise.
+
+## Threat modeling your own verification path
+
+A practical way to find bypasses before attackers do is to threat-model the verification path as its own system, with its own assets and trust boundaries. Draw the journey of one artifact from source commit to running process and mark every point where a name is resolved to bytes, every component that can influence that resolution, and every decision that can be overridden. Registries, mirrors, caches, DNS, artifact proxies, deployment controllers, and admission webhooks all appear on that diagram, and each one is a place where verified and executed content can diverge. Teams are often surprised by how many components they trusted implicitly because those components were "just infrastructure."
+
+Then ask, for each boundary, what an attacker gains by controlling it. Control of a tag is control of deployment if consumers deploy by tag. Control of a build cache is control of signed output if release jobs reuse it. Control of a single over-privileged CI workflow is a signing identity. Control of the policy exception process is a permanent bypass with paperwork. This exercise converts abstract classes into a concrete list ranked by your architecture, and it usually reveals that the cheapest attacks are not against the cryptography but against naming, caching, and exceptions — the unglamorous layers around it.
+
+Finally, test the negative space. Maintain a corpus of artifacts and signatures that must be rejected: unsigned artifacts, signatures from the wrong repository, the right repository but a pull-request workflow, expired certificates without timestamps, provenance for a different digest, tags pointing at unverified digests, exempt annotations set by unprivileged users. Run that corpus against policy on every change, in the same pipeline that ships policy itself. Bypass resistance is a regression-tested property or it is a hope, and the history of signing bypasses is largely a history of hopes that were never tested with hostile inputs. Red-team exercises, even lightweight ones where a colleague tries to get an unsigned image into a staging namespace, routinely find the forgotten exception or the fail-open webhook that code review walked past.
+
+There is also a human layer to model. Verification that frequently blocks legitimate work trains operators to bypass it, and every manual override normalizes the next one. If release engineers routinely disable checks during incidents, the bypass is procedural and attackers only need to create urgency. Reducing false rejections — through precise identity policies, reliable transparency infrastructure, and clear error messages that say which check failed and why — is therefore a security control, not merely usability polish. The strongest verification system is the one nobody needs to turn off.
+
+## Frequently asked questions
+
+### If an artifact is signed, how can it still be malicious?
+
+Because a signature proves that a particular identity attested to a particular digest — nothing more. The artifact can still be malicious if the identity was broader than policy assumed, if untrusted code influenced the builder that signed it, if a dependency was compromised before signing, or if consumers verified a tag and later ran different bytes. Signing is necessary infrastructure, but trust comes from checking identity, provenance, and digest binding around the signature.
+
+### What is the difference between signature verification and policy verification?
+
+Signature verification asks whether a signature is cryptographically valid for a digest under some trusted authority. Policy verification asks whether that signature, identity, issuer, provenance, transparency evidence, and freshness satisfy your rules for this environment. Most bypasses pass the first check and should fail the second, which is why mature systems treat verification as a policy decision with many inputs rather than a boolean.
+
+### Why is deploying by tag risky if the image was verified in CI?
+
+Because tags are mutable. Verification in CI resolved the tag to one digest; deployment later resolves the same tag again, and anyone able to repoint the tag — through registry compromise, over-privileged automation, or a racing publish — changes what runs without changing what was verified. Deploying by digest eliminates the gap: the exact bytes verified are the exact bytes executed.
+
+### Does keyless signing make bypasses easier or harder?
+
+Harder, when verified correctly. Keyless systems remove long-lived private keys that can be stolen and reused silently, bind signatures to workload identity, and record them in transparency logs. The corresponding risk is identity confusion: because anyone can obtain a certificate for their own identity, verification must pin the exact expected issuer, repository, workflow, and ref. Accepting any valid keyless signature is accepting signatures from the entire internet.
+
+### What should we monitor after deploying signing and verification?
+
+Monitor transparency logs for unexpected signatures under your identities, alert on policy exceptions and fail-open events, watch for verification failures that operators might be tempted to bypass, and track trust-root and policy versions across consumers so stale verifiers are visible. Also rehearse compromise: know how you would revoke an identity, rotate roots, and identify artifacts signed during a suspect window before you need to.
+
+### Where should a small team start?
+
+Start with the highest-leverage exactness: sign release artifacts in CI with a dedicated identity, verify at deployment with pinned issuer and identity, deploy by digest, and make the check fail closed. Add provenance verification and transparency monitoring next. A small, strict policy that is actually enforced beats a comprehensive policy running in audit mode.
+
+## Conclusion
+
+Artifact signing bypass attacks work by exploiting the distance between what a signature proves and what consumers assume. Absent or fail-open verification lets unsigned artifacts through; loose identity and issuer matching lets strangers' signatures satisfy policy; mutable tags separate the verified bytes from the executed ones; parser differentials let one artifact mean two things; unchecked transparency and revocation let compromised identities sign in the dark; confused-deputy builders sign attacker-influenced artifacts with genuine authority; and policy engines leak through exceptions, caches, and unchecked components. The cryptography is almost never the weak point — the translation layer around it is. Defending means exactness at every translation: pinned identities, digest references, bound attestations, checked provenance, fail-closed enforcement, and continuous monitoring. Done well, signing becomes what it was promised to be: a chain of evidence from source to running workload that an attacker must break everywhere at once. That habit of verifying the details instead of trusting the label is the same care Ayman AL Aziz puts into MeridianParagon, where free browser tools for hashes, identifiers, and text inspection help you check exactly what you are working with before you rely on it.
+
+## Free tools to try
+
+These free tools help you inspect hashes, identifiers, and text while auditing your supply chain:
+
+- [Password Generator](https://meridianparagon.com/password-generator) — create strong, random passwords for service and registry accounts.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes to compare artifact digests.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate unique identifiers for builds, releases, and attestations.
+- [URL Parser](https://meridianparagon.com/url-parser) — break down registry and download URLs into their components.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test identity-matching patterns against cases that must be rejected.

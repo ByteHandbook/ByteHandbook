@@ -1,0 +1,170 @@
+import { Callout } from '@/components/Callout';
+
+## The cache nobody thinks of as code
+
+Every modern software team caches its builds. A continuous integration pipeline that recompiles every dependency, re-downloads every package, and rebuilds every layer from scratch on each commit would be too slow to use, so build systems remember. They cache downloaded dependencies, compiled objects, test results, container layers, and intermediate artifacts, keyed by hashes of the inputs that produced them, and they restore those entries on the next run so that unchanged work is never repeated. Caching is the invisible machinery that makes a five-minute pipeline out of what would otherwise be a forty-minute one, and because it is invisible, it is rarely reviewed with the same suspicion as the code it accelerates.
+
+Build cache poisoning is the attack that turns that machinery against its owners. The idea is simple to state: if an attacker can write a malicious entry into a build cache, and a later, trusted build restores that entry and treats its contents as if they were produced from legitimate source code, then the attacker has injected code into the trusted build without ever touching the repository, passing a code review, or compromising a maintainer's account. The poisoned artifact flows into the release exactly as a genuine one would, often carrying the project's own signatures and provenance attestations, because as far as the pipeline can tell, it built the thing itself. The cache, which nobody thinks of as code, turns out to be one of the most powerful code-delivery channels in the entire software supply chain.
+
+This article explains how build caches work, how poisoning attacks exploit the gap between who may write to a cache and who trusts what comes out of it, how real incidents have unfolded on public CI platforms, and how to design pipelines so that a cache can make builds faster without being able to make them malicious. The central lesson is worth stating early: a cache is an input to your build, and any input that less-trusted code can influence must be treated with the same care as source code itself.
+
+![Editorial illustration of a software build pipeline with conveyor belts carrying glowing package boxes, one box subtly marked and leaking dark code into a shared cache vault while shield icons and verification checkmarks guard the release gate](/images/how-build-cache-poisoning-attacks-work.jpg)
+
+## How build caches work, and why they are trusted
+
+A build cache stores the outputs of expensive steps so they can be reused when the inputs recur. The key insight is content addressing: an entry is stored under a key derived from everything that should determine its contents, such as the hash of a lockfile, the compiler version, the target platform, and the source files involved. When a later build computes the same key, it restores the stored output instead of recomputing it. Package managers cache downloaded tarballs this way. Compilers such as ccache and sccache cache object files keyed by preprocessed source and flags. Build systems such as Bazel and Gradle cache task outputs in remote caches shared across a whole organization. CI platforms offer general-purpose caches that persist arbitrary directories between runs: a dependency folder, a compiler cache, a Docker layer cache, restored at the start of a job and saved again at the end.
+
+Two properties of this design create the attack surface. The first is sharing. A cache is useful precisely because it is shared across runs, branches, and often across trust boundaries: the same cache that serves a release build on the main branch may also serve builds of pull requests, feature branches, scheduled jobs, and forks. The second is trust. When a build restores a cache entry, it generally does not re-verify that the contents are what a fresh computation would have produced; re-verifying would require doing the work the cache exists to avoid. The restored files are placed on disk and consumed by later steps, compilers link the cached objects, package managers execute install scripts from cached packages, test runners run cached binaries, and the pipeline proceeds on the assumption that the cache is a faithful memo of past honest work.
+
+Put those properties together and the vulnerability pattern emerges. If any less-trusted execution can write to the shared cache, and any more-trusted execution reads from it, then the less-trusted execution can influence the trusted one's output. The influence is not limited to making builds fail. Cached content is frequently executable: a cached dependency directory contains code that will be imported, a cached compiler output will be linked into the shipped binary, a cached build tool will be run with the pipeline's credentials in its environment. Whoever controls cache contents at restore time effectively controls code that the trusted build will run or ship, which is why cache poisoning is classified as a supply chain attack rather than a mere integrity nuisance.
+
+<Callout title="The one-sentence version" tone="green">
+Build cache poisoning happens when an attacker writes malicious content into a shared build cache from a less-trusted context, and a later trusted build restores and uses that content as if it had produced it from legitimate source, shipping attacker code under the project's own name.
+</Callout>
+
+## The trust-boundary mistake at the heart of the attack
+
+Nearly every cache poisoning incident reduces to one design error: the cache's write scope is broader than the trust level of the builds that read from it. CI systems are full of executions at different trust levels. A build of the main branch, triggered by a maintainer merging reviewed code, may have access to signing keys, publishing tokens, and cloud credentials. A build of a pull request from a fork runs code written by a stranger, and platforms rightly withhold secrets from it. A build triggered by a comment, an issue label, or a scheduled timer sits somewhere in between. The security model depends on these levels staying separate, and caches are a classic place where the separation silently fails, because a cache key is just a string, and two executions at different trust levels can easily compute the same string.
+
+Consider the canonical vulnerable pattern on a hosted CI platform. A workflow runs on pull requests, including from forks, and uses a cache action to restore and save a dependency directory, keyed by the hash of the lockfile. A second workflow runs when code is merged to the main branch, restores the same cache with the same key, builds the release, and publishes it. An attacker opens a pull request that modifies the build in a way that, during the pull request build, writes malicious files into the cached directory: a trojaned dependency, a patched compiler wrapper, a build script with a backdoor. The pull request itself is never merged and never needs to be. When the pull request build finishes, the platform saves the cache directory under the shared key. Later, the next main-branch build restores that entry, because its key matches, and the malicious files are now inside a trusted build that has publishing credentials. The attacker has crossed from "can run code in a sandbox with no secrets" to "code inside the release" using nothing but the cache as a bridge.
+
+Variations on the pattern are endless. A workflow triggered by `pull_request_target` runs in the context of the base repository, with secrets available, and checks out the pull request's code, a combination so dangerous it has its own warning labels, and cache access makes it worse by letting the untrusted code persist beyond the run. A monorepo shares one cache across many projects, so compromising the least-reviewed project poisons the most sensitive one. A self-hosted runner pool reuses machines and their local caches across jobs from different repositories. A remote build cache accepts writes from every developer workstation and CI job in a company, so one compromised laptop can poison every build that restores its entries. In each case the shape is identical: a writer the system does not fully trust, a reader the system trusts completely, and a cache key that connects them.
+
+```yaml
+# Vulnerable pattern: untrusted pull request builds and trusted
+# release builds share one cache namespace and one key.
+on: [pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/build-tools
+          key: build-tools-${{ hashFiles('lockfile') }}
+      - run: ./build.sh   # attacker-controlled in a fork PR
+```
+
+The fix is never merely "be careful with pull requests." It is to make the cache's scoping reflect trust: separate namespaces for separate trust levels, keys that untrusted code cannot collide with, and, where sharing is unavoidable, verification of restored content before it is executed or shipped. Later sections detail those defenses; first, it is worth seeing how the attack plays out step by step and how it has appeared in the wild.
+
+## Anatomy of a poisoning attack, step by step
+
+A typical attack against a public open-source project's CI unfolds in five stages, and notably, none of them requires the attacker to be a project member.
+
+The first stage is reconnaissance. The attacker reads the project's workflow files, which are usually public, looking for cache usage: which directories are cached, what keys are used, which triggers run the caching workflow, and which later workflows restore the same cache with greater privileges. Workflow files are a map of the project's trust boundaries, and cache configuration is often the softest spot on the map. The attacker also checks whether cache keys incorporate anything untrusted, such as branch names or pull request titles, and whether restore keys use prefixes that let one entry substitute for another.
+
+The second stage is crafting the payload. The goal is content that, once restored into the trusted build, executes attacker code or alters the shipped artifact, while remaining unremarkable enough to survive any casual inspection. Classic payloads include a modified dependency whose install script or imported module carries the malicious code, a patched build tool binary placed in a cached tools directory, a compiler cache entry that returns a backdoored object file for a specific source input, or a cached test or lint binary that, when run in the release pipeline, exfiltrates the publishing token from the environment. The payload is usually targeted: it activates only in the release context, or only alters one function, so that the pull request build that plants it looks entirely normal.
+
+The third stage is planting. The attacker opens a pull request, or triggers whatever less-trusted execution writes to the cache, containing changes that cause the payload to be written into the cached path during the build. The changes themselves may look innocuous or may be buried in a large diff; they do not need to pass review, because the pull request is disposable. What matters is that the build runs, the cache save step executes, and the poisoned entry is stored under a key the trusted build will later request. Timing can matter: caches often evict old entries and refuse to overwrite existing keys, so attackers may need to plant the entry when the legitimate one has expired, or use a key the trusted build will compute but that has not been saved yet, or exploit prefix-based restore keys so their entry is selected as a fallback.
+
+The fourth stage is the trusted build restoring the poison. A maintainer merges an unrelated change, a release tag is pushed, or a scheduled job runs, and the pipeline restores the attacker's entry. From this point the malicious code is inside the trust boundary. It may run during the build, stealing credentials from the environment, or it may be compiled and packaged into the artifact, to run later on every machine that installs the release. The build logs look normal. The artifact is signed by the project's real key, because the project really did build and sign it. Provenance attestations, if present, truthfully state that this pipeline produced this artifact from this commit, which makes the compromise harder to dispute and slower to detect.
+
+The fifth stage is persistence and cleanup. A well-designed payload may re-poison the cache from within the trusted build, so that even after the original entry expires, the next build restores a fresh copy, or it may delete traces of itself from the cache so that investigators who inspect the cache afterward find only clean entries. Because caches are ephemeral and rarely audited, the forensic record of what was restored during the compromised build is often thin, which is itself a reason the attack is attractive: the evidence evaporates on the cache's normal eviction schedule.
+
+| Stage | What the attacker does | What the victim sees |
+| --- | --- | --- |
+| Reconnaissance | Reads public workflow files for cache paths, keys, and triggers | Nothing; the files are public by design |
+| Payload crafting | Prepares a trojaned dependency, tool, or object file | Nothing |
+| Planting | Opens a disposable pull request whose build saves a poisoned cache entry | An unmerged pull request, possibly closed without comment |
+| Trusted restore | Waits for a merge, tag, or scheduled run to restore the entry | A normal-looking release build with valid signatures |
+| Persistence | Re-poisons from inside, or lets the entry expire to erase evidence | A shipped artifact containing attacker code |
+
+## Real-world incidents and near misses
+
+Cache poisoning is not a theoretical concern. In December 2024, the Ultralytics Python package, a widely used computer vision library, was compromised through exactly this mechanism. Attackers exploited a GitHub Actions workflow that ran on pull requests with access to a shared cache, used the cache to inject malicious code into the build environment, and the resulting releases of the package contained cryptomining malware. Multiple versions were published before the compromise was detected, and the incident became a textbook case study because the project's source code was never malicious; the poison entered through the build infrastructure and left through the official package index, signed and versioned as legitimate releases. The post-incident analysis pointed at the combination of a dangerous trigger, code checkout from the pull request, and cache sharing between untrusted and trusted executions.
+
+Security researchers have repeatedly demonstrated the broader pattern across the open-source ecosystem. Studies of public workflow files have found large numbers of projects where pull request builds can write caches that release builds restore, and proof-of-concept attacks have shown that the gap between "found in a scan" and "exploitable in practice" is mostly a matter of cache key collisions and timing. Platform vendors have responded by tightening cache scoping: caches created by pull request runs are scoped to the pull request's merge ref, default-branch caches are readable but not writable from less-trusted contexts, and documentation increasingly warns against sharing caches across trust levels. Those platform defaults help, but they are defaults, not guarantees; a workflow that deliberately uses a shared key, a third-party cache service, a self-hosted runner, or a remote build cache can recreate the vulnerable pattern on top of a safe platform.
+
+It is also worth distinguishing cache poisoning from its neighbors, because the defenses differ. Dependency confusion tricks a package manager into fetching an attacker's package from a public registry instead of a private one. Typosquatting tricks humans into installing a look-alike package. A compromised maintainer account publishes malicious code directly. Cache poisoning needs none of those: the package names are right, the maintainers are honest, the source is clean, and the registry serves exactly what the project's pipeline uploaded. The corruption lives in the one place nobody diffs, the memoized intermediate state of the build itself. That is what makes the attack class so corrosive to trust: every check that examines source code, review history, or publisher identity passes, because none of those were the point of entry.
+
+## Why content-addressed caches are not automatically safe
+
+A common first reaction is that content addressing should prevent poisoning: if the key is a hash of the inputs, then a poisoned entry would have to be stored under the key of honest inputs, and surely the system checks that the contents match the key. In practice, most caches do not check, because the key is typically a hash of some inputs, not a hash of the stored output. A dependency cache keyed by the lockfile hash promises that the directory contains the dependencies for that lockfile, but nothing in the restore step verifies that each file in the directory is the file the lockfile specifies. The key attests to what the contents should be; the contents are whatever the last writer left there.
+
+Even where outputs are hashed, subtle gaps remain. A compiler cache keyed by preprocessed source, compiler version, and flags returns an object file; if an attacker can write an entry under the key that honest source will compute, the linker will happily link the attacker's object. The hash guarantees the key identifies the input, not that the stored output was honestly computed from that input. True protection requires either trusting every writer, which is the thing that failed, or verifying outputs independently, for example by checking signatures on cache entries, comparing against a second computation, or restricting which identities may write entries that trusted builds will consume.
+
+Restore-key fallbacks widen the gap further. Many CI cache configurations specify a primary key and a list of prefix-based restore keys, so that if the exact entry is missing, the most recent entry with a matching prefix is restored instead. This is convenient, a slightly stale dependency directory is better than none, but it means an attacker does not need to collide with the exact key of the trusted build; planting any entry whose key matches the restore prefix, and which is newer than the legitimate entries, may be enough to be selected. Fallback restores also blur the mental model of what a build consumed: two builds with identical source can restore different cache contents depending on timing, which undermines reproducibility and makes post-incident reconstruction harder. None of this means fallbacks should never be used; it means they should be used only where the restored content is verified before execution, or where the trust level of every possible writer matches the reader.
+
+<Callout title="The key is not a signature" tone="blue">
+A cache key derived from input hashes identifies what the contents ought to be. It does not prove the contents are honest. Unless restored entries are signed by a trusted identity or verified against independent checksums, anyone who can write the entry controls what the next build executes.
+</Callout>
+
+## Defending the pipeline: scoping, verification, and isolation
+
+Effective defense starts with scoping caches by trust level. The rule is simple to state and should be enforced mechanically: content written by a less-trusted execution must never be restored by a more-trusted execution without verification. In practice, that means pull request builds from forks get their own cache namespace or no shared cache at all, release builds restore only caches written by release-class executions, and cache keys incorporate the trust context so collisions across levels are impossible rather than merely unlikely. Where a platform already scopes caches by branch or ref, audit the workflow to confirm the scoping actually separates the executions you care about, and be wary of third-party cache actions, external cache services, and self-hosted runners that bypass the platform's scoping entirely.
+
+The second layer is verification of restored content. Dependencies restored from a cache should be checked against the lockfile's integrity hashes before any of their code executes, which most package managers can do if the pipeline is configured to verify rather than trust the restored directory. Build tools restored from a cache should be checked against pinned checksums or signatures. Compiler cache entries consumed by release builds should come only from writers trusted at release level, or the release build should use a separate, tightly controlled cache. The general principle is to move trust from the cache to cryptographic checks that the attacker cannot forge: a poisoned entry then causes a verification failure and a slow rebuild, not a compromised release.
+
+The third layer is reducing what a poisoned build can reach. Release pipelines should hold the minimum credentials necessary, scoped to the single job and ideally minted just in time, so that code executing during the build cannot steal a long-lived publishing token. Building and publishing should be separate jobs, with the artifact passed between them and verified, so that the job running build-time code never holds publishing credentials at all. Network egress from build jobs should be restricted, making exfiltration harder. These measures do not prevent poisoning, but they shrink its blast radius from "publish malware as us" to "produce a bad artifact that still has to pass the publishing gate," and defense in depth is exactly the right posture for a threat that enters through infrastructure.
+
+The fourth layer is reproducibility and transparency. A build that can be reproduced bit-for-bit from source by an independent party makes poisoned artifacts detectable: if the published binary does not match what honest builders produce from the same commit, something in the pipeline, cache included, was tampered with. Provenance attestations that record the builder identity, source commit, and build parameters help investigators scope an incident, and signing artifacts with keys that the build job itself cannot access, through a separate signing service, prevents a compromised build from minting fully trusted releases. None of these measures is a cache feature per se, but together they convert cache poisoning from an invisible, deniable compromise into a detectable anomaly.
+
+Finally, treat workflow files as security-critical code. Changes to triggers, cache configuration, permissions, and checkout behavior deserve the same review rigor as changes to authentication logic, because in supply chain terms they are authentication logic: they decide whose code runs with whose credentials. Automated scanning for dangerous workflow patterns, such as untrusted triggers combined with cache writes or secret access, catches the known-bad shapes before they merge. The Ultralytics incident and others like it were enabled by workflow configurations that looked routine; the review that would have caught them is a review that reads cache configuration as a trust decision.
+
+```yaml
+# Safer pattern: release builds restore only release-scoped caches,
+# and restored tools are verified before execution.
+on:
+  push:
+    tags: ['v*']
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/build-tools
+          key: release-build-tools-${{ hashFiles('lockfile') }}
+      - run: sha256sum --check tools.sha256
+      - run: ./build.sh
+```
+
+## A note on local and remote build caches
+
+CI caches get the headlines, but the same reasoning applies to every cache in the development loop. A remote build cache shared by an entire engineering organization, of the kind Bazel, Gradle, and sccache support, is a high-value target: write access is often granted broadly for convenience, entries are consumed by release builds, and a single compromised workstation or CI job can plant entries that propagate everywhere. The defenses mirror the CI case: authenticate writers, separate read and write permissions, consider read-only caches for release builds populated only by trusted builders, and sign or verify entries where the tooling supports it. Local caches on shared or self-hosted runners deserve the same suspicion; a runner that executes jobs for multiple repositories should be ephemeral, with a fresh filesystem per job, so that one job's cache cannot become the next job's input.
+
+Package manager caches on developer machines are a quieter instance of the same pattern. A poisoned entry in a local dependency cache, planted by a malicious install script from an unrelated project, can be restored into a later build of a sensitive project on the same machine. Integrity verification against lockfile hashes is the main defense, and it is a strong argument for always committing lockfiles, always installing with frozen or verified modes in CI, and never letting a cache bypass the package manager's own checks. The through-line at every scale is identical: caches memoize trust, and memoized trust must be scoped, verified, or both.
+
+## Frequently asked questions
+
+### What exactly is build cache poisoning?
+
+It is a supply chain attack in which an attacker writes malicious content into a build cache from a less-trusted execution, such as a pull request build, and a later trusted build, such as a release build, restores that content and uses it as if it had been produced from legitimate source. The shipped artifact then contains attacker code even though the repository, the review process, and the maintainers were never compromised.
+
+### How can an attacker poison a cache without being a project member?
+
+Many projects run CI on pull requests from forks, and those builds often share a cache with trusted builds through identical cache keys or prefix-based restore keys. The attacker's pull request build writes trojaned files into the cached directory, the platform saves the entry, and the next main-branch or release build restores it. The pull request never needs to be merged; the cache is the bridge across the trust boundary.
+
+### Does a hash-based cache key prevent poisoning?
+
+No. The key is usually a hash of inputs, such as a lockfile, and identifies what the contents should be; it does not prove the stored contents are honest, and restore steps rarely verify them. Anyone who can write an entry under the key a trusted build will request controls what that build restores, unless entries are signed or verified against independent checksums before use.
+
+### What is the single most important defense?
+
+Scope caches by trust level so that content written by less-trusted executions is never restored by more-trusted ones. Separate namespaces or keys for fork pull requests versus release builds, audit third-party cache actions and self-hosted runners that bypass platform scoping, and treat workflow cache configuration as a security decision during code review.
+
+### How do verification and reproducibility help?
+
+Verifying restored dependencies and tools against lockfile hashes, pinned checksums, or signatures turns a poisoned entry into a failed check and a clean rebuild instead of executed code. Reproducible builds let independent parties confirm that a published artifact matches what honest builders produce from the same source, making poisoned releases detectable even if every preventive control fails.
+
+### Are local compiler and dependency caches also at risk?
+
+Yes. Shared remote build caches, self-hosted runner filesystems, and even local package caches follow the same pattern of writers and readers at different trust levels. Authenticate and scope cache writers, use ephemeral runners, commit lockfiles, install in verified modes, and let release builds consume only caches populated by release-trusted builders.
+
+## Conclusion
+
+Build cache poisoning succeeds by exploiting a gap between how caches are treated and what they actually are. Treated as a performance detail, a cache is configured for hit rate and forgotten. Understood correctly, a cache is a code-delivery channel: whatever it contains at restore time is what the build runs and ships, with the project's credentials and signature attached. Attackers who cannot merge code, steal a maintainer's account, or pass a review can still reach the release if a less-trusted execution can write what a trusted execution restores, and real incidents have shown that path being walked all the way to a public package index. The defenses are neither exotic nor expensive: scope caches by trust level, verify restored content cryptographically, separate building from publishing, minimize credentials, prefer reproducible builds, and review workflow files as the security-critical code they are. A cache should make a build faster; with those controls in place, that is all it can do. That discipline, treating every input to a system according to the trust it actually deserves, is the same principle Ayman AL Aziz builds into MeridianParagon, where free browser tools run locally and transparently, so the code you rely on is the code you can see.
+
+## Free tools to try
+
+These free tools pair nicely with auditing pipelines, keys, and build inputs:
+
+- [Password Generator](https://meridianparagon.com/password-generator) — create strong, unique passwords and secrets for CI accounts.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes to verify files and cache contents.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — generate unique identifiers for builds, runs, and cache namespaces.
+- [URL Parser](https://meridianparagon.com/url-parser) — break down URLs to inspect endpoints your pipeline talks to.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test the patterns you use to scan workflow files and logs.
