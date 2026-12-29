@@ -1,0 +1,225 @@
+import { Callout } from '@/components/Callout';
+
+## Two error cultures meeting at one boundary
+
+Every programming language has a philosophy of failure, and few philosophies differ as sharply as those of Kotlin and C. Kotlin inherited the structured exception model of the Java platform and refined it: functions throw typed exceptions, the type system tracks nullable values so that absence is explicit, sealed classes let a function return success or failure as data, and the standard library provides `runCatching` and `Result` for turning thrown failures into values. A Kotlin programmer expects failure to be impossible to ignore silently. If a function can fail, either the failure interrupts control flow with an exception that carries a stack trace, or the return type announces the possibility and the compiler forces the caller to deal with it.
+
+C, by contrast, was designed in an era when every byte and every cycle mattered, and its error philosophy is convention rather than mechanism. A C function signals failure by returning a sentinel value: `NULL` from a pointer-returning function, `-1` from a function that returns a nonnegative count, or a nonzero status code from a function whose whole job is to report status. The details of what went wrong live somewhere else, in the thread-local variable `errno`, in an output parameter, in a library-specific error string function, or nowhere at all. Nothing in the language forces the caller to check. The single most common bug class in C programming is arguably the unchecked return value, and decades of security advisories trace back to code that assumed a call succeeded because checking felt tedious.
+
+Kotlin/Native's C interoperability layer, called cinterop, puts these two cultures in direct contact. Through cinterop, Kotlin code compiled to native binaries can call C libraries directly: POSIX system calls, SQLite, libcurl, OpenSSL, custom C code linked into the same binary. The calls themselves are nearly transparent. The error handling is not. When a C function fails, it does not throw a Kotlin exception, because it cannot; exceptions do not cross the language boundary in either direction. It returns its sentinel, sets its `errno`, and waits for someone to notice. If the Kotlin side does not deliberately translate that signal into Kotlin's error vocabulary, the failure is either silently ignored, which corrupts program logic downstream, or it surfaces later as a crash far from its cause, which corrupts debugging.
+
+This article explains how error handling across the Kotlin and C boundary actually works, in both directions. We will look at how cinterop exposes C functions and types to Kotlin, catalogue the error-signaling conventions C libraries use, and show how to detect each one reliably from Kotlin, including reading `errno` correctly before it is overwritten. Then we will design the translation layer: turning status codes and sentinels into exceptions or sealed result types, preserving diagnostic detail, and guaranteeing resource cleanup when a failure interrupts a sequence of native calls. Finally we will cover the reverse direction, what happens when Kotlin code called from C through a callback throws, why that is fatal by default, and how to design callbacks so that failure is reported through the channel C understands. The goal is a mental model precise enough that no C failure in your Kotlin/Native program ever passes unnoticed again.
+
+![Illustration of a glowing bridge between a sleek Kotlin-style geometric gem and a rugged C machine core, with amber error sparks intercepted by a green shield and transformed into orderly green light pulses](/images/how-kotlin-c-interop-error-handling-works.jpg)
+
+## How cinterop exposes C to Kotlin
+
+Kotlin/Native compiles Kotlin code to native machine code using LLVM, without a virtual machine. To call a C library, you describe it in a definition file, conventionally ending in `.def`, which names the headers to include, the libraries to link, and any compiler options. The cinterop tool reads the headers, parses the declarations, and generates Kotlin bindings: each C function becomes a Kotlin function, each struct becomes a Kotlin class wrapping a native pointer, each enum becomes a set of constants or a Kotlin enum-like type, and pointer types become `CPointer` specializations. POSIX functions are available out of the box through the `platform.posix` package, so calls like `open`, `read`, `close`, and `malloc` need no definition file at all.
+
+The generated bindings are deliberately faithful, which means they are deliberately un-Kotlin-like. A C function declared as returning `int` becomes a Kotlin function returning `Int`. A function returning `char*` becomes one returning `CPointer<ByteVar>?`, where the nullable marker is cinterop's one concession to Kotlin idiom: pointers that can be `NULL` are represented as nullable, so the compiler does force a null check before dereferencing. That is genuinely helpful, but it is where the help ends. The binding does not know that a return value of `-1` means failure, that `errno` should be read immediately, or that a particular nonzero status code means the buffer was too small and the call should be retried with a larger one. All of that knowledge lives in the C library's documentation, and transferring it into Kotlin is the programmer's job.
+
+Memory management follows the same faithful philosophy. Kotlin objects are managed by the Kotlin/Native garbage collector, but C memory is not. When you allocate native memory with `nativeHeap.alloc` or receive a pointer from a C function that allocates, you own that memory and must free it, typically inside a `memScoped` block that releases everything allocated within it, or with an explicit `free` paired to the allocation. This matters for error handling because failure paths are exactly where cleanup gets forgotten: a sequence of five C calls where the third fails must still release what the first two acquired, in reverse order, without masking the original error. Kotlin's `use` function and `try-finally` blocks are the tools, but they only work if the wrapper layer is designed to use them, which is a theme we will return to repeatedly.
+
+<Callout title='The one-sentence version' tone="green">
+C reports failure through return values and side channels like errno, never through exceptions, so Kotlin/Native code must check every native call's result immediately and deliberately translate it into a Kotlin exception or result type at the boundary.
+</Callout>
+
+## The catalogue of C error conventions
+
+Before writing any translation code, it helps to catalogue the conventions C libraries actually use, because each one needs a different detection strategy on the Kotlin side. There are five patterns that cover the overwhelming majority of real libraries.
+
+The first and oldest is the sentinel return with `errno` detail. POSIX functions are the archetype: `open` returns `-1` on failure and sets `errno` to a code such as `ENOENT` (no such file) or `EACCES` (permission denied). Pointer-returning functions like `malloc` and `fopen` return `NULL` and set `errno`. The contract has three parts, and all three matter. The return value tells you whether the call failed. The `errno` value, read immediately after the failing call, tells you why. And `errno` is only meaningful after a failure has been detected; successful calls may leave it at whatever value a previous failure set, or even change it internally, so reading it after success tells you nothing.
+
+The second pattern is the status-code return, where the function's return value is the error itself. Many libraries define an enum of codes, with zero meaning success and nonzero values naming specific failures. SQLite returns `SQLITE_OK` or codes like `SQLITE_BUSY` and `SQLITE_CONSTRAINT`. libcurl returns a `CURLcode`. Windows APIs, though not reachable from Kotlin/Native's typical targets in the same way, use `HRESULT` similarly. Here the detection is a comparison against the success constant, and the diagnostic detail may come from a companion function, such as `sqlite3_errmsg`, that returns a human-readable string for the most recent failure on a connection handle.
+
+The third pattern is the output parameter. The function returns a status, or sometimes nothing, and writes either the result or the error detail through a pointer argument. A parsing function might return a boolean and write the parsed value through an `int*`, or return the value and write an error code through an `int*` that the caller must check. From Kotlin, output parameters mean allocating a variable in native memory, passing its pointer, and reading it back after the call, which is where `memScoped` and the `alloc` functions earn their keep.
+
+The fourth pattern is the error object or error string retrieved after the fact. OpenSSL maintains a per-thread error queue that you drain with `ERR_get_error`. Some libraries require you to call a function like `lib_error_message(handle)` while the handle is still valid. The common thread is that the diagnostic information has a lifetime and a retrieval protocol, and ignoring the protocol loses the very information you need when something goes wrong in production.
+
+The fifth pattern is the one nobody documents proudly: functions that cannot fail, functions that fail by crashing, and functions whose failure mode is undefined behavior if you pass invalid arguments. `memcpy` does not report errors. Passing a dangling pointer to any C function is not an error the library reports; it is a memory-safety violation that may crash immediately, corrupt memory silently, or appear to work until a later, unrelated call explodes. Kotlin's type safety ends at the boundary. The cinterop layer will happily let you pass a pointer to freed memory, because from its perspective a pointer is just an address. Error handling in the large therefore includes preventing invalid calls, through wrapper design that makes misuse unrepresentable, and not only detecting reported failures.
+
+| C convention | Failure signal | Where the detail lives | Kotlin detection |
+|---|---|---|---|
+| Sentinel plus errno | `-1` or `NULL` return | Thread-local `errno` | Compare return, then read `errno` immediately |
+| Status code | Nonzero enum value | The code itself, plus optional message function | Compare against success constant |
+| Output parameter | Status return or written code | Memory behind a pointer argument | Allocate, pass pointer, read back |
+| Error queue or handle | Sentinel or status | Library-managed queue or handle state | Call the retrieval function before cleanup |
+| No reporting | None, or crash | Nowhere | Prevent invalid calls by wrapper design |
+
+## Reading errno correctly, and the race against overwriting
+
+The single most important mechanical skill in this whole topic is reading `errno` at the right moment. In C, `errno` is a thread-local variable. Every library call, including calls you make while handling an error, is allowed to change it. The classic C bug is calling a logging function between the failed call and the `errno` check, so the log message faithfully reports the error code of the logging call instead of the original failure. In Kotlin the same trap exists with extra steps, because idiomatic Kotlin code between the native call and the check, string interpolation, collection operations, even an innocent-looking property access that triggers lazy initialization, may itself call into native code under the hood and disturb `errno`.
+
+Kotlin/Native exposes `errno` through the `platform.posix` package as a property, and the correct pattern is to capture it into a local `val` as the very first statement after detecting failure, before doing anything else at all:
+
+```kotlin
+val fd = open(path, O_RDONLY)
+if (fd == -1) {
+    val errorNumber = errno
+    throw PosixException("open", path, errorNumber)
+}
+```
+
+Even this deserves scrutiny. The comparison `fd == -1` is pure Kotlin and cannot disturb `errno`. Capturing `errno` into a local is the next thing that happens. Only after the value is safely in a Kotlin variable should any message formatting, string building, or exception construction occur, because all of those may allocate, and allocation may call native code. The discipline is: detect, capture, then process. Any code review of a Kotlin/Native codebase should treat a gap between a native call and its `errno` capture as a defect, however innocent the intervening lines look.
+
+Turning the captured number into a human-readable message uses the C library's `strerror` function, which returns a pointer to a string describing the error code. From Kotlin, that pointer converts to a Kotlin string with `toKString()`. Two cautions apply. First, `strerror` returns a pointer to storage owned by the C library, which later calls may overwrite, so convert it to a Kotlin string immediately rather than holding the pointer. Second, the message is localized and platform-specific; it is excellent for logs and diagnostics and poor as a programmatic signal. Branch on the numeric code, comparing against constants like `ENOENT` and `EINTR` from `platform.posix`, and use the string only for humans.
+
+One `errno` value deserves special attention because it is not really an error: `EINTR`, meaning the system call was interrupted by a signal before completing. The correct response is usually to retry the call. Similarly, `EAGAIN` and `EWOULDBLOCK` on nonblocking descriptors mean try again later, and `EINPROGRESS` is the normal outcome of starting a nonblocking connect. A translation layer that throws an exception for every nonzero `errno` without distinguishing these cases will produce a program that fails spuriously under signal load or misbehaves on nonblocking I/O. This is why the wrapper layer, discussed next, should encode per-call knowledge: which outcomes are errors, which are retries, and which are ordinary results wearing error clothing.
+
+There is also a subtlety about which functions set `errno` at all. The C standard guarantees it only for functions whose documentation says so. Some functions return a sentinel on failure but do not set `errno`, or set it only for some failure modes. Reading `errno` after such a call yields a stale value from some earlier failure, and reporting it produces a confident, detailed, completely wrong diagnostic. The documentation of each function is the contract; the wrapper must encode exactly what the documentation promises, no more. Where a library provides its own error retrieval, prefer it over `errno`, because it is the channel the library actually maintains.
+
+## Designing the translation layer
+
+Scattered checks at every call site are how errors get missed. The professional structure for Kotlin/Native interop is a thin, private, faithful layer that mirrors the C API, wrapped by a public Kotlin-idiomatic layer that owns all error translation, and application code that only ever sees the idiomatic layer. The faithful layer is what cinterop generates. The idiomatic layer is what you write, and its design decisions determine whether failures are handled well or merely handled.
+
+The first decision is the failure representation: exceptions or result values. Kotlin culture supports both, and the choice should follow the nature of the failure. Failures that indicate a programming error or an environment problem the immediate caller cannot fix, a missing configuration file, a failed allocation, a broken invariant, belong in exceptions, because forcing every call site to handle them adds noise without adding decisions. Failures that are ordinary outcomes of the operation, a key not found in a database, a constraint violation on insert, a name that does not resolve, often belong in the return type as a sealed class or a nullable result, because the caller genuinely has a decision to make and the compiler should insist they make it. What matters most is consistency within a wrapper: a library that sometimes throws and sometimes returns codes for the same class of failure trains its users to check neither.
+
+The second decision is how much diagnostic detail the translated error carries. A good Kotlin exception wrapping a C failure includes the operation that failed, the relevant arguments in safe form, the numeric error code, and the library's message string, captured at the moment of failure. That is the difference between a production log that says "open failed" and one that says which path, with which error, on which attempt. It is also worth preserving the code as a typed property, not only inside the message string, so that callers who need to branch on `ENOENT` versus `EACCES` can do so without parsing text. A small exception hierarchy pays for itself quickly: a base type carrying the code, with subclasses or a sealed structure for the cases callers commonly distinguish.
+
+The third decision is where retry logic lives. As noted, `EINTR` should usually be retried transparently inside the wrapper, because no caller wants to know. `SQLITE_BUSY` might deserve a bounded retry with backoff inside the wrapper, or might deserve to surface immediately, depending on the application's concurrency model. Partial writes are the classic case: `write` returning fewer bytes than requested is not an error at all, and the wrapper that loops until all bytes are written or a real error occurs is providing exactly the abstraction Kotlin programmers expect from an output stream. Encoding these behaviors once, in the wrapper, tested once, beats re-deriving them at fifty call sites.
+
+Here is the shape of a small wrapper around POSIX file opening and reading that applies all three decisions. Notice the immediate `errno` capture, the retry on `EINTR`, the typed exception, and the guarantee that the descriptor is closed if anything fails after it is acquired:
+
+```kotlin
+class PosixException(
+    val operation: String,
+    val errorNumber: Int,
+    detail: String
+) : Exception("$operation failed: $detail (errno $errorNumber)")
+
+fun openForReading(path: String): Int {
+    while (true) {
+        val fd = open(path, O_RDONLY)
+        if (fd >= 0) return fd
+        val errorNumber = errno
+        if (errorNumber == EINTR) continue
+        val message = strerror(errorNumber)?.toKString() ?: "unknown error"
+        throw PosixException("open", errorNumber, "$path: $message")
+    }
+}
+```
+
+The loop is the retry policy. The capture order is the correctness rule. The exception type is the diagnostic contract. None of this is long, but all of it is load-bearing, and none of it exists unless someone writes it deliberately, because cinterop generates the raw call and nothing else.
+
+<Callout title='Check at the boundary, decide in Kotlin' tone="green">
+Every native call's result should be examined in the wrapper layer immediately after the call, with errno captured before any other work, and then translated once into the exception or result type that the rest of the program understands.
+</Callout>
+
+## Resource cleanup when failure interrupts
+
+Error handling and resource management are the same problem viewed from two sides, because a failure in the middle of acquiring resources leaves the program holding some of them. In C, the traditional solution is the `goto fail` pattern, jumping to a cleanup section that releases everything acquired so far. Kotlin offers better tools, but they must be applied with the same rigor. The pattern that scales is to acquire each resource inside a scope that guarantees release: `memScoped` for native memory allocations, `use` for closeable wrappers, and `try-finally` or explicit ownership transfer for handles like file descriptors and library contexts.
+
+The failure mode to design against is the partial-construction leak. Consider initializing a library session: allocate a context, open a connection, prepare a statement, begin a transaction. If preparing the statement fails, the connection and context must still be released, and the exception that propagates must be the statement failure, not some secondary error from cleanup. Kotlin's `use` handles the release and preserves the original exception, attaching cleanup failures as suppressed exceptions rather than replacing the primary one. That behavior, inherited from the Java tradition, is exactly right, and it is a strong argument for making every native handle wrapper implement a closeable interface so `use` applies uniformly.
+
+Native memory deserves its own paragraph because its failure modes are silent. Memory allocated with `nativeHeap.alloc` and never freed leaks until the process dies; memory freed twice corrupts the heap; memory used after freeing returns garbage or crashes. `memScoped` solves the common case, temporary buffers and output-parameter storage, by freeing everything when the block exits, including when it exits through an exception. The discipline is to prefer `memScoped` for anything whose lifetime is a single call or a single operation, and to reserve manual allocation for memory whose lifetime genuinely spans operations, with a single clearly identified owner responsible for freeing it. When a C function returns a pointer to memory the caller must free, such as `strdup` or a library's result buffer, the wrapper should copy the data into Kotlin-managed memory and free the native buffer immediately, ideally in a `finally` block, so the native allocation's lifetime is as short and as obviously correct as possible.
+
+A related trap is the callback registration that outlives its context. If you register a Kotlin lambda as a C callback through a `StableRef`, the stable reference must be disposed when the registration ends, and the C side must be prevented from calling back after disposal. Error paths complicate this: if registration succeeds but a later initialization step fails, the cleanup must unregister and dispose in the right order, because a callback firing into disposed state is a crash, not an exception. The general principle is that cleanup order is reverse acquisition order, that cleanup must be idempotent where the C library permits, and that every acquisition in the wrapper should be paired with its release in the same visual region of code, so a reviewer can verify the pairing at a glance.
+
+## The reverse direction: Kotlin failures inside C callbacks
+
+Everything so far concerns C code failing and Kotlin noticing. The reverse direction is more dangerous. C libraries frequently accept callbacks: comparison functions for sorting, event handlers, progress reporters, logging hooks. Through cinterop, a Kotlin function can be passed as a C function pointer using `staticCFunction`, which creates a pointer to a Kotlin function that captures nothing, with any needed state passed through a user-data pointer, typically a `StableRef` to a Kotlin object. The question is what happens when that Kotlin callback throws an exception.
+
+The answer is blunt: the exception cannot propagate through the C frames. C code has no exception handling, no stack unwinding protocol compatible with Kotlin's, and no way to receive the failure. If a Kotlin exception escapes a callback invoked from C, the Kotlin/Native runtime treats it as an unhandled exception and terminates the program. There is no catching it on the other side, no error code, no recovery. A callback that can throw is therefore a loaded weapon pointed at the process, and the design rule follows immediately: Kotlin callbacks invoked from C must never let an exception escape. Every callback body should be wrapped so that failures are caught inside Kotlin, recorded somewhere the Kotlin side can inspect after the C call returns, and reported to C through whatever channel the callback's signature provides, usually a return value.
+
+That design has a standard shape. The callback catches everything, stores the exception in the state object reached through the stable reference, and returns the value that tells the C library to stop or to treat the operation as failed. When the outer C call returns to Kotlin, the wrapper checks whether a callback exception was recorded and, if so, rethrows it in Kotlin land, where it belongs, with its original stack trace intact. The C library sees an ordinary failure return; the Kotlin caller sees the real exception; the process survives. The same pattern applies when Kotlin code is exposed to C as a library, through a shared library built by Kotlin/Native with exported functions. An exported Kotlin function called from C that throws will terminate the host program unless the function catches its own exceptions and converts them into the error reporting convention the C API promises its callers, typically a status code plus a retrievable message.
+
+There is a related annotation worth knowing in the broader Kotlin ecosystem: `@Throws`. On Kotlin/Native it matters for interoperability with Swift and Objective-C, where it declares which exceptions a function may throw so they can be bridged to `NSError`. For pure C interop it changes nothing, because C has no such bridging. Mentioning it here prevents a common confusion: annotating a callback with `@Throws` does not make throwing through C frames safe. The catch-record-return-rethrow pattern is the only safe route, and it is worth implementing as a reusable helper so every callback in the codebase follows it identically.
+
+Threading adds one more consideration. A C library may invoke callbacks from its own threads, which means the Kotlin callback may run on a thread the Kotlin runtime did not create. Kotlin/Native handles this, attaching the thread as needed, but the state object the callback touches must be safe for concurrent access, and the recorded-exception slot must be written and read with appropriate synchronization. Error handling that works in single-threaded tests and races in production is a recurring story in interop code, and the callback error slot is exactly the kind of shared mutable state where the race hides.
+
+## Status-code libraries in practice
+
+Status-code APIs look simpler than `errno` APIs, and mostly are, but they have their own traps. The first is that not every nonzero code is a failure. SQLite returns `SQLITE_ROW` when a step produces a result row and `SQLITE_DONE` when it finishes; both are normal outcomes of `sqlite3_step`, and a wrapper that throws on any code other than `SQLITE_OK` will break on the first query. The general lesson is that the success set is per-function knowledge. The wrapper author must read each function's documentation and encode which codes are results, which are retries, and which are errors, rather than applying a blanket rule.
+
+The second trap is extended error information. SQLite distinguishes primary result codes from extended codes that carry more detail, available through `sqlite3_extended_errcode`, and provides the human-readable message through `sqlite3_errmsg`, which must be read while the connection handle is valid and before another call overwrites it. The capture discipline from the `errno` discussion applies unchanged: detect failure, capture code and message immediately, then translate. A wrapper that stores the handle and lazily formats the message when the exception is printed will eventually print the message of some later, unrelated failure, or crash on a closed handle.
+
+The third trap is the partially completed operation. A function may return an error after doing some of its work: a batch insert that committed half its rows, a file write that wrote some bytes, a network send that queued part of the buffer. The error code alone does not say how much happened; the documentation does, sometimes through an output parameter reporting progress. Wrappers for such operations must surface the partial progress in the translated error or handle it internally, because a caller who retries the whole operation blindly may duplicate work. Idempotency, transactions, and progress reporting are the tools, and they belong in the wrapper design conversation from the start, not after the first duplicated batch in production.
+
+## Testing the failure paths
+
+Error handling code that has never executed is a hypothesis, and interop error handling is unusually prone to never executing, because the failures it handles are rare in development and common in production. Testing it deliberately is therefore part of the work, not an optional extra. The practical techniques are well established. Point the wrapper at nonexistent paths, unwritable directories, and malformed inputs to exercise the `errno` paths. Use a temporary database with a held write lock to produce `SQLITE_BUSY` on demand. Fill a small filesystem or use quotas and limits where available to see allocation and write failures. Where the C library is your own, build a test variant with fault injection, a compile-time switch that makes selected functions fail on the nth call, which is the only reliable way to exercise deep cleanup paths like the third acquisition failing after two successes.
+
+What the tests should assert goes beyond "an exception was thrown." They should assert the exception type and error code, that resources were released, which can be verified by counting open descriptors before and after, or by running the test under a leak checker, and that a subsequent identical operation succeeds, proving no corrupted state was left behind. For callbacks, a test that throws inside the callback and verifies the process survives, the C operation reports failure, and the Kotlin caller receives the original exception is worth more than a dozen happy-path tests, because that is precisely the path whose failure mode is a crash in production.
+
+Static analysis helps too. A lint rule or code-review checklist item that flags native calls whose return values are unused catches the most common defect class mechanically. Some teams go further and make the raw cinterop bindings internal to a single module, so application code physically cannot call C directly and bypass the translation layer. That structural enforcement is the strongest guarantee available: if the only visible API is the wrapper, the only error behavior is the wrapper's, and the wrapper is where the tests live.
+
+<Callout title='Untested error handling is a guess' tone="green">
+Failure paths across the C boundary should be exercised on purpose, with missing files, locked databases, and fault injection, asserting not only that the right exception surfaces but that resources were released and the next operation still works.
+</Callout>
+
+## A worked example: reading a file through POSIX
+
+Pulling the threads together, consider a wrapper that reads an entire file through POSIX calls, the kind of utility that appears in every Kotlin/Native project that touches the filesystem directly. The operation opens the file, determines its size, reads in a loop until end of file, and closes the descriptor. Each step can fail, one step can partially succeed, and the descriptor must be closed on every path.
+
+```kotlin
+fun readFileBytes(path: String): ByteArray {
+    val fd = openForReading(path)
+    try {
+        val chunks = mutableListOf<ByteArray>()
+        memScoped {
+            val buffer = allocArray<ByteVar>(8192)
+            while (true) {
+                val count = read(fd, buffer, 8192u)
+                if (count > 0) {
+                    chunks += buffer.readBytes(count.toInt())
+                    continue
+                }
+                if (count == 0L) break
+                val errorNumber = errno
+                if (errorNumber == EINTR) continue
+                val message = strerror(errorNumber)?.toKString() ?: "unknown error"
+                throw PosixException("read", errorNumber, "$path: $message")
+            }
+        }
+        return chunks.fold(ByteArray(0)) { acc, chunk -> acc + chunk }
+    } finally {
+        close(fd)
+    }
+}
+```
+
+Every rule from this article appears in these few lines. The open is delegated to a wrapper that already handles `EINTR` and translation. The read loop treats a positive count as progress, zero as end of file, and a negative value as the failure signal, capturing `errno` before any other work and retrying on interruption. The buffer lives in `memScoped`, so it is freed whether the loop finishes, breaks, or throws. The descriptor is closed in `finally`, so it is released on the success path and every failure path alike. And the caller of `readFileBytes` sees either the file's bytes or a `PosixException` carrying the operation, the path, the numeric code, and the system message, which is exactly the contract a Kotlin programmer expects from a file-reading function.
+
+Notice also what the example does not do. It does not check `errno` after successful reads. It does not format messages before capturing the code. It does not let the raw descriptor escape to callers who might forget to close it. It does not return a nullable array or a magic empty result on failure. Each omission is a deliberate application of the boundary discipline, and the cumulative effect is that failure behavior is boring, which is the highest compliment error handling can earn.
+
+## Frequently Asked Questions
+
+### Does a failing C function throw a Kotlin exception automatically?
+
+No. C functions report failure through return values, output parameters, or side channels like `errno`, and cinterop generates bindings that faithfully return those values without interpreting them. If Kotlin code does not check the result, the failure passes silently. Translating C failure signals into Kotlin exceptions or result types is entirely the wrapper author's responsibility, which is why a deliberate translation layer at the boundary is essential rather than optional.
+
+### When exactly should errno be read after a failed call?
+
+Immediately, as the first thing after detecting the failure, before any other work. `errno` is thread-local storage that any subsequent library call may overwrite, including calls made while formatting a log message or building an exception. The safe pattern is to detect the sentinel return value, capture `errno` into a local variable, and only then format messages or construct the exception. Any code between the failed call and the capture is a potential source of wrong diagnostics.
+
+### What happens if a Kotlin callback invoked from C throws an exception?
+
+The exception cannot propagate through C stack frames, so the Kotlin/Native runtime treats it as unhandled and terminates the program. Callbacks must therefore catch all exceptions internally, record the failure in state reachable through the stable reference, return the value that tells the C library the operation failed, and let the Kotlin wrapper rethrow the recorded exception after the C call returns. This catch, record, return, and rethrow pattern is the standard safe design.
+
+### Should wrapper functions throw exceptions or return result types?
+
+It depends on the nature of the failure, and consistency matters more than the specific choice. Failures the immediate caller cannot reasonably fix, such as a missing configuration file or a failed allocation, fit exceptions. Failures that are ordinary outcomes the caller must decide about, such as a missing key or a constraint violation, often fit sealed result types or nullable returns. Mixing both styles for the same class of failure within one wrapper trains callers to check neither, so pick a convention per failure class and hold it.
+
+### How do I avoid leaking native resources when a call fails midway?
+
+Pair every acquisition with a guaranteed release in the same region of code. Use `memScoped` for temporary native memory so it is freed even when an exception escapes, make handle wrappers closeable so Kotlin's `use` function releases them, and close descriptors in `finally` blocks. When several resources are acquired in sequence, each new acquisition should be protected so that failure releases everything acquired before it, in reverse order, while preserving the original exception as the one that propagates.
+
+### Are all nonzero status codes from a C library errors?
+
+No, and assuming so is a common bug. Some codes report normal outcomes, such as SQLite returning `SQLITE_ROW` when a query step produces a row, and some `errno` values like `EINTR` and `EAGAIN` mean retry rather than failure. The set of codes that represent success, retry, and error is per-function knowledge that must come from the library documentation and be encoded in the wrapper, not guessed from a blanket rule.
+
+## Conclusion
+
+Error handling across the Kotlin and C boundary works when it is treated as a translation problem with strict mechanical rules. C reports failure through sentinel returns, status codes, output parameters, and side channels like `errno`, never through exceptions, and cinterop faithfully exposes those signals without interpreting them. The Kotlin side must therefore check every native call's result immediately, capture `errno` or the library's message before any other work can overwrite it, distinguish genuine errors from retries and ordinary outcomes wearing error clothing, and translate the result once, in a wrapper layer, into the exceptions or result types the rest of the program understands. Resource cleanup must be guaranteed on every failure path through `memScoped`, `use`, and `finally`, and the reverse direction must be respected just as strictly: Kotlin callbacks invoked from C catch their own exceptions, record them, report failure through the return value, and let the wrapper rethrow in Kotlin land, because an exception escaping into C frames terminates the process. Finally, the failure paths must be tested on purpose, since untested error handling is only a hypothesis about the moments when the program is already in trouble.
+
+That discipline of checking every result at the boundary and translating it into a clear, honest signal is good engineering in any codebase, and it is the same spirit behind the free browser-based utilities that Ayman AL Aziz publishes through MeridianParagon, where each tool reports its outcome plainly and does one job reliably.
+
+## Free tools from MeridianParagon
+
+These free tools pair nicely with the development workflows that surround native interop work:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code in many languages.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — generate typed model code from a JSON sample.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text live.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries for readability.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes of text instantly.

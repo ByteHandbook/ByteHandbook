@@ -1,0 +1,192 @@
+import { Callout } from '@/components/Callout';
+
+## Why error handling feels different on Kotlin Native
+
+Kotlin Native compiles Kotlin code ahead of time to a native binary for platforms such as iOS, macOS, Linux, and Windows, without a Java Virtual Machine underneath. That single fact changes almost everything about how errors behave. On the JVM, exceptions ride on a mature runtime with decades of tooling: stack traces are cheap to produce and richly detailed, uncaught exception handlers are standardized, reflection can inspect almost anything, and the boundary between your code and the platform is mostly Java APIs that also speak the language of exceptions. On Kotlin Native, your code runs next to C libraries, Objective-C and Swift frameworks, POSIX system calls, and hardware-facing code where errors are traditionally reported as return codes, null pointers, errno values, or, in the Apple world, NSError objects. The Kotlin language still gives you try, catch, and throw with familiar syntax, but the machinery underneath, the cost model, the interop rules, and the failure modes at the edges are all native concerns. Understanding Kotlin Native error handling therefore means understanding three layers at once: the Kotlin exception model itself, the way exceptions cross language boundaries, and the discipline of modeling expected failures as values instead of exceptions.
+
+This article works through those layers in order. It starts with the core exception model and how it differs from the JVM, then covers Result and runCatching, the modeling of domain errors with sealed types, interop with Swift, Objective-C, and C, coroutine cancellation, uncaught exceptions and crash behavior, debugging and stack traces, and finally testing and performance. The goal is not to memorize API surface but to build a reliable mental model: which failures should be exceptions, which should be values, what happens when an exception reaches a boundary it cannot cross, and how to design native Kotlin code that fails loudly in development and gracefully in production.
+
+![Illustration of a native software shield and safety net catching glowing exception sparks above a chip and phone, with branching recovery paths](/images/how-kotlin-native-error-handling-works.jpg)
+
+## The core exception model
+
+Kotlin's exception model is deliberately simpler than Java's. All exceptions derive from Throwable, which splits into Error, for serious problems that applications usually should not try to recover from, and Exception, for conditions a program might reasonably handle. RuntimeException and its subclasses cover programming mistakes such as IllegalArgumentException, IllegalStateException, IndexOutOfBoundsException, and NullPointerException. There are no checked exceptions: the compiler never forces you to declare or catch anything. The throw expression has type Nothing, which means it can appear anywhere an expression is expected, and try is also an expression that returns a value. These language choices carry over unchanged to Kotlin Native, so code written for the JVM reads identically. What changes is what the runtime does when an exception is thrown, how much information it captures, and what happens if nobody catches it.
+
+When Kotlin Native code throws, the runtime allocates an exception object, captures a stack trace according to the platform's capabilities, and unwinds the call stack looking for a matching catch block. Unwinding runs finally blocks and, in coroutine code, triggers cancellation machinery. If the exception escapes the top of a thread, the process typically terminates with a diagnostic message, because there is no JVM-style default handler keeping the process alive in a well-defined state. This is an important operational difference: on Android or a JVM server, an uncaught exception in one thread may be logged while the process continues, whereas in a native binary an uncaught Kotlin exception is generally fatal to the process. That makes top-level handling a design requirement rather than an afterthought. Every entry point that the platform calls into, an application delegate, a C callback, a worker thread you spawned, should have a deliberate policy for what happens when something unexpected escapes.
+
+The absence of checked exceptions is often misread as permission to ignore failure modes. In practice it shifts responsibility from the compiler to convention and code review. A function that can fail in an expected way, parsing user input, opening a file, calling a network service, should communicate that possibility in its return type, while a function that fails only when its contract is violated should throw and let the bug surface immediately. Kotlin Native does not change this philosophy, but the cost of getting it wrong is higher: an exception that crosses into Swift or C code does not become a Swift error or a C return code automatically. It terminates the process. The boundary rules, covered later, are where native error handling earns its reputation for subtlety.
+
+<Callout title='The one-sentence version' tone="green">
+Kotlin Native keeps Kotlin's unchecked exception syntax, but exceptions are fatal when uncaught, cannot cross into C or Swift on their own, and should be reserved for contract violations while expected failures travel as typed values such as Result or sealed error types.
+</Callout>
+
+## Throwing well: require, check, and error
+
+Idiomatic Kotlin provides three small functions that cover most deliberate throws. require validates arguments and throws IllegalArgumentException when a precondition on inputs is violated. check validates state and throws IllegalStateException when the object or system is not in a state that permits the operation. error throws IllegalStateException with a message and is typically used for unreachable branches. Using these consistently matters more on native targets than it might seem, because the exception type and message are often the only diagnostics that survive a crash report. A bare throw of a generic Exception with a vague message gives a crash log reader almost nothing, while a precise require failure names the violated contract. Since stack traces on some native platforms are symbolicated after the fact, and sometimes imperfectly, messages should carry the context that the trace cannot: the offending value, the expected range, the identifier of the entity involved, without leaking sensitive data into logs.
+
+Custom exception types deserve restraint. A dedicated exception class is justified when callers genuinely need to catch that specific failure separately, or when the exception carries structured data that a handler will use. It is not justified as a mere label for where the failure occurred. In multiplatform code, custom exceptions defined in common code work on native targets exactly as they do on the JVM, which makes them a reasonable vehicle for domain failures that truly are exceptional. But every custom exception that might escape into platform code becomes a liability at the boundary, so the set of exception types a library throws across its public API should be small, documented, and stable. Internal code can be more liberal; public native-facing surfaces cannot.
+
+One native-specific caution concerns exceptions thrown from destructors, cleaners, and finalization-like mechanisms. Kotlin Native does not offer Java-style finalizers, and resource management is expected to be explicit, typically with use for Closeable-like resources or with explicit close calls. If cleanup code throws while another exception is already unwinding, the original failure can be masked. The safe pattern is to make cleanup operations non-throwing, or to catch and log failures inside cleanup so the primary error remains visible. This is good practice everywhere, but on native targets, where the process may die from the secondary throw, it is essential.
+
+## try, catch, and finally as expressions
+
+The try expression returns the value of the try block or of the matching catch block, which encourages a functional style where failure handling produces a value rather than scattering assignments. Catch blocks are tried in order, so specific exception types must precede general ones. Finally always runs, whether the block completes normally, returns, or throws, which makes it the right place for releasing native resources: closing file descriptors, freeing C memory obtained through interop, or unregistering callbacks. In native code, resource leaks are not softened by a garbage collector sweeping file handles; a leaked descriptor or a leaked C allocation persists until the process ends, and repeated leaks in a long-running application become crashes of a different kind. Pairing every acquisition with a finally, or better with a scoped use pattern, is part of error handling, not separate from it.
+
+```kotlin
+fun readConfig(path: String): String {
+    val handle = openNativeFile(path)
+    try {
+        return readAll(handle)
+    } catch (e: IOException) {
+        throw ConfigException("Could not read config at " + path, e)
+    } finally {
+        closeNativeFile(handle)
+    }
+}
+```
+
+Catching broadly is the most common error-handling mistake, and native targets punish it in a specific way: catching Throwable also catches Errors such as OutOfMemoryError and, in coroutine code, CancellationException, which must never be swallowed. A catch of Exception is usually the widest defensible net, and even that should rethrow anything the handler does not actually know how to recover from. The pattern of catching, logging, and continuing as if nothing happened converts a diagnosable crash into silent data corruption, which is far worse in a native binary that may be running on a user's phone with no operator watching. If a failure is genuinely recoverable, the recovery should be explicit and tested; if it is not, the kindest thing the code can do is fail fast with a clear message while the state is still coherent.
+
+## Result and runCatching
+
+Kotlin's Result type represents either a success value or a failure exception, and runCatching executes a block and wraps its outcome in a Result. This is the standard tool for converting exception-throwing APIs into value-returning ones at a boundary you control. It is especially valuable in native code where you wrap C or platform calls that signal errors awkwardly, and where you want callers to handle failure explicitly without try blocks scattered through business logic. Result offers map, fold, getOrElse, getOrNull, and onFailure, which let error handling compose in a pipeline style. Because Result is a value class in most contexts, the overhead is minimal, which matters in performance-sensitive native code.
+
+```kotlin
+fun loadSettings(): Result<Settings> = runCatching {
+    val text = readConfigFile()
+    parseSettings(text)
+}
+
+val settings = loadSettings().getOrElse { failure ->
+    logWarning("Falling back to defaults", failure)
+    Settings.defaults()
+}
+```
+
+Two pitfalls deserve emphasis. First, runCatching catches everything, including CancellationException in coroutines and serious Errors, so in suspending code it must be used with care: either rethrow CancellationException explicitly or use a helper that does so. Swallowing cancellation breaks structured concurrency, leaving work running after its scope has been cancelled, which on native targets can mean callbacks firing into freed state. Second, Result cannot be used as a return type in some positions historically, and it cannot hold a Result of Result without confusion, but in modern Kotlin these restrictions are minor. The deeper design question is whether the failure type should be Throwable at all. Result tells the caller that something failed and gives the exception, but it does not enumerate the possible failures in the type system. For domain logic where the set of failures is known and callers must react differently to each, a sealed error type is usually the stronger tool.
+
+## Modeling expected failures with sealed types
+
+A sealed interface or sealed class enumerating the failure modes of an operation gives the compiler the ability to check that callers handle every case. When a new failure mode is added, every exhaustive when over the sealed type stops compiling until it is addressed, which is exactly the safety that checked exceptions promised but delivered clumsily. In Kotlin Native multiplatform libraries, sealed error types defined in common code are available on every target, and they translate reasonably to Swift as enums or class hierarchies through the generated framework, though the ergonomics differ. The pattern pairs naturally with a small outcome type of your own, or with Result where the failure is the sealed type rather than Throwable.
+
+```kotlin
+sealed interface LoadError {
+    data object NotFound : LoadError
+    data class Corrupt(val reason: String) : LoadError
+    data class PermissionDenied(val path: String) : LoadError
+}
+
+sealed interface Outcome<out T> {
+    data class Success<T>(val value: T) : Outcome<T>
+    data class Failure(val error: LoadError) : Outcome<Nothing>
+}
+```
+
+The discipline is to reserve exceptions for the truly exceptional: violated preconditions, impossible states, bugs. Expected failures, a missing file, a malformed server response, a declined permission, a timeout, are part of the domain and belong in return types. This division pays off doubly on native targets. Expected failures modeled as values can cross into Swift or C-facing APIs through deliberate translation, while exceptions cannot. And code that handles expected failures as values tends to be testable without mocking throw sites, because the failure is just data that a test can construct and assert on. Teams that adopt this division usually find their crash rate drops, not because the code fails less, but because failures that used to escape as uncaught exceptions are now handled by construction.
+
+| Failure kind | Recommended mechanism | Crosses to Swift or C? | Example |
+|---|---|---|---|
+| Violated precondition | require, IllegalArgumentException | No, terminates if uncaught | Negative buffer size |
+| Invalid object state | check, IllegalStateException | No, terminates if uncaught | Writing after close |
+| Expected domain failure | Sealed error type in return value | Yes, via deliberate translation | File not found |
+| Wrapped platform call | Result with runCatching | Translated at the boundary | Parsing, decoding |
+| Cancellation | CancellationException, never swallowed | Handled by coroutine runtime | Scope cancelled |
+| Serious runtime problem | Error, do not catch | No | Out of memory |
+
+## Interop with Objective-C and Swift
+
+The sharpest edge in Kotlin Native error handling is the Apple interop boundary. Kotlin exceptions do not automatically become Swift errors. If a Kotlin function called from Swift throws and the function is not annotated to export the exception, the process terminates. The @Throws annotation is the bridge: marking a Kotlin function with @Throws declares which exception types it may throw, and the generated Objective-C and Swift interface then presents it as a throwing function, with Kotlin exceptions converted to NSError. In Swift, the call site uses do, try, and catch in the normal way. Without the annotation, the same throw is a crash. This asymmetry surprises developers coming from the JVM, where every exception is catchable by every caller, and it must be part of the API design process for any Kotlin code exported to Apple platforms.
+
+```kotlin
+@Throws(IOException::class, IllegalArgumentException::class)
+fun loadDocument(path: String): Document {
+    require(path.isNotEmpty()) { "Path must not be empty" }
+    return readDocument(path)
+}
+```
+
+Several details matter. Only exceptions listed in @Throws are converted; an unlisted exception type still terminates the process, so the annotation must be maintained as the implementation evolves, and wrapping internal failures into the declared types is often wise. The conversion to NSError preserves limited information, essentially a domain, a code, and a description derived from the exception, so structured Kotlin exception data does not survive the trip intact. If Swift callers need rich, typed failure information, returning a sealed outcome type that maps cleanly to Swift is usually better than relying on NSError. The reverse direction also needs care: Objective-C methods that report errors through NSError out-parameters appear in Kotlin as functions that throw, with the error wrapped in a Kotlin exception type, so Kotlin callers should catch around platform calls that can fail, such as file and network operations, rather than assuming they always succeed.
+
+Callbacks deserve special attention. When Swift or Objective-C code calls into Kotlin through a closure or delegate, and that Kotlin code throws, the exception travels back through platform frames that know nothing about Kotlin unwinding. Unless the entry point is annotated and the platform side is prepared, the result is termination. The safe pattern is to catch at the callback boundary inside Kotlin, translate the failure into whatever the platform contract allows, a return value, an error callback, a logged diagnostic, and never let an exception escape a callback that the platform does not expect to throw. The same principle applies to every platform entry point, and it is worth auditing them explicitly: list every function the platform can call, and verify each one has a deliberate exception policy.
+
+## Interop with C libraries
+
+C interop presents the mirror image of the problem. C functions report errors through return codes, null returns, and errno, and Kotlin code calling them must check those signals manually and convert them into Kotlin-idiomatic failures. A wrapper around a C library should validate return values immediately, capture errno before any other call can overwrite it, and throw a Kotlin exception or return a Result carrying a meaningful message. Letting a C error code propagate silently, or checking it after intervening calls have clobbered errno, produces the worst kind of bug: a failure that manifests far from its cause. Conversely, Kotlin exceptions must never unwind through C frames. If C code calls back into Kotlin, the Kotlin callback must catch everything and report failure through the C contract, typically a return code, because C has no exception mechanism to receive a Kotlin throw, and unwinding through C frames is undefined behavior that typically ends in a crash with a useless trace.
+
+Memory management intersects with error handling here as well. Kotlin Native's memory model, now the modern concurrent model aligned with other Kotlin targets, allows objects to be shared between threads without the old freezing discipline, which removes a whole category of InvalidMutabilityException failures that plagued early Kotlin Native. But C memory obtained through interop, allocations in nativeHeap or through C library calls, is manual. An exception thrown between allocation and registration of cleanup leaks that memory. The reliable pattern is to allocate inside a memScoped block or a try-finally so that unwinding releases the memory, and to treat every native allocation as a resource with an owner and a release path that runs on both success and failure. Error paths are where leaks hide, because they are exercised least in testing; deliberately testing failure injection around interop wrappers is one of the highest-value investments in a native codebase.
+
+## Coroutines, cancellation, and structured concurrency
+
+Coroutines are the standard concurrency tool in Kotlin Native, and their error semantics are structured. When a coroutine throws an exception that is not CancellationException, it cancels its parent, which cancels its siblings, and the exception propagates to the root of the scope, where it is delivered to a CoroutineExceptionHandler if one is installed, or treated as uncaught. Supervisor scopes change this: a failing child does not cancel its siblings, and the failure is handled where it occurs. Choosing between a regular scope and a supervisor is therefore an error-handling decision. Use a regular scope when the children form a unit that should fail together, such as parallel parts of one request. Use a supervisor when children are independent, such as separate background tasks in an application, so one failure does not tear down unrelated work.
+
+Cancellation is cooperative and signaled by CancellationException, which is a normal control-flow mechanism, not an error. Code must not swallow it. The classic bug is a broad catch around a suspending call that catches CancellationException, logs it as a failure, and continues, leaving the coroutine running after its scope was cancelled. In native code the consequences can be severe: the continued work may touch platform objects that have been released, or write to files that another component now owns. The rules are simple to state and worth enforcing in review: catch specific exceptions where possible, rethrow CancellationException whenever a broad catch is unavoidable, and use ensureActive or yield in long computations so cancellation is observed promptly. Finally blocks in coroutines run during cancellation, but suspending calls inside finally will themselves throw CancellationException unless wrapped in withContext(NonCancellable), which should be reserved for genuinely essential cleanup such as closing a connection.
+
+Uncaught coroutine exceptions on native targets follow the platform's fatal path if no handler is installed. Installing a CoroutineExceptionHandler at the application root, which logs the failure with context and performs an orderly shutdown or reports to a crash service, is basic hygiene. But a handler is not a recovery mechanism; by the time an exception reaches it, the scope that failed is gone and the application's state may be inconsistent. The handler's job is diagnostics and graceful degradation, not resurrection. Designing scopes so that failures are contained at the level that understands them, and only truly unexpected failures reach the root, is the coroutine equivalent of catching exceptions at the right layer.
+
+## Uncaught exceptions, crashes, and diagnostics
+
+Because an uncaught exception in a native binary generally terminates the process, diagnostics determine how quickly production failures can be understood. Kotlin Native prints the exception and a stack trace to standard error on termination, and the platform crash reporting, such as Apple's crash logs, captures the termination. The quality of symbolication depends on build configuration: release binaries are optimized and may be stripped, so retaining symbol files and using the platform's symbolication pipeline is essential if crash traces are to be readable. Inlining and optimization can make traces misleading, with frames missing or attributed to callers, so messages that carry context, as discussed earlier, are not decoration but a primary diagnostic channel.
+
+Setting an uncaught exception hook, where the platform supports it, lets an application record last-resort diagnostics before termination: flushing logs, writing a breadcrumb file, or notifying a crash reporter. The hook must be extremely defensive. It runs in a process that is already dying, possibly with corrupted state, so it should do minimal, allocation-light work and never throw. Attempting elaborate recovery inside an uncaught exception hook is a reliable way to convert a clean crash with a good trace into a hang or a secondary crash with none. The same caution applies to signal handlers for native faults such as segmentation violations, which are not Kotlin exceptions at all but memory errors, often originating in C interop. A segfault cannot be caught with try-catch, and confusing the two categories leads teams to search for a catch block that could never have helped. Prevention, through careful interop wrappers and testing, is the only remedy for native memory faults.
+
+For shipped applications, integrating a crash reporting service and ensuring Kotlin exception messages and traces flow into it closes the loop. The key metric is not the raw crash count but the fraction of crashes that are diagnosable: a crash with a clear exception type, a contextual message, and a symbolicated trace is a bug that can be fixed, while an anonymous termination is a mystery that will recur. Error handling design, from require messages to boundary translation, should be judged partly by the quality of the evidence it leaves behind when it fails.
+
+## Performance considerations
+
+Exceptions on Kotlin Native are not free, and their cost profile differs from the JVM's. Throwing involves allocating the exception object, capturing a stack trace, and unwinding, all of which cost more than a normal return, and stack trace capture in particular can be expensive on some platforms. Using exceptions for routine control flow, such as signaling that a key is absent from a map or that a parse attempt failed in a hot loop, can measurably slow native code and also obscures intent. The value-based mechanisms, nullable returns, Result, sealed outcomes, exist precisely for expected failures, and they are cheap. Reserve throws for genuinely exceptional paths, and the performance question mostly answers itself.
+
+There is a subtler cost in binary size and startup. Exception handling machinery, RTTI-like type information for catch matching, and stack trace support contribute to binary size, which matters for mobile applications and embedded targets. Kotlin Native offers compilation options that trade off these features, but disabling exception support wholesale is rarely wise in application code, because libraries assume it. The practical lever is code-level discipline: fewer custom exception types, messages constructed lazily where the API allows it, as require and check do with their lambda message parameters, and error paths that do not allocate large diagnostic strings unless the failure actually occurs. Measured with a profiler rather than guessed at, these choices keep error handling from becoming a performance problem while preserving its diagnostic value.
+
+## Testing error paths
+
+Error paths that are not tested do not work; they merely look plausible. Kotlin's test framework runs on native targets, and assertFailsWith verifies that a block throws a specific exception type, which covers the throwing side of the design. For value-based failures, tests assert on the returned error type directly, which is simpler and more precise. The valuable tests are the boundary tests: that a function annotated with @Throws actually converts the declared exceptions and that undeclared ones are wrapped before they can escape; that C wrappers translate error codes and errno correctly, using fault injection or a fake library where feasible; that coroutine scopes cancel siblings or isolate failures as designed; and that cancellation is not swallowed by broad catches. A test that cancels a scope and asserts the work actually stopped catches a class of bug that code review routinely misses.
+
+Testing also includes the unhappy integration paths: malformed input files, permission-denied directories, full disks simulated where possible, network failures, and corrupted persisted state from older app versions. Native applications often run for years on user devices, accumulating state that newer code must tolerate. Error handling for corrupted or outdated persisted data, falling back to defaults with a logged warning rather than crashing on every launch, is a production survival feature. A crash loop caused by unparseable saved state is among the worst failure modes a native application can have, because the user cannot fix it and the developer cannot reach the device. Defensive loading with Result and explicit fallbacks prevents it, and tests with deliberately corrupted fixtures keep it prevented.
+
+## A practical checklist for native Kotlin code
+
+Pulling the threads together, a native Kotlin codebase handles errors well when a few habits are universal. Expected failures are values, sealed types or Result, and exceptions mean bugs or violated contracts. Every platform entry point and callback catches and translates, so no exception escapes into Swift, Objective-C, or C uninvited. Functions exported to Apple platforms carry accurate @Throws annotations, maintained as implementations change. C wrappers check return codes immediately, capture errno promptly, and release native memory on every path through scoped allocation or finally. Coroutine scopes are chosen deliberately, cancellation is never swallowed, and a root exception handler records diagnostics. Messages carry context without leaking sensitive data, symbols are retained for crash symbolication, and error paths are tested with the same seriousness as success paths, including cancellation and corrupted-state tests.
+
+None of this requires exotic machinery. It requires deciding, for each failure, which category it belongs to and applying the corresponding mechanism consistently. The developers who struggle with Kotlin Native error handling are usually those who import JVM assumptions wholesale: that uncaught exceptions are survivable, that any caller can catch anything, that stack traces are always rich, that resources clean themselves up. Replacing those assumptions with native ones, fatal uncaught exceptions, explicit boundaries, manual resources, value-based expected failures, turns error handling from a source of production surprises into a designed part of the system.
+
+## Frequently Asked Questions
+
+### Are there checked exceptions in Kotlin Native?
+
+No. Kotlin has no checked exceptions on any target, including Native. The compiler never forces you to declare or catch failures. The @Throws annotation exists only to tell the Objective-C and Swift interop layer which exceptions a function may throw so they can be converted to NSError; it does not affect Kotlin callers. Because the compiler does not track failures, expected failure modes should be expressed in return types, using Result or sealed error types, so callers cannot ignore them.
+
+### What happens if a Kotlin exception reaches Swift code?
+
+If the Kotlin function is annotated with @Throws listing that exception type, the exception is converted to an NSError and Swift sees a normal throwing function that can be called with try and caught. If the function is not annotated, or the exception type is not listed, the process terminates. There is no automatic conversion, so exported functions need accurate annotations, and internal failures should be wrapped into the declared types before they can escape.
+
+### Can Kotlin exceptions unwind through C code?
+
+No. C has no exception mechanism, and letting a Kotlin exception unwind through C frames is undefined behavior that typically crashes the process with a poor trace. When C code calls back into Kotlin, the callback must catch all exceptions and report failure through the C contract, usually a return code. In the other direction, Kotlin wrappers around C functions must check return codes and errno immediately and convert them into Kotlin exceptions or Result values.
+
+### Should I use Result or sealed error types?
+
+Use Result when wrapping exception-throwing APIs or when the caller only needs to know that something failed and see the exception. Use a sealed error type when the set of failure modes is known, callers must react differently to each, and you want the compiler to enforce exhaustive handling. Sealed types also translate more deliberately across platform boundaries. Many codebases use both: Result at low-level wrapping boundaries, sealed domain errors in business logic.
+
+### Why must CancellationException never be caught and swallowed?
+
+CancellationException is how structured concurrency stops work. Swallowing it leaves a coroutine running after its scope was cancelled, which can touch released platform objects, write to files owned by others, or leak resources. Broad catches and runCatching in suspending code must rethrow CancellationException explicitly. Cleanup that must suspend during cancellation should use withContext(NonCancellable) sparingly and only for essential work.
+
+### How do uncaught exceptions behave in a native binary?
+
+They generally terminate the process after printing the exception and a stack trace. There is no JVM keeping the process alive. That makes top-level handlers, accurate crash symbolication, retained symbol files, and contextual exception messages essential. An uncaught exception hook can record last-resort diagnostics, but it should do minimal work and never attempt elaborate recovery in a dying process.
+
+## Conclusion
+
+Kotlin Native error handling is Kotlin's familiar unchecked exception model operating under native rules. Syntax carries over from the JVM, but consequences do not: uncaught exceptions are fatal, exceptions cannot cross into Swift, Objective-C, or C without deliberate translation, native resources must be released on every path, and stack traces depend on symbolication discipline. The design response is consistent across all of these constraints. Model expected failures as values, with Result for wrapped APIs and sealed error types for domain failures, so callers handle them by construction and they can cross boundaries safely. Reserve exceptions for violated contracts, expressed through require, check, and a small set of documented exception types with contextual messages. Guard every platform entry point and callback, annotate exported functions with @Throws and keep the annotations honest, wrap C libraries so error codes and errno become Kotlin failures immediately, and treat coroutine cancellation as control flow that must never be swallowed. Test the failure paths, including cancellation, boundary translation, and corrupted persisted state, because untested error handling is only a hypothesis.
+
+Handled this way, errors stop being the unpredictable part of a native application and become part of its specification: known failure modes with known handling, and unknown failures that terminate cleanly with evidence a developer can act on. That same respect for clear failure behavior and honest diagnostics guides the free browser-based developer utilities that Ayman AL Aziz publishes through MeridianParagon, where each tool does one job, reports problems plainly, and leaves the user in control.
+
+## Free tools from MeridianParagon
+
+These free tools pair nicely with the coding and debugging workflows discussed above:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code in your browser.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON samples into typed model code.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test regular expressions against sample text.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries for readability.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes from text instantly.

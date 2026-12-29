@@ -1,0 +1,284 @@
+import { Callout } from '@/components/Callout';
+
+## The percentage is the whole design
+
+Scroll-driven animations are the first CSS feature that lets an animation's clock be the scrollbar instead of the wall clock. You define keyframes as usual, attach them to a scroll timeline or a view timeline, and the browser scrubs through those keyframes as the user scrolls. The part that confuses almost everyone on first contact is not the timeline itself. It is the range: the slice of scrolling during which the animation actually plays, and specifically the percentages that describe where that slice begins and ends.
+
+Those percentages look deceptively familiar. A value like `entry 25%` or a bare `40%` resembles the percentages in gradients or background positioning, but it answers a different question: twenty-five percent of what, measured from where, in which direction? Getting that answer wrong produces the classic scroll-animation bugs — an element that finishes fading in before it is visible, a progress bar that reaches full width halfway down the page, a reveal that plays in reverse order relative to the reader's eye. Getting it right turns `animation-range` into a precise instrument: you can say "start this animation when the card has entered a quarter of the way, finish it exactly when it is fully inside the viewport," and the browser will honor that geometry at every viewport size, on every device, without a line of JavaScript.
+
+This article is a deep dive into how range percentages work. We will build the mental model from the ground up: what a scroll timeline measures, how the two timeline types differ, how named ranges carve the journey of an element through a scrollport into phases, and how a percentage is resolved inside each phase. Then we will do the arithmetic on worked examples, compare percentages with length offsets, cover fill modes and the territory outside the range, walk through the edge cases that bite in production — elements taller than the viewport, collapsed ranges, reversed ranges, percentages beyond the obvious bounds — and finish with debugging technique, browser support, fallbacks, and patterns you can copy.
+
+![A browser viewport sliding over a long webpage with a glowing percentage progress track beside it](/images/how-css-scroll-timeline-range-percentages-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A range percentage is a fraction of a named phase of scrolling — for a view timeline, phases like entry, contain, cover, and exit describe an element's journey through the scrollport; for a scroll timeline, the single phase is the whole scrollable distance — and `animation-range` picks the start and end points of your animation inside that geometry.
+</Callout>
+
+## What a scroll timeline actually measures
+
+A conventional CSS animation has a time-based timeline: it starts at some moment, runs for a duration, and the browser maps elapsed time to progress through the keyframes. A scroll-driven animation replaces elapsed time with scroll position. The animation still has keyframes, still has a progress value between 0 and 1, and still interpolates property values between keyframe stops. What changes is the input. Instead of "how many milliseconds have passed," the input is "how far has this scroller scrolled," or "where is this element relative to its scrollport right now."
+
+That substitution has consequences that shape everything else in this article. First, the animation is reversible by construction. Scrolling up runs the keyframes backwards, exactly, because progress is a pure function of scroll offset. There is no notion of the animation having "played" in the past; there is only the current position. Second, the animation is scrubbed, not triggered. It does not start when a threshold is crossed and then run on its own; it is locked to the scrollbar at every instant. Third, duration stops meaning seconds. In scroll-driven animations the `animation-duration` is effectively ignored for progress purposes — the range plays the role duration used to play, defining the span over which progress moves from 0 to 1. This is why range percentages matter so much: they are, functionally, your animation's timing function domain.
+
+The specification behind all of this is the CSS Scroll-Driven Animations Module, which builds on the Web Animations model. Two timeline types are exposed to authors. A scroll progress timeline tracks the scroll offset of a scroll container. A view progress timeline tracks the position of a specific element — the subject — as it moves through its nearest scrollport. Both are attached with the `animation-timeline` property, either anonymously through the `scroll()` and `view()` functions or by name, using `scroll-timeline-name` and `view-timeline-name` on the relevant elements plus `timeline-scope` when the animated element is not a descendant of the timeline's owner.
+
+## The two timelines, and why percentages mean different things in each
+
+With a scroll timeline, the geometry is one-dimensional and simple. The scroller has a scrollable overflow distance: the total amount it can scroll from its startmost position to its endmost position. Progress 0 corresponds to scrolled all the way to the start, progress 1 to scrolled all the way to the end. A percentage in this context is a fraction of that total distance. If a page can scroll 4,000 pixels and you set a range from 0% to 25%, the animation plays over the first 1,000 pixels of scrolling and is complete for the remaining 3,000.
+
+With a view timeline, the geometry is richer, because two rectangles are involved: the subject element and the scrollport. As the user scrolls, the subject approaches the scrollport, crosses its edge, becomes fully visible (if it fits), then crosses the far edge and leaves. The specification names the phases of that journey, and each phase has its own start and end scroll offsets. A percentage in a view timeline range is a fraction of one of those phases, which is why the syntax pairs a name with a percentage: `entry 50%` means halfway through the entry phase, while `exit 50%` means halfway through the exit phase. The same number, 50%, refers to completely different scroll positions depending on the name in front of it.
+
+This distinction is the single most important idea in the article, so it is worth stating plainly. In a scroll timeline, a bare percentage is a fraction of the entire scrollable distance. In a view timeline, a percentage is almost always a fraction of a named range, and the name does most of the semantic work. Authors who carry the scroll-timeline intuition over to view timelines — assuming 50% means "halfway through the element's journey" — end up with animations that feel mistimed in ways that are hard to articulate but easy to fix once the phase model clicks.
+
+```css
+/* Scroll timeline: percentages are fractions of total scroll distance */
+.progress-bar {
+  animation: grow linear;
+  animation-timeline: scroll(root block);
+  animation-range: 0% 100%;
+}
+
+/* View timeline: percentages are fractions of a named phase */
+.card {
+  animation: reveal linear both;
+  animation-timeline: view();
+  animation-range: entry 0% entry 100%;
+}
+```
+
+## The named ranges of a view timeline
+
+Four named ranges describe the subject's journey, plus a few less commonly used ones. Understanding each phase's exact start and end conditions is what makes percentages predictable.
+
+**Cover** is the whole journey: it starts the moment the subject's start edge first touches the scrollport's end edge — the first pixel becomes visible — and ends the moment the subject's end edge leaves the scrollport's start edge — the last pixel disappears. Cover is the longest range and the default: if you attach a view timeline and specify no range, the animation plays across the entire cover range.
+
+**Entry** is the entering phase: from first contact until the subject is fully inside the scrollport. For an element shorter than the scrollport, entry ends when the subject's end edge crosses the scrollport's end edge, at which point the whole element is visible. Entry is the workhorse range for reveal animations, because "animate while the element is coming into view" is exactly what most entrance effects want.
+
+**Exit** is the mirror image: from the moment the subject's start edge crosses the scrollport's start edge — it begins to leave — until it has completely left. Exit drives fade-outs, shrink-aways, and parallax departures.
+
+**Contain** is the phase during which the subject is fully contained within the scrollport: it begins when entry ends and finishes when exit begins. For a small element in a tall viewport, contain is a long, comfortable plateau. For an element exactly the height of the scrollport, contain shrinks to a single point. For an element taller than the scrollport, contain inverts in a way we will examine in the edge cases section, because that inversion surprises everyone the first time.
+
+There are also the `entry-crossing` and `exit-crossing` ranges, which measure the crossing of a single edge rather than the full phase, and they matter for very tall subjects. For everyday authoring, cover, entry, contain, and exit cover the overwhelming majority of designs.
+
+| Range name | Starts when | Ends when | Typical use |
+| --- | --- | --- | --- |
+| cover | First pixel of subject enters scrollport | Last pixel leaves | Whole-journey effects, parallax |
+| entry | First pixel enters | Subject fully inside | Reveal and entrance animations |
+| contain | Subject fully inside | Subject begins to leave | Effects while fully visible |
+| exit | Subject begins to leave | Last pixel leaves | Departure animations |
+| entry-crossing | Start edge crosses scrollport end edge | End edge crosses scrollport end edge | Tall subjects entering |
+| exit-crossing | Start edge crosses scrollport start edge | End edge crosses scrollport start edge | Tall subjects leaving |
+
+## How a percentage resolves inside a range
+
+Each named range corresponds to a span of scroll offsets. Call the offset where the range begins S and the offset where it ends E. A percentage P inside that range resolves to the scroll offset S + (P / 100) × (E − S). That is the entire formula. `entry 0%` is the first instant of entry; `entry 100%` is the last instant; `entry 25%` is a quarter of the way through the scroll distance that entry occupies.
+
+Two implications follow. First, percentages are relative to the phase length, not to the element size or the viewport size directly, although phase length is derived from those. The entry phase's scroll length equals the subject's size in the scroll axis (for a subject smaller than the scrollport): to get a 200-pixel-tall card fully inside, you must scroll exactly 200 pixels from first contact. So `entry 50%` for that card is 100 pixels of scrolling after first contact, at which point half the card is visible. The percentage, pleasingly, matches the fraction of the element that has entered. That correspondence is why entry percentages feel intuitive for reveals: `entry 0% entry 100%` with an opacity keyframe is a fade that tracks visibility exactly.
+
+Second, the same percentage in different phases corresponds to different amounts of scrolling, because phases have different lengths. Cover's length is the scrollport size plus the subject size. Contain's length is the scrollport size minus the subject size. For a 200-pixel card in an 800-pixel viewport, cover spans 1,000 pixels of scrolling, entry and exit span 200 each, and contain spans 600. So `cover 10%` is 100 pixels into the journey, `contain 10%` is 60 pixels into the plateau, and `entry 10%` is just 20 pixels after first contact. Authors who switch a range name without adjusting percentages are silently changing the animation's timing by large factors.
+
+Here is a worked example that ties it together. Suppose the viewport (scrollport) is 800 pixels tall, and a card is 200 pixels tall, positioned so that its top edge first touches the bottom of the viewport when the page has scrolled 1,200 pixels. Then:
+
+- Entry runs from scroll offset 1,200 to 1,400. `entry 0%` is 1,200; `entry 50%` is 1,300; `entry 100%` is 1,400, where the card is fully visible.
+- Contain runs from 1,400 to 2,000, the point where the card's top edge reaches the top of the viewport and it begins to leave. `contain 50%` is 1,700.
+- Exit runs from 2,000 to 2,200. `exit 100%` is 2,200, where the card has fully left.
+- Cover runs from 1,200 to 2,200, a 1,000-pixel span. `cover 50%` is 1,700 — the same offset as `contain 50%` in this symmetric example, which is a coincidence of the numbers, not a rule.
+
+If the card's animation range is `entry 25% entry 75%`, the animation's progress is 0 at scroll offset 1,250, 0.5 at 1,300, and 1 at 1,350. The card fades and rises during the middle half of its entrance, starting slightly after it appears and settling slightly before it is fully in. That kind of deliberate trimming — not using the full phase — is where range percentages earn their keep as a design tool rather than a mere on/off switch.
+
+## The animation-range properties
+
+Three properties control the range. `animation-range` is the shorthand, accepting a start and an end. `animation-range-start` and `animation-range-end` are the longhands, useful when you want to override one end in a media query or a modifier class. Each value is either the keyword `normal`, a named range with an optional percentage offset, or a bare length-percentage offset.
+
+The default, `normal`, resolves differently per timeline type. For a scroll timeline it means the full scrollable distance: 0% to 100%. For a view timeline it means the full cover range: `cover 0%` to `cover 100%`. That default is rarely what a reveal animation wants, which is why nearly every view-timeline example you will ever see sets an explicit entry range.
+
+Parsing rules are worth knowing because the shorthand is compact. In `animation-range: entry 0% entry 100%`, the first name-percentage pair is the start and the second is the end. You may omit the percentage, in which case it defaults to 0% for the start and 100% for the end — so `animation-range: entry` alone means the whole entry phase, and `animation-range: entry exit` means from the start of entry to the end of exit, which is effectively the cover range expressed in phases. You may also write a single value, which sets the start and leaves the end at its default counterpart. And for scroll timelines, bare percentages stand alone: `animation-range: 10% 90%` plays the animation over the middle 80% of the page's scroll distance, a handy trick for effects that should ignore the hero and the footer.
+
+```css
+.reveal {
+  animation: rise linear both;
+  animation-timeline: view();
+  /* Start a quarter into entry, finish when fully inside */
+  animation-range: entry 25% entry 100%;
+}
+
+.hero-fade {
+  animation: fade-out linear both;
+  animation-timeline: scroll(root block);
+  /* Only the first 15% of the page scroll */
+  animation-range: 0% 15%;
+}
+
+.longhand-example {
+  animation-range-start: entry 10%;
+  animation-range-end: contain 40%;
+}
+```
+
+Note the `linear` timing function in these examples. With scroll-driven animations, easing still applies — it reshapes how progress maps to keyframe interpolation — but because the user's scroll is already the pacing mechanism, linear is the honest default, and easing is a deliberate stylistic choice rather than a necessity. Many authors find that an ease-out on an entry reveal feels good because it front-loads the motion; just remember the easing is applied across the range you chose, so range and easing are two knobs controlling the same perceived timing.
+
+## Percentages versus lengths, and mixing the two
+
+The offset after a range name does not have to be a percentage. It can be a length: `entry 100px` means 100 pixels of scrolling after entry begins, regardless of how long the entry phase is. Lengths and percentages answer different design questions. A percentage says "a fraction of this phase," which scales automatically with element and viewport size. A length says "this much scrolling," which is stable in absolute terms but means different fractions for different elements.
+
+Consider a grid of cards of varying heights, all revealing with `animation-range: entry 0% entry 100%`. A short card completes its reveal over a short scroll; a tall card takes longer, in exact proportion to its height, and each finishes precisely when fully visible. That proportionality is usually what you want. Now consider the same grid with `entry 0px entry 240px`. Every card animates over exactly 240 pixels of scrolling. Short cards finish after they are fully visible, lingering mid-animation while fully on screen; very tall cards finish before they have fully entered. Neither behavior is wrong — a uniform scroll distance can feel more consistent in a dense feed — but they are different designs, and the choice should be conscious.
+
+Mixing is allowed and often ideal. A range like `entry 0% entry calc(100% - 40px)` finishes the animation 40 pixels of scrolling before entry completes, at any element size. Conversely `entry 40px entry 100%` delays the start by a fixed scroll amount while keeping the proportional finish. The `calc()` function can combine percentages and lengths because both resolve against the same range span. One caution: a length offset can overshoot the phase. `entry 500px` on a 200-pixel card resolves to a scroll offset well past the end of entry, deep into contain. That is legal — the offset is just a point on the scroll axis — but it means the name is only an anchor, not a boundary. Percentages can overshoot too, which brings us to the territory beyond 0 and 100.
+
+## Percentages outside the obvious bounds
+
+Nothing in the syntax restricts a range percentage to the interval from 0% to 100%. `entry -20%` resolves to a scroll offset before entry begins — the element is not yet visible, but the animation has already started progressing. `entry 120%` ends after entry completes. These out-of-bounds values are genuinely useful. A negative start lets an animation be partway through its keyframes at the moment of first visibility, which softens entrances: the element does not pop from its initial keyframe state, because by the time you can see it, it has already moved. An end beyond 100% lets a reveal settle after full visibility, giving the motion a tail.
+
+The same freedom applies to scroll timelines. `animation-range: -10% 110%` on a reading progress bar means the bar is never quite empty at the top of the page and never quite full at the bottom — occasionally a deliberate aesthetic, more often a bug someone shipped. The discipline is to treat out-of-bounds percentages as a tool you reach for on purpose, with a comment explaining why, because the next reader will otherwise assume a typo.
+
+There is a related subtlety with the cover range and percentages. Because cover spans the entire journey, `cover 0% cover 50%` plays an animation over the first half of the journey — which, for a small element in a tall viewport, is mostly the contain plateau, not the entrance. Authors sometimes write cover percentages thinking in terms of "halfway through the element's time on screen," which is literally what cover measures, and then wonder why the entrance looks unanimated: the entrance occupies only the first slice of cover, so an animation spread across half of cover barely moves during entry and does most of its work while the element sits fully visible. If the design intent is about entering, name entry. Percentages cannot rescue a wrong phase choice; they only subdivide the phase you picked.
+
+## What happens outside the range: fill modes
+
+A range defines where progress moves from 0 to 1. What the element looks like before the range starts and after it ends is governed by `animation-fill-mode`, exactly as with time-based animations, but the stakes are higher because "before" and "after" are places the user can scroll to and sit in.
+
+With no fill mode (the default, `none`), the animation applies only while scroll position is inside the range. Outside it, the element shows its natural, unanimated styles. For a reveal that fades from opacity 0 to 1 across entry, that means: before entry, the element is fully opaque in its natural state — but it is off-screen, so nobody sees it; during entry it fades in; after entry it returns to natural opacity 1. That happens to look correct, which is why some examples omit fill mode and get away with it. But scroll back up slowly and the illusion holds only because the element leaves the screen as it returns to its natural state. The moment the keyframe end state differs from the natural state — say the animation ends at a scaled-down, shifted position that is meant to persist — the missing fill mode produces a visible snap at the range boundary.
+
+With `both` (forwards and backwards fill), the first keyframe applies before the range and the last keyframe applies after it. This is the correct default for nearly all scroll-driven work: the element holds its start state until the range begins, scrubs through the keyframes, then holds its end state indefinitely. The standard recipe — `animation: name linear both` plus a timeline and range — exists precisely because `both` makes range boundaries invisible. Reach for other fill values only when you specifically want the natural styles to reassert themselves outside the range, for example an effect that should only distort an element mid-journey and leave it pristine at both ends, in which case designing keyframes that start and end at the natural state is usually cleaner than relying on fill behavior.
+
+<Callout title="Range boundaries are design decisions" tone="yellow">
+Every range has two boundaries, and the user can park the scrollbar exactly on either one. Decide what the element should look like just before the start, at the start, at the end, and just after the end — then choose keyframes and fill mode so all four states look intentional.
+</Callout>
+
+## Multiple animations, multiple ranges
+
+An element can carry several scroll-driven animations at once, each with its own timeline and range, as long as they animate different properties (or you accept the composite order). The properties accept comma-separated lists that line up by position: the first range belongs to the first animation, and so on. This enables choreography that would be painful in JavaScript — a card that fades in across entry, drifts upward slowly across cover for a parallax feel, and desaturates across exit, all declared in a few lines.
+
+```css
+.card {
+  animation:
+    fade-in linear both,
+    drift linear both,
+    fade-out linear both;
+  animation-timeline: view(), view(), view();
+  animation-range:
+    entry 0% entry 90%,
+    cover 0% cover 100%,
+    exit 10% exit 100%;
+}
+```
+
+The discipline here is bookkeeping. When the lists fall out of alignment — three animations, two ranges — the shorter list repeats, which can silently assign a range you never intended. Keeping one animation per line with matching lists, as above, makes misalignment visible in review. Also remember that each animation's percentages resolve against its own range, so "entry 90%" and "cover 90%" in the same declaration block are unrelated scroll positions. The percentages are local coordinates, not global ones.
+
+## Edge cases that bite in production
+
+**Subjects taller than the scrollport.** This is the big one. If an element is taller than the viewport, it can never be fully contained, so the contain range inverts: its start offset is after its end offset. The specification handles this by swapping the meaning — contain becomes the phase during which the subject fully covers the scrollport, which for a tall element is a long and useful span. Entry, meanwhile, ends when the subject's start edge reaches the scrollport's start edge (the top of the element hits the top of the viewport), because "fully inside" never happens; the entry phase length becomes the scrollport size rather than the subject size. Percentages still resolve by the same formula against these adjusted spans, but the intuition "entry 50% means half the element is visible" breaks: for a 2,000-pixel section in an 800-pixel viewport, entry spans 800 pixels of scrolling, and `entry 50%` is the point where 400 pixels of the section show. Designs that must work for both short cards and tall sections should be tested at both extremes, and the `entry-crossing` range exists for cases where you need to track a specific edge of a tall subject.
+
+**Collapsed ranges.** When the subject exactly matches the scrollport size, contain collapses to a point, and any percentage of a zero-length range is that same point. An animation ranged `contain 0% contain 100%` on such an element has nowhere to play; progress jumps. More generally, if your computed start and end offsets coincide — or worse, the end is before the start — the animation behaves as a step function at that scroll position. Reversed ranges, where the end resolves before the start, are not an error; the animation simply plays in reverse as you scroll forward, which is occasionally a deliberate trick and usually a sign that two range names were transposed.
+
+**Inactive timelines.** A scroll timeline is inactive when the scroller has no scrollable overflow — the content fits. A view timeline is inactive when the subject is not in a scrollable context. An inactive timeline holds its animation at a neutral state, and with fill mode `both` that typically means the element sits in a keyframe state you may not expect. The classic symptom is a progress bar stuck full or empty on short pages. Defensive design asks: what should this look like if there is nothing to scroll? If the answer is "the end state" or "the natural state," verify that is what you get, because the browser will not guess for you.
+
+**Horizontal and RTL scrolling.** Ranges work in the inline axis too, with `view(inline)` or a scroll timeline on the inline axis, and percentages follow the scroll direction of the writing mode. In right-to-left contexts, scroll offsets have historically had negative conventions in some engines; the timeline abstraction hides most of that, but horizontal scrollers with RTL content deserve a manual test rather than an assumption.
+
+**Nested scrollers.** A view timeline tracks the subject against its nearest ancestor scrollport, not necessarily the page. A card inside a horizontally scrolling strip animates against the strip; the same card moved outside animates against the viewport. Percentages are unchanged, but the geometry they subdivide is different, so components reused across scrolling contexts need their ranges re-examined, not just copied.
+
+**Zoom, resize, and dynamic content.** Because percentages resolve against live geometry, they adapt for free when the viewport resizes or fonts load and shift layout. This is a genuine advantage over JavaScript scroll handlers with cached measurements. The flip side is that late-loading content above the subject changes when entry begins in absolute scroll terms — correctly so, since the element really is in a different place — but designs that assumed a fixed trigger point will drift. That drift is the geometry telling the truth.
+
+## Debugging percentage ranges
+
+When an animation feels mistimed, resist the urge to nudge percentages blindly. Instead, make the geometry visible. Temporarily replace the real keyframes with a loud diagnostic: background color sweeping from red to green across the range, so you can see exactly where progress starts, how fast it moves relative to scrolling, and where it saturates. Scroll slowly and note where the element is when the color starts changing and when it stops. That observation tells you which phase you are actually in, which is usually the revelation — most range bugs are phase bugs wearing percentage clothing.
+
+Browser developer tools help directly. Chrome's Animations panel understands scroll-driven animations and can show the timeline and range; the Styles pane will show your `animation-range` declaration, and hovering timeline-related values in recent versions surfaces useful information. Even without dedicated tooling, a quick console check of the element's bounding rectangle against the viewport height while scrolling lets you compute the phase boundaries by hand and compare them with where the animation actually runs.
+
+A systematic checklist catches most issues. Is the timeline the one you think it is — view versus scroll, nearest scroller versus root? Is the range name the phase you intend? Do the percentages subdivide that phase the way you pictured, remembering that entry's length is the subject size and cover's is subject plus scrollport? Is fill mode `both` present, so boundaries do not snap? And does the effect still make sense for a subject taller than the viewport? Five questions, in that order, resolve the overwhelming majority of "the percentages are wrong" reports — usually by revealing the percentages were fine and something upstream was not.
+
+## Browser support and graceful fallback
+
+Scroll-driven animations shipped in Chromium-based browsers in 2023 and have been rolling out across the engine landscape since, with support broadening steadily; as always, check current compatibility data for your audience rather than trusting any article's snapshot, including this one. The important architectural point is that the feature degrades gracefully if you author defensively. An unsupported browser ignores `animation-timeline` and `animation-range`, which leaves a plain time-based animation — and a time-based animation with `both` fill and a duration you never set can leave elements stuck in their first keyframe, invisible forever. That failure mode, content hidden by an enhancement, is the one to design against.
+
+The standard guard is a feature query. Put the scroll-driven declarations inside `@supports (animation-timeline: view())`, and make the base styles the fully visible, final state. Then supporting browsers get the motion, and everyone else gets a static page that reads perfectly. If motion matters enough to polyfill, a JavaScript fallback using IntersectionObserver can approximate entry reveals, accepting that scrubbed, reversible, percentage-precise behavior is exactly what the polyfill cannot fully reproduce — which is itself an argument for treating the CSS version as the enhancement and the static version as the product.
+
+```css
+/* Base: fully visible, no motion required */
+.card {
+  opacity: 1;
+}
+
+@supports (animation-timeline: view()) {
+  .card {
+    animation: reveal linear both;
+    animation-timeline: view();
+    animation-range: entry 10% entry 90%;
+  }
+}
+
+@keyframes reveal {
+  from {
+    opacity: 0;
+    transform: translateY(48px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+```
+
+Reduced-motion preferences deserve the same respect here as everywhere. A `@media (prefers-reduced-motion: reduce)` block that removes the animation entirely is a few lines and a real accessibility obligation: scroll-scrubbed motion that the user cannot escape, tied to the very act of reading, is precisely the kind of vestibular trigger the preference exists to prevent. Parallax drift across cover is the worst offender; gentle opacity reveals are milder, but the preference is the user's to set and yours to honor without negotiation.
+
+## Performance: why percentages are cheap
+
+Scroll-driven animations run on the compositor in supporting engines, which means scrolling does not wait on the main thread and the animation does not jank when JavaScript is busy. That performance story holds best when keyframes animate compositor-friendly properties — `transform` and `opacity` above all. Animating layout properties like width, top, or margin inside a scroll-driven animation forces layout work per scroll frame and squanders the advantage; the range percentages will still resolve correctly, but the motion will stutter. The reading progress bar is the canonical example: scale a full-width bar with `transform: scaleX()` from a transform-origin at the start edge, rather than animating its width from 0% to 100%, and the same `animation-range: 0% 100%` drives it at compositor speed.
+
+It is also worth noting what percentages spare you. A JavaScript implementation of the same effects needs scroll listeners or observers, cached geometry, resize handling, and careful throttling, and it still runs on the main thread. The declarative range model moves all of that into the engine, where the geometry is already known. The percentage is not just syntax; it is the point where layout knowledge you would otherwise have to measure and maintain becomes the browser's problem.
+
+## Practical patterns worth copying
+
+**Reading progress.** A fixed bar, `animation-timeline: scroll(root block)`, `animation-range: 0% 100%`, scaling on the X axis. Trim the range to `0% 98%` if the bar should feel complete slightly before the absolute bottom, a small courtesy on pages with large footers.
+
+**Staggered reveals.** Cards in a list, each with `animation-range: entry 0% entry 80%`, naturally stagger because each card's entry begins at a different scroll offset. No delays, no index math; the geometry is the stagger. Ending at 80% rather than 100% makes each card settle just before it is fully in, which reads as responsiveness.
+
+**Hero exit.** A hero headline that fades and rises as the page starts scrolling: scroll timeline, `animation-range: 0% 30%`, or a view timeline on the hero with `exit 0% exit 70%`. The percentage choice controls how much scrolling the departure takes; smaller end percentages make the hero leave faster than the scroll, larger ones make it linger.
+
+**Section indicator.** A sticky sidebar highlight driven by each section's view timeline across `contain 0% contain 100%`, so the highlight is active exactly while the section is fully in view — with the tall-section caveat that contain then means "covering the viewport," which for long sections is actually the behavior you want.
+
+**Image parallax.** An image inside an overflow-hidden frame, translating from -10% to 10% across `cover 0% cover 100%`. Cover is correct here because the effect should span the whole time the frame is on screen, and percentages of cover map evenly to that journey.
+
+Each pattern is the same three decisions — timeline, phase, percentages — made deliberately. That is the real lesson: range percentages are not decoration on top of scroll-driven animations, they are the timing system itself, and fluency with them is fluency with the feature.
+
+## Frequently Asked Questions
+
+### What does entry 50% actually mean?
+
+It means the scroll offset halfway through the entry phase: the point where the subject has scrolled halfway from first contact with the scrollport to being fully inside it. For a subject shorter than the scrollport, entry's length equals the subject's size, so entry 50% is also roughly the point where half the element is visible. The percentage is always a fraction of the named phase's scroll span, computed as start plus the percentage of the span length.
+
+### Why does my animation finish before the element is visible?
+
+Usually because the range name or timeline is not what you think. A scroll timeline percentage is a fraction of the whole page's scroll distance, so a small end percentage completes early. With a view timeline, a cover-based range spreads the animation across the entire journey, so most movement happens while the element is fully visible rather than while entering. Check the timeline first, then the phase name, then the percentages — in that order.
+
+### Can range percentages be negative or greater than 100%?
+
+Yes. The offset is a point on the scroll axis anchored to the named range, and values outside 0% to 100% simply resolve to points before the range starts or after it ends. A negative start makes the animation partway complete at first visibility, softening entrances. An end beyond 100% gives the motion a tail after the phase completes. Use them deliberately and comment why, since they look like typos to the next reader.
+
+### What is the difference between animation-range percentages and keyframe percentages?
+
+Keyframe percentages subdivide the animation's progress: a keyframe at 50% describes the state at the midpoint of the animation. Range percentages subdivide scrolling: they define which span of scroll offsets maps to progress 0 through 1. The two compose — the range decides when progress moves, the keyframes decide what the element looks like at each progress value. Confusing them leads to animations that are correctly shaped but wrongly timed, or the reverse.
+
+### Do I still need animation-duration and easing?
+
+Duration is effectively irrelevant for scroll-driven progress, because the range defines the span over which progress moves. Easing still applies and reshapes how progress maps to keyframe interpolation across that range. Linear is the sensible default since scrolling already provides pacing; an ease-out across an entry range front-loads the motion and can feel more responsive. Treat easing and range as two knobs on the same perceived timing.
+
+### How do I make this work in browsers without support?
+
+Author the base styles as the final, fully visible state, then layer the scroll-driven animation inside an `@supports (animation-timeline: view())` block. Unsupported browsers ignore the timeline properties and show the static design, which must read perfectly on its own. Avoid leaving elements in a hidden first-keyframe state outside the feature query, and honor `prefers-reduced-motion` by removing the animation for users who request it.
+
+## Conclusion
+
+Range percentages are the timing system of scroll-driven animations, and their logic is compact once the geometry is clear. A scroll timeline divides the total scrollable distance; a view timeline divides named phases of an element's journey through its scrollport — entry, contain, cover, exit — and a percentage is always a fraction of the phase it follows, resolved by simple linear interpolation between that phase's start and end scroll offsets. From that one formula everything else follows: why entry percentages track visibility for ordinary elements, why cover percentages spread motion across the whole journey, why tall subjects bend the intuition, why lengths and percentages are different design commitments, and why fill mode `both` makes boundaries disappear. Choose the timeline that matches the question you are asking, name the phase that matches the moment you care about, subdivide it with percentages that match the feel you want, and guard the whole thing with a feature query and a reduced-motion escape. Do that, and scroll-driven motion stops being a demo trick and becomes a dependable part of your interface vocabulary.
+
+That discipline — understanding the geometry before reaching for the effect, and letting the platform do work it is better positioned to do — is the same spirit behind the free browser-based utilities that Ayman AL Aziz publishes through MeridianParagon, where each small tool does one job precisely, measurably, and well.
+
+## Free tools from MeridianParagon
+
+These free tools pair nicely with the layout and styling workflows that surround scroll-driven animation work:
+
+- [CSS Grid Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — build grid and flexbox layouts visually and copy the CSS.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — craft layered box shadows with live preview.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — design linear and radial gradients and export the code.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — compress HTML markup for faster page loads.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — shrink CSS files by removing whitespace and redundancy.
