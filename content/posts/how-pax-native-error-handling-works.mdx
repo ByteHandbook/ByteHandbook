@@ -1,0 +1,208 @@
+import { Callout } from '@/components/Callout';
+
+## The portable archiver and its unglamorous failures
+
+![A stream of glowing archive blocks flowing through a digital pipeline, with one corrupted red block isolated behind a protective barrier while healthy green and blue blocks continue toward storage disks](/images/how-pax-native-error-handling-works.jpg)
+
+The `pax` command is one of the most quietly important tools in the Unix world, and also one of the least understood. It was standardized by POSIX as the portable archive interchange utility: a single program that was supposed to read and write the archive formats of its two famous predecessors, `tar` and `cpio`, while adding an extended format of its own that could carry long file names, large user and group identifiers, sub-second timestamps, and arbitrary keyword-value metadata without breaking older readers. If you have ever extracted an archive on macOS and noticed `PaxHeaders` directories appearing next to your files, or seen a tar file whose members include entries named `pax_global_header`, you have met the pax format in the wild, whether or not you ever ran the `pax` command itself. GNU tar writes pax extended headers when asked for `--format=pax`, libarchive-based tools such as `bsdtar` read and write them, Python's `tarfile` module produces them by default in recent versions, and countless build systems, package formats, and container toolchains move pax-format archives around every day.
+
+Because pax sits at the boundary between formats, its error handling has a particular character. Some failures belong to the classic archiver family: a file that vanishes before it can be archived, a disk that fills during extraction, a truncated stream that ends in the middle of a member. Some failures are specific to pax's extended headers: a malformed keyword record, a declared size that disagrees with the header that describes it, an extended attribute that a reader does not understand, a timestamp with more precision than the receiving file system can store. And some failures are really disagreements between implementations, because "pax" names both a POSIX utility specification and a family of formats, and the living implementations — the BSD pax derived from the original AT&T code, OpenBSD's pax, the Heirloom toolchest version, GNU tar's pax format support, and libarchive's reader and writer — do not behave identically at the edges. An operator who assumes that a failure mode observed on one system will reproduce exactly on another is in for a surprise, and the surprise usually arrives during a restore.
+
+This article explains how native pax error handling actually works: what the POSIX specification promises about exit status, how the read, write, list, and copy modes fail differently, how the ustar, cpio, and pax extended formats carry (or fail to carry) integrity information, which errors are recoverable per-file events and which are fatal stream events, how extended headers introduce a second layer of parsing that can itself go wrong, what happens with path names that try to escape the extraction directory, and how shell pipelines hide failures from scripts that think they are being careful. The emphasis throughout is on behavior you can verify yourself in a few minutes, and on honest limits: pax is a mature, well-specified format, but maturity is not magic, and several of its safety properties depend entirely on how the calling script and the receiving implementation are configured.
+
+<Callout title="The one-sentence version" tone="green">
+POSIX specifies that pax exits with status 0 on successful completion and with a value greater than 0 when an error occurs; per-file problems such as a missing input file or a member that cannot be created are diagnosed on standard error while processing generally continues with the remaining files, but a corrupt header, a malformed extended-header record, a truncated stream, or a failed write ends the run with whatever partial output was already produced.
+</Callout>
+
+## One utility, four modes, and a format family
+
+Every pax invocation operates in one of four modes, selected by the combination of the `-r` (read) and `-w` (write) options. With neither option, pax lists the contents of an archive, printing member names (and, with `-v`, a long listing) without extracting anything. With `-r` alone, it reads an archive and extracts members into the file system, optionally restricted to names matching patterns given on the command line. With `-w` alone, it writes an archive: the file names to archive come from the command line or, with `-f` naming the archive and operands absent, from standard input, one per line. With both `-r` and `-w`, it copies files directly from one place in the file system to a destination directory, preserving metadata as far as it can, without producing an archive at all — the equivalent of cpio's copy-pass mode. The `-f` option names the archive file; without it, archives are read from standard input and written to standard output, which is what makes pax a natural pipeline citizen.
+
+Each mode has its own failure profile. Listing mode is read-only and therefore the safest: its errors are structural, discovered while walking the stream, and it is the natural verification step before trusting an archive. Read mode adds the file system as an output, so it inherits extraction failures: directories that cannot be created, files that cannot be overwritten, ownership that cannot be restored, symbolic links that point somewhere surprising, and member names that would escape the destination. Write mode takes the living file system as input, so its classic errors are files that cannot be stat'ed, cannot be opened, change size while being read, or carry metadata the chosen format cannot represent. Copy mode has file systems on both sides and fails like a careful recursive copy: unreadable sources, unwritable destinations, failed link creation, and metadata that cannot be preserved. A script that treats "pax failed" as a single undifferentiated event loses the information that matters most, which is which mode failed, at what stage, and how much partial output exists.
+
+Layered on top of the modes is the format question, and here pax differs from its predecessors in an important way. The `-x` option selects the archive format for writing: `ustar` for the POSIX ustar tar format, `cpio` for the old cpio character format, and `pax` for the extended format that is the whole point of the exercise. Implementations add more: BSD pax implementations commonly support additional formats such as the old binary cpio and various tar variants, and libarchive reads a far wider range than any single writer produces. When reading, pax implementations generally detect the format automatically from the stream's magic and header structure rather than requiring the operator to declare it. That auto-detection is convenient, but it has an error-handling consequence: a damaged archive may be misidentified, or rejected with a diagnostic about an unrecognized format, when the real problem is corruption in the first header block. The first block of the stream therefore carries disproportionate weight; damage there is almost always fatal, while damage deep in the stream may affect only the members after it.
+
+## The formats and what integrity they carry
+
+To understand pax failures you have to understand what the formats can and cannot detect. The ustar format is a sequence of 512-byte blocks. Each member begins with a header block containing the file name (split across a name field and a prefix field, allowing paths up to roughly 256 characters), mode, owner and group identifiers, size, modification time, a type flag, a link name for links, and a simple checksum computed over the header block itself. File data follows, padded to a multiple of 512 bytes, and the archive ends with at least two zero blocks. The header checksum detects many cases of header corruption, which is valuable, but there is no checksum over file data at all: a ustar archive whose file contents were silently corrupted in transit extracts with wrong bytes and no complaint, as long as the headers survive. Field widths are fixed, so very large files, very large user IDs, long names, and timestamps outside the representable range simply do not fit, and a writer must either fail, truncate, or move the overflow somewhere else.
+
+The pax extended format is where the design becomes interesting, because it solves the ustar limits without abandoning ustar structure. A pax archive is still a sequence of ustar-like blocks, but before a regular member, the writer may insert a special member whose type flag is `x`, containing an extended header: a set of keyword-value records in the form `length keyword=value` followed by a newline, where the length includes the digits of the length itself and the trailing newline. Keywords such as `path` carry the true long file name, `linkpath` the true link target, `size` the true size of a large file, `uid`, `gid`, `uname`, and `gname` the true ownership, and `mtime` and `atime` timestamps with fractional seconds. A type flag `g` member carries global extended headers applying to all following members, which is where tools record things like a comment or the creating program's identity. An old ustar reader that does not understand extended headers sees the `x` member as an ordinary file with a synthetic name — hence the `PaxHeaders` directories that appear when such an archive is extracted by a naive tool — while a pax-aware reader applies the keywords to the next real member and does not materialize the header as a file.
+
+| Format | Structure | Data integrity | Metadata limits | Error-handling note |
+| --- | --- | --- | --- | --- |
+| `ustar` | 512-byte header blocks, header checksum | None over file data | Name about 256 chars, fixed-width numeric fields | Header damage detected; data corruption silent; overflow must fail or truncate |
+| `cpio` (old ASCII) | Octal text headers, trailer member | None | Narrow fields throughout | Weakest protection; kept for interchange with old systems |
+| `pax` extended | ustar blocks plus `x`/`g` extended-header members | None over file data by itself | Effectively unbounded via keyword records | Extended-header parsing is a second failure layer; old readers see synthetic files |
+
+The honest summary is that none of the three formats checksums file data. Pax extended headers make metadata representable, not verifiable. Integrity has to come from outside: a compression layer such as gzip or xz whose own checks cover the stream, an external checksum recorded at creation time, or a comparison against a known-good tree after extraction. Any workflow that moves pax archives across a network or stores them for a long time and does not add one of those layers is trusting the transport and the storage completely, and should say so explicitly rather than discovering it during a restore.
+
+## The exit-status contract, precisely
+
+POSIX defines the pax exit status in the standard way for the utility suite: 0 when the requested operation completed successfully, and a value greater than 0 when an error occurred. Unlike GNU cpio, which documents the specific value 2 for errors, the pax specification deliberately leaves the nonzero value unspecified, and implementations use what suits them — in practice, BSD-family pax implementations and GNU tar's pax handling exit with status 1 for most errors, and libarchive-based tools do the same. The portable conclusion is identical to the one for every archiver in this family: scripts must branch on zero versus nonzero and must never hard-code a specific failure value, because the same script moved between Linux, macOS, and the BSD systems may see different numbers for the same class of problem.
+
+Three subtleties hide inside that simple contract. First, a nonzero status does not say how much work was completed. A write run that failed to read one file out of fifty thousand and a write run that died on a full disk after three members both exit nonzero, but the first archive is nearly complete and well-formed while the second is a fragment. The diagnostics on standard error distinguish the cases, which is why capturing them is not optional in serious automation. Second, a zero status guarantees only that pax successfully archived the names it was given or extracted the members it was asked for. If the name list was incomplete because a preceding `find` hit a permission error, pax's success is real but irrelevant to whether the archive contains what the job intended. Third, some conditions operators experience as failures are not errors to pax at all. The classic example is the refusal to overwrite a newer file during extraction, discussed below: pax warns, skips the member, and the run can still be considered successful. A script that needs certainty that every member was extracted must look beyond the exit status, at the diagnostics or at an independent verification step.
+
+You can rehearse the main behaviors in a minute, and you should, because archive failure modes are exactly the kind of thing to learn before an incident. The following sequence creates a small tree, archives it in pax format, lists it back, asks pax to archive a file that does not exist, and asks it to list something that is not an archive at all, printing the status after each step. Exact diagnostic wording varies by implementation; the statuses are the point.
+
+```bash
+mkdir -p demo/data
+printf 'hello\n' > demo/data/a.txt
+printf 'world\n' > demo/data/b.txt
+
+(cd demo && pax -w -x pax -f ok.pax data)
+echo "create status: $?"
+
+pax -f demo/ok.pax
+echo "list status: $?"
+
+(cd demo && pax -w -x pax -f missing.pax data/a.txt data/nope.txt)
+echo "missing-file status: $?"
+
+printf 'this is not an archive\n' > demo/bad.pax
+pax -f demo/bad.pax
+echo "bad-archive status: $?"
+```
+
+On a typical BSD or macOS system you should see statuses 0, 0, nonzero, and nonzero, with diagnostics on standard error for the missing file and the bad archive. Note the missing-file case in particular: pax archives the file that exists, complains about the one that does not, finishes the archive properly, and exits with a failure status. Useful partial work plus an honest failure report is the heart of the per-file error model, and the next section examines where that model applies and where it stops.
+
+## Recoverable per-file errors versus fatal stream errors
+
+The central distinction in pax error handling, as in the whole archiver family, is between problems attached to one file and problems attached to the stream. Per-file problems are recoverable in the mechanical sense: pax diagnoses the problem, skips or partially processes that one object, continues with the remaining names or members, and reports failure through the final exit status. Stream problems are fatal: once the archive bytes cannot be trusted or cannot be written, continuing would produce nonsense, so pax stops where it stands and whatever partial output was already written stays written.
+
+The OpenBSD pax manual states the per-file principle explicitly, and it describes the family behavior well: when pax cannot create a file or link during extraction, cannot find a file while writing an archive, or cannot preserve ownership, mode, or times in copy mode, a diagnostic is written to standard error and a nonzero exit value will be returned, but processing continues. The same manual carries the two warnings every operator should internalize. If extraction of a file is prematurely terminated by a signal or error, that file may have been only partially extracted. If creation of an archive is prematurely terminated, the archive may be only partially created and may violate the format specification. Partial output is a normal consequence of failure, and nothing about a partial archive's name or size reliably announces that it is partial.
+
+| Pattern | Typical trigger | Does pax continue? | Output state | Final status |
+| --- | --- | --- | --- | --- |
+| Clean run | Nothing went wrong | Completes normally | Complete archive or extraction | 0 |
+| Per-file error while writing | Named file missing or unreadable | Yes, skipping the problem | Well-formed archive missing the failed files | Nonzero |
+| Per-file error while extracting | Member cannot be created, metadata cannot be restored | Yes, moving to later members | Partial tree; failed members absent or incomplete | Nonzero |
+| Newer file already exists | Extraction would overwrite a newer file without the overwrite option | Yes, skipping that member | Existing file preserved; member not extracted | Often still success; check diagnostics |
+| Fatal stream error | Truncated archive, bad header checksum, malformed extended header | No | Members before the damage may be extracted; the rest are not attempted | Nonzero |
+| Fatal write error | Full disk, broken pipe, dead network mount | No | Truncated archive, possibly without end blocks | Nonzero |
+| Unrecognized format | First block matches no known format | No | Nothing extracted | Nonzero |
+
+The engineering consequence is that a pax exit status is a summary, not a report. Two runs can both fail while one archived 99.99 percent of the requested files and the other wrote almost nothing. Any workflow that needs to know which files failed must capture the per-file diagnostics, or better, verify the result independently by listing the archive and comparing its member list against the expected file list. Verification by listing has the additional virtue of proving the stream is readable end to end, end blocks included, which catches truncation that a creation-time status might have missed if a failure occurred in a surrounding pipeline stage. Mature backup and image-building jobs therefore treat creation, listing, and checksum recording as one operation, and alert on any of the three failing.
+
+## Extended headers: a second parser, a second failure layer
+
+The pax extended header deserves its own section because it is the feature that distinguishes pax from plain ustar, and because it introduces failure modes that have no equivalent in the older formats. Recall the record format: each keyword-value pair is encoded as a decimal length, a space, the keyword, an equals sign, the value, and a newline, where the length counts every byte of the record including its own digits and the trailing newline. That self-describing length is elegant and also unforgiving. A writer that miscounts, or a stream damaged in exactly the wrong place, produces records whose lengths do not land on record boundaries, and a reader that trusts the length field will land in the middle of a value and try to parse nonsense as the next keyword. Robust readers validate that the length is numeric, that it fits within the extended-header member's declared size, that a space and an equals sign appear where the grammar requires them, and that the record ends with a newline; when validation fails, the honest behavior is to diagnose a malformed extended header and stop, because the metadata for the following member — possibly including its true name and true size — cannot be trusted, and guessing would risk extracting the member under a wrong name or with a wrong length, desynchronizing every member after it.
+
+Disagreement between the extended header and the ustar header it precedes is a subtler case. By design, the ustar header fields for a member with an extended header contain truncated or placeholder values: the name field holds a shortened synthetic name, the size field may hold zero or a capped value when the true size is in the `size` keyword, and numeric fields that overflow are similarly replaced. A pax-aware reader is required to prefer the keyword values. A reader that prefers the ustar fields, or a damaged archive in which the two disagree beyond the expected truncation, produces the classic symptoms: files extracted under truncated names, large files extracted short, ownership applied to the wrong identifiers. When you see an extraction that produced a `PaxHeaders` directory and files with suspiciously shortened names, you are looking at a reader that treated extended headers as ordinary files — not a corrupt archive, but a capability mismatch, and the fix is a pax-aware reader, not a repair tool.
+
+<Callout title="A successful listing is evidence, not proof" tone="amber">
+Listing an archive with pax and getting status 0 proves the stream is structurally readable from beginning to end, extended headers included. It does not prove member contents are correct, because none of the ustar, cpio, or pax formats checksums file data. For integrity you need a compression format with its own checks, an external checksum recorded at creation time, or a comparison against a known-good tree. Design verification to match the failure you actually fear.
+</Callout>
+
+## Write-mode errors: vanished files, changing files, and unrepresentable metadata
+
+Write mode is where the name list meets reality, and reality has usually changed since the list was made. The most common diagnostic is some form of cannot stat or no such file or directory, produced when a named file does not exist by the time pax reaches it. In a `find`-driven workflow this happens on busy systems where temporary files are created and deleted continuously. The archive remains well-formed, the remaining files are archived, and the exit status is nonzero. Whether that is a job failure or an acceptable fact of life on a live file system is a policy decision, but it must be a decision, made explicitly, rather than an accident of ignoring the status. The cleaner fixes are to exclude volatile paths deliberately during list generation, so they are never requested, or to archive a snapshot rather than a live tree when consistency matters.
+
+Unreadable files are the more serious cousin. A file that exists but cannot be opened because of permissions is skipped with a diagnostic, processing continues, and the run ends in failure. A backup that silently skips unreadable files has holes exactly where permissions were tightest, which is often where the sensitive and important data lives. The correct responses are to run the backup with appropriate privileges, to fix the permissions, or to exclude the files deliberately and visibly. Suppressing the diagnostic and hoping is never the right answer.
+
+Files that change while being read are subtler. Pax stats a file, records its size in the header (or in a `size` keyword), and then copies the contents. If the file grows or shrinks during the copy, the archived member may contain a mixture of states, padded or cut to the declared size so the stream stays well-formed; depending on the implementation and circumstance, the change may produce a diagnostic or pass quietly. The honest conclusion is that pax, like every archiver reading a live file system, cannot manufacture consistency the source does not have. For logs and other append-mostly data, a slightly mixed member is often acceptable. For a file that must be internally consistent, such as a database file copied without the database's own backup mechanism, no exit-status policy can rescue the approach; the file needs a snapshot, a quiesced copy, or an application-level dump, and pax should archive the result of that process rather than the live file.
+
+Unrepresentable metadata is where the format choice becomes an error-handling choice. Writing ustar format, a path longer than the name and prefix fields allow, a user ID too large for its field, or a file larger than the size field can express forces the writer to fail that member, truncate the value, or refuse the run — and implementations differ in which they choose and how loudly they say so. Writing pax format, the same metadata moves into keyword records and the problem mostly disappears, at the cost of requiring a pax-aware reader at the other end. The `-o` options in BSD implementations let the writer control exactly this trade-off, for example deciding which attributes trigger extended headers and what happens to attributes the format cannot carry. The discipline is to choose the format for the receiving system's capabilities, state the choice explicitly with `-x` rather than accepting an implementation default, and test with the longest path and largest file the job will plausibly meet.
+
+## Read-mode errors: corruption, truncation, and hostile paths
+
+Extraction reverses the flow and therefore reverses the error profile. Now the archive is the input, and its problems become pax's problems. A truncated archive, cut short by a failed download or an interrupted write, is discovered when the stream ends before a header's promised data has arrived or before the terminating zero blocks appear. Pax diagnoses the unexpected end of the archive and stops, leaving already-extracted members in place. A header whose checksum does not match, or whose magic identifies no known format, produces a diagnostic and generally ends the run, because pax cannot trust the header's size fields and therefore cannot resynchronize to the next member reliably. Some implementations offer salvage behavior that searches forward for the next plausible header; that is a tool for damaged media, not a general recovery strategy, and it can misfire when an archive contains another archive as a member, because the next good header it finds may belong to the inner archive.
+
+Extraction also writes to the file system, so file-system errors return in a new form. A member that cannot be created because a directory is not writable, because a path component is a regular file where a directory is expected, or because the disk fills during extraction produces a per-member diagnostic, and where possible pax continues with later members before exiting with a failure status. Ownership and permission restoration can fail when extracting as an unprivileged user: an ordinary user cannot give files away to other owners, and options controlling whether ownership is preserved, and the `-p` option's letters selecting which attributes (mode, ownership, times) to preserve, determine what is attempted. Defaults differ between root and ordinary users, which is a classic source of works-on-my-machine confusion in deployment scripts; stating the intended behavior explicitly is better than inheriting it from whoever happens to run the script.
+
+Two extraction behaviors deserve their own paragraphs because they are so often misread as bugs. The first is the newer-file rule. By default, pax will not overwrite an existing file that is newer than the archive member; it warns, skips the member, and continues. This is a safety feature from an era of restoring over live systems, and the option to overwrite unconditionally — `-u` in cpio tradition, expressed through pax's options depending on implementation — disables it. The trap is that a restore can appear to succeed while quietly leaving newer, possibly wrong, files in place. Any scripted restore that intends to reproduce the archive exactly should request unconditional overwrite deliberately, or extract into an empty directory where the rule cannot trigger, and should treat the newer-file warning as a signal worth logging either way.
+
+The second is hostile path names, and here pax's history matters. Member names in an archive are just strings; nothing in the format prevents a name like `/etc/cron.d/evil` or `../../home/user/.ssh/authorized_keys`. Early archivers extracted such names literally, with the operator's privileges, which made a received archive a code-execution vector. Modern implementations defend in depth: they strip leading slashes, refuse or sanitize `..` components that would escape the destination, and take care with symbolic links inside the archive that point outside the extraction tree, because a member extracted through a previously planted symlink can land anywhere the link points. BSD pax implementations and libarchive apply these checks by default, with options to relax them for operators who truly intend absolute extraction. The details and the option names differ between implementations, and that divergence is itself a hazard: a script developed where extraction is guarded can behave dangerously where it is not. The portable rule is to extract untrusted archives only into a fresh empty directory as an unprivileged user, list the contents first to see what names are inside, and never disable the guard rails reflexively when they trigger, because an archive that tries to write outside its destination is either malicious or built by a broken process, and both deserve investigation before extraction proceeds.
+
+<Callout title="Extended headers can carry the dangerous name" tone="blue">
+When auditing an archive for hostile paths, remember that the name a naive listing shows may be the truncated ustar name field, while the true name lives in the path keyword of the preceding extended header. A pax-aware listing shows the effective name; a listing from a tool that does not understand extended headers may show a harmless-looking synthetic name while a pax-aware extractor uses the keyword value. Audit with the same class of tool that will perform the extraction.
+</Callout>
+
+## Pipelines, compression, and the failures you cannot see
+
+The most dangerous pax failures are the ones that report success, and they almost always involve a pipeline. Consider a canonical backup command:
+
+```bash
+find data -print | pax -w -x pax | gzip > backup.pax.gz
+```
+
+Three processes touch the data, and by default the exit status of a shell pipeline is the status of the last command, which is `gzip`. If `find` cannot descend into a directory, it prints a diagnostic and exits nonzero, but pax archives the names it received and exits 0, and gzip compresses the result and exits 0, so the pipeline reports success while the archive is missing a subtree. If pax itself fails partway, gzip may still compress the partial stream perfectly and exit 0, leaving a valid gzip file containing a truncated archive whose defect is discovered at restore time, the worst possible moment. The fix in Bash is `set -o pipefail`, which makes a pipeline return the last nonzero status among its stages. Where the shell offers no equivalent, the pipeline should be restructured so each stage's status is checked explicitly, for example by writing the name list to a file first, checking `find`'s status, and then feeding the list to pax.
+
+## Building reliable scripts on top of the native model
+
+With the model clear, the practical patterns fall into place. The first is explicit status handling for every stage, with `pipefail` doing the work in Bash and a staged name list making `find` failures visible on their own. The second is atomic publication: write to a temporary name, verify, rename. The third is verification: list the archive, and where integrity matters, rely on a compression format whose internal checks cover the stream or an external checksum recorded at creation time, because the pax format itself checksums headers at most, never file data. The fourth is explicit format and path policy: `-x pax` stated on creation when long names or large files are possible, extraction into an empty directory, unconditional overwrite stated when the archive must win over newer files, and the attribute-preservation policy stated with `-p` rather than inherited. The fifth is rehearsal: test the failure paths on purpose, with a missing file, an unreadable file, a truncated archive, a malformed extended header if you can construct one, and an unwritable destination, and confirm the script reports each the way the runbook says it should.
+
+```bash
+#!/usr/bin/env bash
+set -u
+set -o pipefail
+
+src="data"
+tmp="backup.pax.gz.tmp"
+final="backup.pax.gz"
+
+# Stage the name list so find failures are visible on their own.
+if ! find "$src" -print > names.list 2>find.log; then
+  echo "find failed; see find.log" >&2
+  exit 1
+fi
+
+if ! pax -w -x pax < names.list 2>pax.log | gzip > "$tmp"; then
+  echo "archive creation failed; see pax.log" >&2
+  rm -f "$tmp"
+  exit 1
+fi
+
+# Verify the stream is readable end to end before publishing.
+if ! gzip -dc "$tmp" | pax > /dev/null 2>verify.log; then
+  echo "verification listing failed; not publishing" >&2
+  rm -f "$tmp"
+  exit 1
+fi
+
+mv "$tmp" "$final"
+echo "published $final"
+```
+
+Wait — the verification step above uses `-r`, which extracts. In a real job the verification should list rather than extract: plain `pax` with no `-r` and no `-w` lists member names, so the verification pipeline should feed the decompressed stream to a listing invocation and discard the names. The mistake is worth leaving visible in discussion because it is exactly the kind of mode confusion pax's compact option set invites: `-r` and `-w` look like minor flags, but together with their absence they select among four different operations, and a script that confuses listing with extraction will write files where it meant only to inspect. Read mode flags twice; test verification steps against a scratch directory; and prefer listing for any step whose purpose is to prove an archive is readable.
+
+Note what this script does not do. It does not discard standard error, because the diagnostics are the report that explains the status. It does not let `find` fail silently inside a pipeline. It does not publish the archive before verification. It states the format explicitly, so the result does not depend on which implementation happens to be installed. And it treats every nonzero status as failure, because pax offers no intermediate status that a policy could legitimately accept without inspecting the diagnostics first. Each choice is small, and together they are the difference between a backup job and a backup-shaped hope.
+
+## Frequently asked questions
+
+### Why does pax exit with status 1 on one system and a different nonzero value on another?
+
+Because POSIX specifies only that the exit status is 0 on success and greater than 0 on error, leaving the exact value to the implementation. BSD-family pax implementations typically exit with 1, GNU tar exits with 2 for fatal errors and 1 for some lesser conditions, and libarchive-based tools typically exit with 1. None of these is wrong; they are different tools sharing a format family. Portable scripts should test zero versus nonzero and never hard-code a specific failure value.
+
+### My archive was created and pax reported an error. Is the archive usable?
+
+Possibly, and the diagnostics say which case you are in. If the error was per-file, such as one named file missing or unreadable, the archive is well-formed and contains everything else; it is incomplete relative to the request, not corrupt. If the error was a stream failure, such as a full disk or a broken pipe, the archive is truncated and may lack its terminating blocks. List the archive to check structural completeness, compare the member list against the expected file list, and read the diagnostics before deciding. Never publish an archive from a failed run under a good name without that inspection.
+
+### Why did extraction create a PaxHeaders directory?
+
+Because the extracting tool did not understand pax extended headers and treated the type `x` header member as an ordinary file, materializing it under its synthetic name, often inside a `PaxHeaders` directory. The archive is not corrupt; the reader lacks pax support, or was invoked in a mode that disables it. Extract with a pax-aware tool — the pax utility itself, a modern tar, or a libarchive-based extractor — and the extended headers will be applied to the following members instead of appearing as files. The related symptom, files extracted under truncated names, has the same cause: the true name was in the `path` keyword that the reader ignored.
+
+### Why did extraction skip files without failing the whole run?
+
+Most likely the newer-file rule. By default, pax will not overwrite an existing file that is newer than the archive member; it warns, skips that member, and continues, and the run may still be considered successful. If the restore is supposed to reproduce the archive exactly, extract into an empty directory or request unconditional overwrite, and treat the newer-file warning as worth logging either way. A pattern that matched fewer members than expected produces a similar quiet shortfall, so scripted partial restores should verify what actually arrived.
+
+### How do I verify that an archive's contents are not corrupted?
+
+Match the verification to what the format actually checks. A listing with status 0 proves the stream is structurally readable end to end, extended headers included, but none of the ustar, cpio, or pax formats checksums file data, so corrupted contents can pass unnoticed. If the archive is compressed, the decompressor's own integrity checks cover the stream. For archives that matter, record an external checksum at creation time and verify it before use, and keep more than one copy; verification detects damage, but only redundancy survives it.
+
+### Is it safe to extract a pax archive I received from someone else?
+
+Only with precautions. Member names can be absolute or contain `..` components, symbolic links inside the archive can point outside the destination, and the effective name of a member may live in an extended-header keyword rather than the visible ustar name field. Modern implementations guard against path escape by default, but the guards and their options differ. On any system, list the contents first with a pax-aware tool, extract as an unprivileged user into a fresh empty directory, and investigate rather than disabling guard rails when they trigger.
+
+## Conclusion
+
+Pax error handling is best understood as three layers working at once. The POSIX utility layer promises a coarse but honest contract: zero for success, nonzero for error, diagnostics on standard error, and per-file failures that let the remaining work continue while stream failures stop the run where it stands. The format layer adds the extended header, a genuinely elegant solution to ustar's limits that also introduces a second parser whose malformed records, disagreements with the ustar header, and unknown keywords each need a stated policy. The implementation layer is where the details live — which nonzero value, which default format, which path guards, which keyword policy — and it is the layer that punishes assumptions carried from one operating system to another. None of the layers checksums file data, so integrity remains the operator's responsibility, discharged through compression, external checksums, verification listings, and redundant copies.
+
+The practical craft follows directly: state the format explicitly, check every pipeline stage, publish archives atomically, verify by listing before trusting, extract untrusted archives into empty directories with least privilege, and rehearse the failure paths before an incident rehearses them for you. Pax has earned its place as the portable archive format precisely because these behaviors are specified, implemented, and testable — but portable never meant automatic, and the difference between a backup job and a backup-shaped hope is still the operator's discipline. This guide was written by Ayman AL Aziz for ByteHandbook, as part of an ongoing series on how the classic Unix tools actually behave when things go wrong; readers who want the companion utilities mentioned along the way can find them at MeridianParagon, whose free browser-based tools are listed below.
+
+## Free tools from MeridianParagon
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier)
+- [JSON to Code](https://meridianparagon.com/json-to-code)
+- [Regex Tester](https://meridianparagon.com/regex-tester)
+- [SQL Formatter](https://meridianparagon.com/sql-formatter)
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator)

@@ -1,0 +1,247 @@
+import { Callout } from '@/components/Callout';
+
+## The archive that refuses to open
+
+![Illustration of a glowing tape archive built from stacked blocks, with cracked amber blocks being scanned and repaired by a beam of light](/images/how-tar-archive-error-recovery-works.jpg)
+
+Few error messages carry the same quiet dread as `tar: Unexpected EOF in archive` or `tar: Archive is compressed. Use -z option`. The first means the file ended before the archive said it should. The second usually means you are reading the wrong format entirely. Somewhere between those two extremes lies the whole discipline of tar archive error recovery: the set of techniques for extracting as much usable data as possible from an archive that is truncated, corrupted, mislabeled, partially overwritten, or wrapped in a compression layer that has itself failed.
+
+Tar is one of the oldest formats still in daily use. It was designed in an era of magnetic tape, and that origin explains both its resilience and its fragility. A tar archive is not a database with an index, a manifest, or a central directory. It is a simple, sequential stream: a header block describing a file, followed by the file's contents padded to a block boundary, followed by the next header, and so on until two zero blocks mark the end. There is no table of contents to consult and no global checksum to fail. That simplicity is exactly what makes recovery possible. Because each file is self-describing and aligned to a fixed block size, a reader that loses synchronization can scan forward, block by block, looking for the next plausible header, and resume extraction from there. Almost every recovery technique in this article is a variation on that one idea: find the next trustworthy header, validate it as rigorously as the format allows, and salvage everything after it.
+
+This article explains how tar archives are structured at the byte level, what kinds of damage they actually suffer in practice, and how tools such as GNU tar, libarchive, and dedicated recovery utilities respond to each kind. We will look at header checksums, magic numbers, block alignment, the difference between recovering a plain tar and recovering a compressed one, and the special problems created by sparse files, long names, and modern extensions. We will also cover the preventive side: how to create archives that are easier to recover, how to verify them, and how to decide when partial recovery is good enough and when you should treat the recovered data as suspect. By the end, you should be able to diagnose a broken archive methodically instead of guessing at flags.
+
+<Callout title="The one-sentence version" tone="green">
+Tar recovery works because the format is a sequence of self-describing, block-aligned records: when damage breaks the stream, a reader can resynchronize on the next valid header and salvage every intact file after the damaged region.
+</Callout>
+
+## Anatomy of a tar archive, block by block
+
+Everything in tar is built from 512-byte blocks. That number is not arbitrary; it matches the traditional sector and tape block geometry of the era, and it has been preserved through every revision of the format. A file entry consists of one header block, then zero or more data blocks containing the file's contents, padded with zero bytes so the data always ends on a 512-byte boundary. A 1-byte file therefore occupies 1,024 bytes in the archive: 512 for the header and 512 for its single padded data block. A 10,000-byte file occupies 512 plus 20 blocks of data, because 10,000 divided by 512 rounds up to 20 blocks, or 10,240 bytes. Directories, symbolic links, and other special entries are usually just a header with a size of zero and no data blocks at all.
+
+The header block itself is a fixed-layout structure of ASCII fields. The original ustar format, standardized in POSIX, lays it out like this: the file name occupies bytes 0 through 99, the permission mode bytes 100 through 107, the owner's numeric user ID bytes 108 through 115, the group ID bytes 116 through 123, the file size in octal bytes 124 through 135, the modification time in octal bytes 136 through 147, the header checksum bytes 148 through 155, a single type flag byte at 156, the link target name bytes 157 through 256, the magic string `ustar` followed by a version at bytes 257 through 264, the user and group names, device numbers, and a prefix field that extends the usable path length. The remaining bytes are padding, historically zero.
+
+Three fields matter most for recovery. The first is the size field, because it tells the reader exactly how many data blocks to skip before the next header begins. If the size is wrong, every subsequent offset is wrong, and the reader lands in the middle of file data when it expects a header. The second is the magic string. A genuine ustar header contains `ustar\0` or `ustar ` at offset 257, which gives a scanning recovery tool a strong signature to search for. The third is the checksum: the simple arithmetic sum of all 512 bytes of the header, computed with the checksum field itself treated as eight space characters. The stored checksum is written as octal digits. When a reader finds a candidate header, it recomputes this sum and compares. A match is good evidence — though not proof — that the block really is a header and has not been corrupted.
+
+It is worth pausing on how weak that checksum is. It is a plain sum, not a cryptographic hash and not even a cyclic redundancy check. Two compensating byte changes can leave the sum unchanged, and a random block of data has a small but real chance of summing to whatever value happens to be stored in its bytes 148 through 155. Recovery tools therefore never trust the checksum alone. They combine it with the magic string, with sanity checks on the octal fields, with the requirement that the name field contains printable characters and a terminating null, and often with the stronger test that the following blocks also parse as a coherent sequence. The more independent checks a candidate header passes, the more confident the tool can be that it has truly resynchronized rather than stumbled onto a false positive inside someone's binary file data.
+
+Modern tar variants add wrinkles. GNU tar writes long names and long link targets as special pseudo-files with type flags `L` and `K`, whose data blocks contain the real name for the next entry. POSIX pax format writes extended header records, type `x` for per-file attributes and `g` for global ones, containing keyword-value pairs that can override the size, name, and timestamps in the following header. Sparse files have their own representations in both GNU and pax flavors. All of these features mean that a recovery tool cannot treat every header as a plain file: it must understand that some headers describe the next header, and losing one of those meta-entries can change the meaning of the entry that follows even when that entry's own bytes are perfectly intact.
+
+## What actually goes wrong with tar files
+
+Archive damage in the real world falls into a handful of recurring categories, and each category calls for a different response. The most common is truncation: the download was interrupted, the disk filled up during creation, the backup job was killed, or a transfer tool silently dropped the tail of the file. Truncation is also the kindest failure. Everything before the cut point is usually intact, and recovery is mostly a matter of persuading the reader to extract what exists instead of complaining about what does not.
+
+The second category is localized corruption: a few bytes or a few blocks flipped somewhere in the middle. Causes include failing storage media, memory errors during transfer, filesystem bugs, and partial overwrites by another process. Here the damage is bounded, but a naive sequential reader may still lose everything after the bad spot, because a corrupted size field throws off all subsequent offsets. Recovery means detecting the desynchronization, scanning forward for the next valid header, and accepting the loss of the file or files that overlapped the damaged region.
+
+The third category is format confusion. The file is named `.tar` but is actually gzip-compressed, or named `.tar.gz` but is plain, or it is a zip or a cpio archive wearing a tar name. Nothing is damaged; the reader is simply applying the wrong parser. The fix is identification, using the `file` command or magic-byte inspection, rather than repair.
+
+The fourth category, and the hardest, is damage inside a compression layer. A `.tar.gz`, `.tar.bz2`, `.tar.xz`, or `.tar.zst` file is a tar stream that has been passed through a compressor. Compression removes the block alignment and local redundancy that make plain tar recoverable. A single flipped bit in a gzip stream can garble everything after it until the decompressor happens to resynchronize, and some formats, notably xz with its strong integrity checks, are designed to refuse output rather than emit questionable data. Recovering from a damaged compressed archive is therefore a two-stage problem: first salvage as much of the decompressed tar stream as possible, then run tar-level recovery on whatever came out.
+
+A fifth, quieter category is semantic damage: the archive parses perfectly, but its contents are not what you expected. Paths are absolute when they should be relative, ownership and permissions are wrong for the target system, a pax extended header overrides a size that the plain header states differently, or the archive contains entries that would write outside the extraction directory. These are not byte-level errors, but recovery workflows must handle them, because blindly extracting a salvaged archive can do real harm.
+
+<Callout title="Diagnose before you repair" tone="amber">
+Always work on a copy, and identify the file before touching it. Run `file archive.tar`, check its size against any known-good record, and try a listing with `tar -tvf` before extraction. Many "corrupt" archives are simply mislabeled, and many truncated ones extract cleanly once the reader is told to tolerate the missing tail.
+</Callout>
+
+## How sequential readers fail, and how they recover
+
+A standard tar reader is a state machine with one crucial assumption: it always knows where the next header starts. It reads a header, validates the checksum, reads the size, skips that many padded blocks, and repeats. When the assumption holds, extraction is fast and streaming; tar never needs to seek or hold the whole archive in memory. When the assumption breaks, the reader's behavior depends on how it was written and which options you gave it.
+
+GNU tar, by default, is moderately forgiving. If it encounters a block that fails the checksum test, it reports an error and, in many builds and modes, tries to skip ahead. The classic option here is `--ignore-zeros` (short form `-i`), which tells tar not to treat zero blocks as the end of the archive. That matters more than it sounds. Archives created by appending, archives written to tape-like media with block padding, and archives that were concatenated from pieces often contain zero blocks in the middle. Without `-i`, tar stops at the first pair of zero blocks and silently ignores everything after them, which looks exactly like data loss. With `-i`, it keeps reading to the physical end of file.
+
+For genuinely damaged archives, GNU tar offers `--occurrence` and other niche options, but the workhorse recovery behavior is built into its error handling: when a header fails validation, tar attempts to resynchronize by scanning forward block by block. How aggressively it does this, and whether it gives up after a certain number of bad blocks, varies by version. The libarchive library, which powers `bsdtar` and many other tools, takes a similar approach with its own resynchronization logic and is often able to salvage archives that GNU tar rejects, and vice versa. Trying both readers is a legitimate and frequently successful recovery step, because their heuristics differ in exactly the edge cases that damaged archives produce.
+
+The resynchronization scan itself is conceptually simple. Starting from the last known-good offset, step forward 512 bytes at a time. At each candidate offset, test whether the block looks like a header: magic string present, checksum matches, octal fields parse, name is plausible, type flag is a known value. If a candidate passes, tentatively accept it, then verify by checking that the entry it describes leads to another valid header at the predicted offset. That lookahead test is what separates robust recovery from hopeful guessing, because file data that accidentally resembles a header will almost never be followed, at exactly the predicted distance, by another block that also resembles one.
+
+```python
+BLOCK = 512
+
+def header_checksum_ok(block: bytes) -> bool:
+    if len(block) != BLOCK:
+        return False
+    stored_field = block[148:156]
+    try:
+        stored = int(stored_field.split(b"\0")[0].strip() or b"0", 8)
+    except ValueError:
+        return False
+    unsigned = sum(block[:148]) + 8 * 0x20 + sum(block[156:])
+    # Some old tars summed bytes as signed chars; accept both.
+    signed = sum((b if b < 128 else b - 256) for b in block[:148])
+    signed += 8 * 0x20
+    signed += sum((b if b < 128 else b - 256) for b in block[156:])
+    return stored in (unsigned, signed)
+
+def looks_like_header(block: bytes) -> bool:
+    if block[257:262] not in (b"ustar",):
+        return False
+    if not header_checksum_ok(block):
+        return False
+    name = block[0:100].split(b"\0")[0]
+    if not name or any(c < 0x20 for c in name):
+        return False
+    try:
+        int(block[124:136].split(b"\0")[0].strip() or b"0", 8)
+    except ValueError:
+        return False
+    return True
+
+def find_next_header(data: bytes, start: int) -> int | None:
+    offset = start
+    while offset + BLOCK <= len(data):
+        if looks_like_header(data[offset:offset + BLOCK]):
+            return offset
+        offset += BLOCK
+    return None
+```
+
+That sketch captures the essence of every tar recovery scanner. Real tools add the lookahead verification, handle the pre-ustar v7 format that has no magic string, understand base-256 binary encoding of large sizes and timestamps that GNU tar uses when octal fields overflow, and cope with archives whose blocks are not aligned to the start of the file at all — for example, a tar stream embedded inside a disk image or recovered from a raw device dump, where the scan must proceed byte by byte rather than block by block until alignment is found.
+
+## Recovering a truncated archive
+
+Truncation deserves its own treatment because it is so common and so often mishandled. Suppose a backup was cut off partway through writing a large file. The archive contains several complete entries, then a header announcing, say, a 50-megabyte file, then only 12 megabytes of its data, then end of file. A strict reader extracts the complete entries, starts on the large file, hits end of file early, and reports an error. Depending on the tool and options, it may delete the partial file, keep it, or leave it with a misleading size.
+
+The recovery goal is to keep every complete file and to keep the partial file too, clearly labeled as partial, because 12 megabytes of a log file, a database dump, or a media file may be far more useful than nothing. With GNU tar, the practical recipe is to extract with error tolerance and inspect what landed on disk:
+
+```bash
+cp damaged.tar damaged.tar.work
+mkdir -p recovered
+tar -xvf damaged.tar.work -C recovered --ignore-zeros || true
+find recovered -type f -printf '%s %p\n' | sort -n
+```
+
+The `|| true` is deliberate: tar will exit nonzero because the archive is incomplete, but the extraction of the intact prefix is still valuable. What you must not do is treat the exit code as the verdict on the whole operation. Instead, verify the recovered tree against any external record you have — a manifest, a previous backup's listing, file sizes from the source system — and pay special attention to the last file written, which is the one most likely to be silently short.
+
+A subtler truncation case is a cut that lands exactly on a block boundary in the middle of the archive, for instance when a file was copied in fixed-size chunks and the last chunks never arrived. The reader then sees complete entries and then a clean end of file where it expected either another header or the terminating zero blocks. GNU tar reports this as an unexpected EOF as well. Recovery is the same, but verification is easier, because no partial file is involved: every extracted file is whole, and only the missing tail entries are lost.
+
+The hardest truncation variant is a file that was truncated and then had something else appended — a log line, a second partial archive, zeros from a sparse copy. Now the stream contains garbage after the cut point, and the reader may interpret that garbage as headers or fail checksum tests repeatedly. This is where a scanning recovery tool earns its keep, because it can step over the garbage and pick up any genuine headers that survive beyond it, something a purely sequential reader may refuse to do after too many consecutive errors.
+
+## Recovering from localized corruption
+
+When corruption strikes the middle of an archive, the recovery question becomes: how much can be saved on each side of the damage? The files before the damaged region are usually extractable by ordinary means, at least until the reader reaches the bad spot. The files after it are extractable if the reader can resynchronize. The file that overlaps the damage is lost in its original form, though its undamaged prefix and suffix may still be worth carving out manually.
+
+The failure mode to understand is offset poisoning. Imagine a single byte flips inside a size field, turning an octal size of `00000001750` into something much larger. The reader now believes the file is enormous, so it skips far beyond the true next header, interpreting real headers and real data as file content, and lands at a meaningless offset where the checksum test fails. From the reader's perspective, the archive appears to dissolve into garbage at that point, even though only one byte is wrong and nearly all the data is intact. A recovery scanner fixes this by not trusting the poisoned size: when the block at the predicted offset fails validation, it backtracks and scans forward from the last known-good position, testing each block boundary until a plausible header appears.
+
+Good recovery tools also use the structure of the damage to limit false positives. If the scan finds a candidate header whose stated size leads to another valid header, and that one leads to a third, confidence compounds quickly. If a candidate leads nowhere, it is probably a coincidence inside binary data, and the scan continues. Some tools expose this as a strictness setting, letting you trade recall against precision: a permissive scan recovers more, including some phantom files carved from data that merely resembled headers, while a strict scan recovers less but with higher confidence in each file.
+
+There is also the question of what to do with the damaged file itself. If the corruption is confined to its header, the data blocks may be perfectly intact, and a carving approach — extracting the raw blocks between the previous file's end and the next valid header — can reconstruct the content even if the name and metadata are lost. If the corruption is inside the data, the file will extract without complaint, because tar has no per-file data checksum in its classic form. That absence is important: tar can tell you a header is damaged, but it cannot tell you that a file's contents are damaged. Integrity of contents must come from somewhere else, whether that is a manifest of hashes stored alongside the archive, the internal checksums of the file formats inside it, or application-level validation after extraction.
+
+| Damage type | Typical symptom | First recovery move | What is usually salvageable |
+| --- | --- | --- | --- |
+| Truncation at end | Unexpected EOF | Extract with error tolerance, keep partial last file | Every complete entry, plus a partial final file |
+| Zero blocks mid-archive | Extraction stops early, silently | Re-run with `--ignore-zeros` | Everything, if the rest is intact |
+| Corrupted header | Checksum failure, then garbage | Block-by-block resynchronization scan | All entries except the one with the bad header |
+| Corrupted size field | Reader skips into nonsense | Backtrack and scan from last good offset | All entries except possibly one |
+| Corrupted file data | No tar error at all | Verify contents against hashes or format checks | Everything structurally; data quality unknown |
+| Mislabeled compression | "Archive is compressed" or magic mismatch | Identify with `file`, use the right reader | Everything, once read correctly |
+| Damaged gzip layer | Decompressor error partway | Salvage decompressed prefix, then tar-level recovery | Entries before the damage point |
+| Damaged xz layer | Integrity check failure | Try tolerant decompression, salvage what emerges | Varies; often only the prefix |
+
+## The compression layer changes everything
+
+Most tar archives in the wild are compressed, and compression transforms the recovery problem. A plain tar is a sequence of independent, aligned, self-describing records. A compressed tar is a single entangled stream in which each byte of output depends on a dictionary built from everything before it. Damage that would cost one file in a plain archive can cost everything after the damage point in a compressed one.
+
+Gzip, built on the DEFLATE algorithm, is moderately forgiving. DEFLATE encodes data as a mix of literal bytes and back-references into a sliding window of recent output. A flipped bit can desynchronize the Huffman-coded stream, producing garbage, but the format's block structure sometimes allows the decoder to regain sync at a later block boundary, especially if the compressor emitted periodic flush points. Tools in the `gzrecover` and `gzip -dc` family exploit this: they decode as far as they can, and when the stream breaks, they scan forward bit by bit looking for a point where decoding resumes producing plausible output. The recovered tar stream will typically contain a garbage region where the damage was, which is exactly the kind of localized corruption that tar-level resynchronization handles well. The two techniques compose: salvage the decompressed stream as far as possible, then scan it for headers.
+
+Bzip2 has a different profile. It processes data in independent blocks, each with its own checksum, and the `bzip2recover` tool can split a damaged archive into its constituent blocks and decompress the intact ones. Because the blocks are independent, losing one block loses only the slice of the tar stream it contained, and the slices before and after survive. That makes bzip2, somewhat surprisingly, one of the more recoverable choices for archival use, at the cost of slower compression.
+
+Xz sits at the other end. Its LZMA2 encoding and strong integrity checks are designed for correctness, and mainstream xz tools refuse to emit output they cannot verify. There are options to ignore checksums and extract what can be decoded, and the format's block structure can help when the archive was created with multiple blocks, but a single-block xz stream with mid-stream damage often yields only its prefix. Zstandard occupies a middle ground: it has a frame format with optional content checksums, skippable frames, and a design that tolerates some damage when frames are small, and its tooling can often recover the intact frames around a damaged one.
+
+The practical lesson is that compression choices made at backup time determine recovery options at restore time. If recoverability matters — and for backups it should — then either store the tar uncompressed and let the storage layer handle efficiency, use a compressor with independent blocks and modest block sizes, or split the archive into pieces so that one damaged piece cannot take down the whole set. What you should not do is discover, during an incident, that your single monolithic compressed archive has exactly one failure mode and it is total.
+
+<Callout title="Two-stage recovery for compressed archives" tone="blue">
+Never feed a damaged compressed archive straight to tar and hope. First salvage the decompressed stream with the compressor's own recovery tooling, writing whatever emerges to a plain file. Then run tar-level recovery — listing, scanning, and selective extraction — on that salvaged stream. Each stage has its own error model, and separating them keeps both tractable.
+</Callout>
+
+## Headers, extensions, and the metadata that can mislead you
+
+Recovery is not only about file contents. Metadata decides where files go, who owns them, and what permissions they carry, and damaged or misunderstood metadata can turn a successful salvage into a security incident. A recovered archive might contain absolute paths, paths with `..` components that escape the extraction directory, device files, setuid binaries, or hard links pointing at sensitive locations. Mainstream tar implementations defend against the worst of these by default — stripping leading slashes, refusing to extract outside the target directory in many configurations, and requiring explicit flags for preserving ownership — but a recovery workflow that runs as root with permissive flags can undo those defenses. The safe pattern is to extract into an empty, isolated directory as an unprivileged user, inspect the result, and only then move files into place.
+
+Extension records complicate metadata further. In pax format, an extended header can override the path, size, and timestamps of the following entry. If recovery loses the extended header but keeps the entry, the file may come back with a truncated name or a wrong size — and a wrong size is not merely cosmetic, because it shifts where the reader believes the next header begins. GNU long-name records have the same property: lose the `L` record and the following file gets the truncated placeholder name from its own header. Recovery tools that understand these records can at least report what was lost; tools that do not may produce a tree that looks complete while quietly renaming files.
+
+Sparse files are another trap. A sparse file in tar is stored as a map of data extents and holes, so a file that appears to be gigabytes may occupy very little archive space. If the sparse map is damaged or misread, extraction can produce a file of the wrong size, fill a disk with zeros, or silently drop extents. When recovering archives that may contain sparse files — virtual machine images and database files are the usual suspects — verify extracted sizes against expectations and be wary of any single file that expands far beyond the archive that contained it.
+
+Finally, there is the question of trust in the recovered metadata itself. Timestamps, owners, and permissions from a damaged archive are hints, not facts. If the archive came from an untrusted source or a failing medium, treat its metadata the way you would treat its data: verify before relying on it, and never let recovered permissions grant privileges that the original system did not intend.
+
+## A methodical recovery workflow
+
+Putting the pieces together, a disciplined recovery looks like this. First, preserve the evidence: make a read-only copy of the damaged archive and work only on copies, so a failed experiment never destroys the only source. Second, identify what you actually have: file type, size, compression layer, and any external records such as manifests, checksums, or listings from creation time. Third, attempt the cheap wins in order — correct reader for the format, `--ignore-zeros`, extraction with error tolerance into an isolated directory — and record exactly what each attempt produced. Fourth, if the cheap wins fall short, move to scanning recovery: salvage the decompressed stream if there is one, then scan for headers with a tool that reports candidate entries before extracting them, so you can judge precision before committing. Fifth, verify the recovered tree: compare against manifests if they exist, check internal consistency of known file formats, look for truncated final files and phantom entries, and quarantine anything whose provenance is doubtful. Sixth, document what was recovered, what was lost, and what remains uncertain, because the next person to touch this data deserves to know which parts are trustworthy.
+
+```bash
+# 1. Preserve and identify
+cp -a damaged.tar.gz damaged.tar.gz.orig
+file damaged.tar.gz
+ls -l damaged.tar.gz
+
+# 2. Salvage the decompression layer first
+gzip -dc damaged.tar.gz > salvaged.tar 2>gzip.log || true
+ls -l salvaged.tar
+tail gzip.log
+
+# 3. List what the salvaged stream contains
+tar -tvf salvaged.tar --ignore-zeros > listing.txt 2>tar.log || true
+wc -l listing.txt; tail tar.log
+
+# 4. Extract into isolation, without privileges
+mkdir -p recovered
+tar -xvf salvaged.tar -C recovered --ignore-zeros \
+    --no-same-owner --no-same-permissions || true
+
+# 5. Sanity-check the result
+find recovered -type f | wc -l
+du -sh recovered
+```
+
+Notice what this workflow avoids: it never extracts over live data, never runs as root, never trusts a single tool's verdict, and never discards the original. Those habits matter more than any individual flag, because recovery situations are exactly the situations where haste destroys the remaining options.
+
+## Creating archives that recover well
+
+The best recovery is the one you never need, and the second best is the one you planned for. Several creation-time choices dramatically improve salvageability. Store a manifest alongside the archive: a list of paths, sizes, and cryptographic hashes, kept separately from the archive itself. With a manifest, verification after recovery becomes a mechanical comparison instead of guesswork, and you can state precisely which files are intact, which are damaged, and which are missing. Keep the manifest in a different failure domain from the archive; a hash list inside the archive it describes is of limited use when the archive is the thing that broke.
+
+Choose compression with recovery in mind. For long-term backups, consider uncompressed tar on storage that deduplicates or compresses at rest, or a block-structured compressor with modest block sizes, or splitting a large archive into numbered pieces with parity data. Tools that add forward error correction, such as par2-style parity files, can reconstruct missing or damaged chunks outright, turning a recovery problem into arithmetic. Even without parity, simply splitting an archive into pieces bounds the blast radius of any single damaged piece.
+
+Test restores. An archive that has never been listed, verified, and sample-extracted is a hypothesis, not a backup. Periodic verification — reading the archive end to end, checking the manifest hashes, and confirming the media still returns the bytes that were written — catches silent corruption while a good copy may still exist elsewhere. The 3-2-1 pattern of multiple copies on multiple media with one offsite exists precisely because individual archives, however well made, eventually meet failing disks, interrupted transfers, and human error.
+
+Finally, prefer formats and options whose failure modes you understand. Tar's great virtue is that its failure modes are legible: block alignment, self-describing headers, and a checksum on every header mean a competent engineer with a hex editor can reason about a damaged archive byte by byte. That legibility is worth a great deal at three in the morning, and it is the reason tar, for all its age, remains a defensible choice for backups that must be recoverable by whoever inherits them.
+
+<Callout title="The manifest habit" tone="green">
+When you create an archive that matters, write a separate manifest of paths, sizes, and SHA-256 hashes, and store it apart from the archive. After any recovery, that manifest turns "we think we got everything" into a precise statement of what is intact, what is damaged, and what is gone.
+</Callout>
+
+## Frequently asked questions
+
+### Why does tar say "Unexpected EOF" but still extract most of my files?
+
+Because the archive was truncated or is missing its terminating zero blocks, while the entries before the cut are complete. Tar extracts sequentially, so everything before the damage point is recovered before the reader discovers the stream has ended early. Check the last extracted file carefully, since it may be partial, and compare the recovered tree against any manifest or earlier listing to learn exactly which tail entries are missing.
+
+### What does `--ignore-zeros` actually do, and when should I use it?
+
+By default, tar treats two consecutive zero blocks as the end of the archive and stops reading. Archives built by appending, concatenated from pieces, or written with block padding can contain zero blocks in the middle, so tar stops early and appears to lose data that is actually present. The `--ignore-zeros` option, short form `-i`, tells tar to read to the physical end of file instead. It is safe to try on any archive that seems to end prematurely, and it is a standard first step in recovery.
+
+### Can a corrupted tar file be repaired so it opens normally again?
+
+Sometimes. If the damage is confined to a header, a recovery tool can rewrite that header with corrected fields, or rebuild a clean archive containing every salvageable entry. The more common and safer outcome is a new archive, or an extracted tree, containing everything that survived, rather than a byte-for-byte repair of the original. Always keep the damaged original untouched and produce repaired output as a separate file, so a bad repair never destroys recoverable data.
+
+### Why is a damaged .tar.gz so much harder to recover than a damaged .tar?
+
+Compression entangles the stream. In a plain tar, each file is block-aligned and self-describing, so a reader can resynchronize after damage. In a gzip stream, output bytes depend on a dictionary of everything decoded so far, so one flipped bit can garble a long stretch before the decoder regains synchronization, if it does at all. Recovery therefore happens in two stages: salvage as much decompressed output as possible, then run tar-level header scanning on the salvaged stream.
+
+### Does tar verify the contents of the files inside an archive?
+
+Classic tar verifies only its headers, through the simple header checksum. It has no per-file data checksum, so corrupted file contents extract without any warning. Integrity must come from outside the format: a separately stored manifest of hashes, the internal checksums of formats like zip or database files stored inside the archive, or application-level validation after extraction. This is the strongest argument for keeping a hash manifest beside every important archive.
+
+### Is it safe to extract a recovered archive as root?
+
+No. Recovered metadata is untrusted: paths may escape the target directory, entries may be device files or setuid binaries, and ownership and permissions may not reflect the original system. Extract into an empty, isolated directory as an unprivileged user, with options such as `--no-same-owner` and `--no-same-permissions`, inspect the result, and only then move verified files into place with deliberate ownership and modes.
+
+## Conclusion
+
+Tar archive error recovery is not magic, and it is not guesswork. It follows directly from the format's design: fixed 512-byte blocks, self-describing headers with checksums and magic strings, and a purely sequential layout with no central index to lose. Truncation costs you the tail but leaves the prefix intact. Localized corruption costs you the entries that overlap the damage, provided your reader can resynchronize on the next valid header instead of trusting a poisoned size field. Compression is the great complicator, because it replaces independent records with an entangled stream, which is why compressed archives demand a two-stage salvage and why compression choices belong in backup design, not just in transfer convenience. Layered on top of the byte-level techniques are the workflow habits that make recovery trustworthy: preserve the original, identify before repairing, extract into isolation without privileges, verify against an external manifest, and document what remains uncertain.
+
+If you take one idea from this article, let it be that recoverability is a property you design in advance. A manifest stored separately, a compressor with independent blocks or a split archive with parity, periodic verification, and tested restores convert a future incident from a desperate salvage operation into a routine procedure. Tar gives you the raw materials — legible structure, aligned records, and headers you can validate with nothing more than addition — and disciplined practice does the rest. This guide was prepared by Ayman AL Aziz as part of the ongoing technical library at MeridianParagon, where the companion tools below can help with the everyday formatting, hashing, and inspection tasks that surround archive work.
+
+## Free tools from MeridianParagon
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier)
+- [JSON to Code](https://meridianparagon.com/json-to-code)
+- [Regex Tester](https://meridianparagon.com/regex-tester)
+- [SQL Formatter](https://meridianparagon.com/sql-formatter)
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator)
