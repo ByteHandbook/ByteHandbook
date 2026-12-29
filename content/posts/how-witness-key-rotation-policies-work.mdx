@@ -1,0 +1,158 @@
+import { Callout } from '@/components/Callout';
+
+## Trust has a shelf life
+
+Every transparency system makes a promise that sounds simple: the log you see is the log everyone sees, and history cannot be quietly rewritten. Certificate Transparency logs make that promise about TLS certificates. Software transparency logs make it about package releases, checksum databases, and build artifacts. The mechanism that keeps the promise honest is not the log operator's good intentions — it is a set of independent **witnesses** who observe the log's signed checkpoints, verify that each new checkpoint extends the old history consistently, and countersign what they saw. A client that requires a quorum of witness cosignatures before trusting a checkpoint does not have to trust the log operator at all. The operator can lie, but it cannot manufacture agreement among independent witnesses who each saw a different history.
+
+That architecture rests on keys. Each witness holds a signing key; clients hold a policy naming which witness keys they trust and how many cosignatures they require. And keys, unlike mathematical promises, live in the physical world. They are generated on machines that get replaced, held by organizations whose staff turns over, stored in hardware that fails, and — in the worst case — copied by an attacker. A witness key that is trusted forever is a liability that grows with every passing year, because the value of compromising it grows while the certainty that it has remained secret quietly decays. **Key rotation** — replacing a witness's signing key with a fresh one, on a schedule and under emergency conditions — is therefore not administrative housekeeping. It is a core security mechanism. But rotation is also dangerous: done carelessly, it breaks every client that pinned the old key, opens windows where neither key is trusted or both are trusted by different people, and can even become the attack vector it was meant to prevent. This article explains how witness key rotation policies work, what they must guarantee, and how well-run transparency ecosystems change their trust anchors without breaking the trust itself.
+
+![Illustration of witness nodes in a ring around a glowing transparency ledger, an old golden key fading out as a new bright key rotates in above signed checkpoints on a timeline](/images/how-witness-key-rotation-policies-work.jpg)
+
+## A short tour of the machinery being rotated
+
+A transparency log is an append-only list of entries committed to by a Merkle tree. Periodically — every few seconds or minutes, depending on the system — the log publishes a **checkpoint**: a small signed statement containing the tree size, the root hash, and usually a timestamp. The checkpoint is the log's claim about its entire history compressed into a few dozen bytes. Anyone holding two checkpoints can ask for a **consistency proof** showing that the larger tree is an extension of the smaller one, with no entries altered or removed. That proof is what makes history tamper-evident.
+
+A **witness** is an independent party that fetches checkpoints, verifies consistency against the last checkpoint it accepted, and if the new checkpoint extends history honestly, publishes a **cosignature**: its own signature over the checkpoint, typically including the time at which the witness observed it. The timestamp matters. A cosignature says not merely "this history is consistent with what I saw before" but "I saw this history at this moment," which gives clients **freshness** — protection against a log operator serving a stale, pre-attack view of the world to a targeted victim while everyone else sees the current one. Modern witness protocols, such as the C2SP transparency-log witness and cosignature specifications used in the Go checksum database ecosystem and related systems, standardize exactly this exchange so that logs, witnesses, and clients from different organizations interoperate.
+
+The client side is governed by a **policy**: a list of trusted witness identities and their public keys, plus a quorum rule — for example, "accept a checkpoint if at least three of these five witnesses have cosigned it, including at least one from each of two named groups." Quorum design is where security lives. If any single witness key is compromised, the attacker still cannot forge an acceptable checkpoint, because one cosignature is not a quorum. If the log operator tries to show a split view — one history to the victim, another to the world — the witnesses who cosigned the real history will not cosign the fork, because it is inconsistent with what they already accepted. The whole edifice depends on clients knowing the *right* witness keys. Rotation policy is the discipline of changing those keys safely over time.
+
+<Callout title="The one-sentence version" tone="green">
+  A witness key rotation policy defines how a witness's signing key is replaced — on schedule, in an emergency, or for an algorithm upgrade — such that clients always know which keys to trust, quorums remain satisfiable throughout the transition, and an attacker cannot exploit the changeover itself.
+</Callout>
+
+## Why rotate at all? The four reasons
+
+The first reason is **compromise containment**. No honest operator can prove a negative — that a key has never been copied. Scheduled rotation bounds the exposure: a key stolen quietly is useful only until it is retired, and retiring keys on a known cadence turns an unbounded risk into a bounded one. This is the same logic behind certificate lifetimes shrinking across the web PKI; short-lived credentials limit the blast radius of undetected theft.
+
+The second reason is **organizational change**. Witnesses are run by companies, universities, nonprofits, and individuals. People leave, teams reorganize, hardware security modules are decommissioned, cloud accounts are migrated. A key that was generated under one set of custodians and controls may, two years later, be accessible under quite different ones. Rotation lets the witness re-establish custody under current controls, with a fresh key ceremony, rather than inheriting unknown access paths forever.
+
+The third reason is **cryptographic agility**. Witness cosignatures today commonly use Ed25519, chosen for speed, small signatures, and implementation simplicity. Over a decade-long horizon, ecosystems may need to migrate — toward different curves, toward hybrid schemes, or toward post-quantum signatures as standards mature. Algorithm migration is rotation with an extra dimension: not just a new key, but a new kind of key, with different signature sizes, verification code, and client support requirements. A policy that has never rehearsed ordinary rotation will not survive an algorithm migration.
+
+The fourth reason is **policy hygiene and accountability**. A published rotation schedule signals to clients that the witness is actively maintained. Witnesses that never rotate, never publish status, and never respond to drills are indistinguishable from abandoned ones, and prudent client policies eventually drop them. Rotation is thus also a liveness signal: proof that a competent operator still holds the keys and intends to keep witnessing.
+
+## The identity-versus-key distinction
+
+The single most important design decision in a rotation policy is separating **witness identity** from **witness key**. The identity is the durable thing clients reason about: "the witness operated by this organization, under this name, with this operator and this track record." The key is a replaceable credential that identity currently uses to sign. Policies that conflate the two — where trusting a witness means pinning one immutable key forever — make rotation indistinguishable from replacing the witness entirely, forcing clients to re-vet a stranger every time a key changes.
+
+Mature ecosystems therefore give each witness a stable identifier, often derived from or bound to its initial key but thereafter treated as a name, and define an authenticated channel through which that identity announces its current key. The announcement itself must be authenticated, which raises the obvious question: authenticated by what? The standard answers form a small taxonomy. The outgoing key can sign a statement endorsing the incoming key, creating a chain of custody. A separate, longer-lived **identity or root key** — kept offline, used rarely — can sign operational witness keys, so rotation of the hot signing key does not require changing the trust anchor clients pin. Or an ecosystem-level **policy authority**, such as a TUF-style root role with threshold signing, can publish signed policy files listing every witness and its current key, so clients trust the policy-signing quorum rather than each witness individually.
+
+Each approach shifts risk differently. Old-key-endorses-new-key is simple but fails exactly when you need it most: if the old key is compromised, the attacker can endorse an attacker key, and clients cannot distinguish the legitimate rotation from the hostile one. An offline identity key solves that — the hot key's compromise does not compromise the endorsement channel — at the cost of protecting another, more valuable key. A threshold-signed policy file spreads trust across several policy signers and is the approach used by systems like Sigstore's root of trust, at the cost of operating a policy-signing ceremony. Serious rotation policies often combine them: an identity key for routine endorsements, a threshold policy for client distribution, and out-of-band communication channels for emergencies.
+
+## Anatomy of a scheduled rotation
+
+A well-run scheduled rotation unfolds in phases, and the phases are where safety is won or lost. Consider a witness rotating its Ed25519 key on an annual schedule, with clients consuming a signed policy file.
+
+**Phase one: generation and announcement.** The witness generates the new key pair, ideally inside a hardware security module or an equivalently controlled environment, and publishes a rotation announcement: the witness identity, the new public key, the planned activation time, and the planned retirement time of the old key. The announcement is signed by the witness's identity key (or the outgoing key, if that is the design) and, critically, is itself **logged** — submitted to the transparency log or a dedicated policy log — so that the rotation becomes part of the public, tamper-evident record. A rotation that happens off the record is a rotation an attacker can also perform off the record.
+
+**Phase two: overlap, or dual-signing.** For a defined window — days to weeks — the witness cosigns checkpoints with *both* keys. Clients whose policy still lists the old key keep working; clients who have updated to the new key also work; clients who accept either work throughout. Overlap is the heart of safe rotation. It converts a flag-day cutover, where every client must update at the same instant or break, into a gradual migration where each client updates on its own schedule. The overlap window must be long enough to cover the slowest legitimate client's update cadence, including embedded systems, long-lived containers, and offline verifiers that sync policy rarely.
+
+**Phase three: policy publication and client uptake.** The ecosystem's policy file is updated to list the new key, with validity intervals: the old key trusted for cosignatures until time T, the new key trusted from time T-minus-overlap onward. Policy files are versioned and monotonic — each version carries a number or timestamp, and clients refuse to roll back to an older policy — because an attacker who can serve a stale policy can resurrect a retired, possibly compromised key. Clients fetch policy updates through the same authenticated channel as other trust material, verify the threshold signatures, and cache the policy with a defined freshness lifetime.
+
+**Phase four: retirement.** After the overlap ends and uptake metrics show clients have migrated, the witness stops signing with the old key and destroys the private key material, ideally with an attested destruction procedure. Destruction matters: a retired key that still exists can still be stolen, and its cosignatures might still be accepted by lagging clients or by verifiers checking historical checkpoints. The public record should state the retirement time so that any cosignature from the old key timestamped after retirement is treated as evidence of compromise, not as valid witnessing.
+
+| Phase | What happens | What it protects against |
+| --- | --- | --- |
+| Announcement | New key published, signed, and logged | Silent substitution of keys |
+| Overlap | Both keys cosign checkpoints | Client breakage during migration |
+| Policy update | Signed, versioned policy lists validity intervals | Stale-policy rollback attacks |
+| Retirement | Old key stops signing and is destroyed | Post-retirement theft and forgery |
+
+## Validity intervals and the question of historical cosignatures
+
+Rotation raises a subtle verification question: when a client today checks a checkpoint cosigned last year by a since-retired key, should that cosignature count? The answer depends on what the client is verifying. For a *current* checkpoint, only currently trusted keys should count toward quorum, because freshness is the point. For *historical* verification — auditing that a release was properly witnessed at the time it shipped — the cosignature was valid when made, and the witness's key was trusted then. Policies therefore attach **validity intervals** to keys: trusted for cosignatures with timestamps between not-before and not-after. The cosignature's own timestamp, signed by the witness, is what gets compared against the interval, which is another reason witness timestamps are security-critical rather than decorative.
+
+This interval logic also disciplines emergency response. If a key is compromised at an unknown time, verifiers must decide how far back distrust extends. Conservative policies invalidate cosignatures after the last moment the key is *known* to have been safe — for example, the last successful audit or key ceremony — accepting the operational pain because the alternative is trusting signatures an attacker may have produced. The cleaner a witness's records of custody and usage, the narrower that invalidation window can be. Rotation cadence helps here too: a key that lives for one year can only cast doubt on one year of cosignatures.
+
+## Emergency rotation: when the key is compromised
+
+Scheduled rotation is a drill; emergency rotation is the fire. The policy must specify, in advance, who can declare an emergency, how the declaration is authenticated if the compromised key cannot be trusted to sign it, how quickly clients must stop accepting the old key, and what happens to quorum requirements while the witness is offline or re-keying.
+
+The authentication problem is the crux. If rotation announcements are signed by the outgoing key, a compromised key lets the attacker announce a rotation to an attacker-controlled key, and clients following policy will obediently trust it. This is why the identity-key or threshold-policy designs matter: the emergency announcement is authenticated by something the attacker does not hold. Where no such channel exists, ecosystems fall back to out-of-band signals — signed statements on the witness's website under a separate key, announcements through the policy authority, direct communication to major client maintainers — and accept that some clients will lag. A policy that has not pre-arranged these channels will improvise them during an incident, which is when mistakes happen.
+
+Speed and breakage trade off directly. Revoking a compromised key immediately protects clients who update quickly but may drop the witness out of quorums, potentially making checkpoints unverifiable for everyone if the quorum rule was tight. This is a strong argument for **quorum headroom**: policies should require, say, three of five witnesses rather than five of five, so that one witness can be revoked, rotated, or simply down for maintenance without halting verification. Headroom is not slack; it is the budget that rotation and incident response spend.
+
+Emergency procedures should also address the **split-view during chaos** problem. An incident is precisely when an attacker would love clients to disagree about which keys are trusted, because disagreement fragments the quorum's protection. Monotonic policy versions, logged announcements, and gossip among clients and witnesses about the current policy hash all reduce the window in which different clients hold different trust sets. The goal is that even during an emergency, the ecosystem converges on one public story about which keys count.
+
+<Callout title="Rehearse the fire drill" tone="orange">
+  An emergency rotation procedure that has never been executed will fail in interesting ways: the identity key's passphrase holder is on leave, the policy-signing threshold cannot be assembled on a weekend, the announcement template references a retired URL. Schedule rotation drills the way you schedule restore-from-backup drills — because, like backups, an untested rotation is a hope, not a capability.
+</Callout>
+
+## Quorum mathematics across a rotation
+
+Rotation interacts with quorum rules in ways that deserve explicit analysis. Suppose a policy trusts five witnesses and requires three cosignatures. During one witness's overlap period, that witness effectively appears twice — old key and new key — and the policy must state whether cosignatures from both keys of the *same* witness count as one vote or two. The safe answer is one: the quorum's purpose is independence, and two keys held by the same operator are not independent, especially if the rotation was motivated by suspected compromise of the old key. Counting both would let a single compromised operator satisfy two-thirds of a three-of-five quorum alone. Policies should therefore count quorum by **witness identity**, with either key satisfying that identity's vote during overlap.
+
+The dual question is availability. If two witnesses rotate simultaneously and a third is down, a three-of-five quorum may become unsatisfiable even though every individual rotation was performed correctly. Ecosystems with many witnesses should **stagger** scheduled rotations — a shared calendar, or policy guidance that no more than one witness in any quorum-critical set rotates in the same window. Staggering is unglamorous coordination work, and it is exactly the kind of thing a written policy exists to enforce before enthusiasm schedules five simultaneous key ceremonies.
+
+Group-based quorum rules add another layer. Some policies require cosignatures from witnesses in distinct categories — different jurisdictions, different organization types, different infrastructure providers — to resist correlated coercion or failure. Rotation must preserve group membership semantics: the new key inherits the identity's group, and the policy update must not accidentally reclassify the witness. A rotation that silently moves a witness between groups can weaken the policy's diversity guarantee while appearing to be a routine key change, which is why policy diffs deserve the same review discipline as code diffs.
+
+## Key generation, custody, and destruction
+
+Rotation policy reaches down into how keys are born and how they die. Generation should occur in an environment proportionate to the key's value: a hardware security module or cloud KMS with non-exportable keys for production witnesses, with access limited to named custodians and every use logged. The witness signing key is a *hot* key — it must sign checkpoints frequently, often automatically — so it cannot live entirely offline the way a root key can. That hotness is precisely why rotation cadence and quorum headroom matter: the design assumes the hot key is the most exposed asset and plans for its replacement.
+
+Custody policy should answer mundane questions before they become incident questions. Who can authorize a rotation? Who holds the identity key, and under what threshold? What happens if a custodian leaves — is that itself a rotation trigger? (Prudent policies say yes for identity keys, and schedule it for hot keys.) How are backups handled, given that a backed-up private key is a second copy to protect, while no backup means a hardware failure forces an emergency rotation? Many witnesses accept the emergency-rotation path as the backup strategy, which is rational only if that path is drilled and quorum headroom exists.
+
+Destruction deserves the same formality. Retired private keys should be destroyed through a defined procedure — HSM key deletion with audit logs, witnessed destruction of backup media — and the destruction should be recorded. The point is not ceremony for its own sake; it is to make the statement "cosignatures from this key after time T are invalid" enforceable in fact, not just in policy. A retired key discovered intact in a drawer three years later retroactively undermines every assurance made since its retirement.
+
+## Algorithm migration: rotation's harder sibling
+
+Eventually every ecosystem faces a rotation where the new key is not merely fresh but *different in kind*: Ed25519 to a post-quantum signature scheme, or one curve to another. Algorithm migration stresses every part of the policy at once. Clients need new verification code before the new key is useful, so the announcement phase stretches from weeks to release cycles. Signature and key sizes change, affecting checkpoint formats, bandwidth, and storage — post-quantum signatures are notably larger, which matters when cosignatures ride along with every checkpoint fetch. Hybrid approaches, where the witness cosigns with both the old algorithm and the new one and clients accept either during transition, mirror the overlap pattern at the algorithm level.
+
+The policy lesson is to build agility in from the start. Key identifiers should encode the algorithm explicitly rather than implying it. Policy files should be able to list keys of multiple types for one identity. Client verification code should treat unknown key types as "not counted toward quorum" rather than as fatal errors, so that a policy containing future keys does not break older clients outright. Ecosystems that rehearsed routine rotation annually will find algorithm migration to be a larger version of a familiar dance; ecosystems that pinned keys forever will find it to be an existential flag day.
+
+<Callout title="Agility is a policy property, not a crypto property" tone="green">
+  Cryptographic agility fails at the policy layer more often than at the algorithm layer. If clients cannot receive, parse, and act on a policy naming a new key type, the strongest new algorithm in the world cannot be deployed. Test policy distribution with dummy keys of future types before you need the real thing.
+</Callout>
+
+## What clients must do: the verifier's half of the policy
+
+Rotation is often described from the witness's perspective, but clients carry half the obligations. A conforming client fetches policy updates on a schedule, verifies the policy's own signatures and monotonic version, caches it with a freshness bound, and refuses — or at least loudly warns — when its policy is too old to trust. That freshness bound is a security parameter: a client with a year-old policy still trusts retired keys and does not know about emergency revocations. Offline and embedded clients need explicit grace-period rules, balancing the harm of refusing to verify against the harm of verifying under stale trust.
+
+Clients must also implement validity intervals and identity-based quorum counting correctly, which is more code than "check three signatures." Conformance test suites help here: ecosystems should publish test vectors covering overlap counting, expired keys, revoked keys, rollback policy versions, and mixed algorithm sets, so client implementers can verify their rotation logic against the policy's intent rather than their own reading of it. Most rotation failures in the wild are not cryptographic breaks; they are one client's subtly different interpretation of the rules, discovered during the first real rotation.
+
+Finally, clients should **report** what they see. Telemetry about which policy version clients are running, aggregated and privacy-respecting, tells the ecosystem when overlap windows can safely close. Without uptake data, retirement timing is guesswork, and guesswork either breaks lagging clients or leaves old keys trusted far longer than necessary.
+
+## Putting a policy together: a checklist
+
+A complete witness key rotation policy, whether for a public ecosystem or an internal transparency system, should specify at least the following. The rotation cadence for hot keys and the separate, slower cadence for identity keys. The authentication channel for rotation announcements, and the fallback channel if that channel itself is compromised. The overlap window length, justified by measured client update behavior. Validity interval semantics, including how historical cosignatures are treated. Quorum counting by identity, headroom requirements, and staggering rules so rotations do not collide. Emergency declaration authority, revocation speed targets, and out-of-band communication paths. Key generation, custody, backup, and destruction procedures. Policy file format, versioning, monotonicity, and client freshness bounds. Algorithm agility provisions and hybrid transition rules. Drill schedule, uptake metrics, and the public record where announcements and retirements are logged.
+
+None of these items is exotic. Together they convert key rotation from an improvised event into a routine, auditable process — and routine is the goal. The paradox of trust infrastructure is that its most security-critical operations should be its most boring. A witness ecosystem where keys rotate on schedule, overlaps come and go without client breakage, and emergencies execute a rehearsed playbook is one where clients can keep trusting checkpoints through years of organizational and cryptographic change. That continuity — changing the keys without breaking the trust — is the entire point.
+
+## Frequently asked questions
+
+### How often should a witness rotate its signing key?
+
+Annually is a common cadence for hot witness keys, with identity keys rotating far less often and only under threshold control. The right interval balances exposure against operational cost: shorter lifetimes bound compromise damage and keep the rotation procedure practiced, while very short lifetimes increase the chance of a botched rotation. Whatever interval is chosen, the procedure should be exercised on schedule even in quiet years, because the drill value is half the point.
+
+### What happens if a witness loses its key entirely?
+
+Loss is handled like a mild emergency: the identity authenticates an announcement of a new key through the identity key or policy authority, the old key is marked retired as of the loss time, and quorum headroom covers the gap while clients update. This is why backups are optional for hot keys in well-designed systems — a drilled re-keying path plus quorum headroom can be safer than extra copies of private key material.
+
+### Can a compromised witness key forge history by itself?
+
+No, provided the quorum rule is sound. One compromised key yields one identity's cosignature; clients require several independent witnesses, and honest witnesses will not cosign a forked history that is inconsistent with what they already accepted. The danger case is a policy with no headroom or single-witness trust, which is a policy design failure rather than a rotation failure.
+
+### Why log the rotation announcement itself?
+
+Because a rotation is a change to the trust set, and changes to the trust set are exactly what an attacker wants to make silently. Logging the announcement makes the change public, timestamped, and tamper-evident, lets monitors alert on unexpected rotations, and gives clients a consistency-checked record of when each key became trusted and when it stopped.
+
+### How do clients know a policy file is current and authentic?
+
+Policy files are signed — typically by a threshold of policy signers — and carry monotonic version numbers or timestamps. Clients verify the signatures, refuse versions older than the newest they have seen, and enforce a freshness bound on how old a cached policy may be before verification must warn or fail. Together these prevent both forged policies and rollback to a policy that still trusts a retired key.
+
+### Does rotation break verification of old checkpoints?
+
+Not if validity intervals are implemented correctly. A cosignature made while its key was trusted remains valid evidence for historical verification, judged by the cosignature's signed timestamp against the key's not-before and not-after bounds. Current checkpoints, by contrast, should only count cosignatures from currently trusted keys, because freshness is part of what a current verification asserts.
+
+## Conclusion
+
+Witness key rotation policies exist because trust must survive change: staff turnover, hardware failure, suspected compromise, and eventually new cryptography. The policies that work share a recognizable shape — identity separated from key, announcements authenticated and logged, overlap windows that let clients migrate gradually, validity intervals that keep history verifiable, quorums counted by identity with headroom to spare, emergencies rehearsed rather than improvised, and clients that keep their policy fresh and refuse rollback. None of this is glamorous, and that is the point. In transparency systems, the mathematics guarantees that history cannot be rewritten undetected; rotation policy guarantees that the humans and machines holding the keys can change without rewriting the trust. Build the policy before you need it, drill it while things are quiet, and changing keys becomes what it should be: routine maintenance on the machinery of public trust.
+
+*Written by Ayman AL Aziz for MeridianParagon.*
+
+## Free tools from MeridianParagon
+
+- [Password Generator](https://meridianparagon.com/password-generator) — create strong, unique passwords for every account and key ceremony.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA digests to fingerprint files and checkpoints.
+- [UUID Generator](https://meridianparagon.com/uuid-generator) — mint stable identifiers for witnesses, policies, and records.
+- [URL Parser](https://meridianparagon.com/url-parser) — break down URLs to audit endpoints and policy locations.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test patterns for parsing logs, keys, and policy files.

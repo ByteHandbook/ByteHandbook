@@ -1,0 +1,185 @@
+import { Callout } from '@/components/Callout';
+
+## Two error systems, one bridge
+
+Every Apple platform program lives with two error-handling traditions at once. Swift has a native system built on the `Error` protocol: any type — most often an enum with associated values — can conform, functions declare `throws`, and callers handle failures with `do`/`catch`, pattern matching on richly typed cases. Objective-C and the Foundation frameworks that grew up with it have an older system built on `NSError`: a class carrying a domain string, an integer code, and a `userInfo` dictionary, traditionally delivered through an out-parameter pointer alongside a `BOOL` or `nil` return value. Neither system is going away. Swift code calls Foundation APIs constantly, Objective-C code still calls Swift frameworks, and errors cross the boundary in both directions thousands of times in a typical app session. Error bridging is the machinery that makes those crossings work: the set of runtime conversions, compiler transformations, and conventions that turn a Swift `Error` into an `NSError` and back again, ideally without losing the information that matters.
+
+This article explains how Swift error bridging works in depth. We will look at why the two systems differ so fundamentally, what actually happens at runtime when a Swift error is bridged to `NSError`, how the compiler rewrites throwing Swift methods for Objective-C callers and error-returning Objective-C methods for Swift callers, and which customization points — `CustomNSError`, `LocalizedError`, `RecoverableError`, and friends — let you control the bridged representation. We will examine what survives the crossing and what does not: associated values, identity, equality, underlying errors, and localized descriptions. We will also cover the practical consequences for API design, logging, testing, and debugging, including the classic traps — errors that arrive as opaque `_BridgedStoredNSError` instances, domains nobody recognizes, and user-facing messages that degrade into "The operation couldn't be completed." The goal is a mental model precise enough to predict, for any error you throw, exactly what an Objective-C caller, a Foundation framework, or a crash log will see.
+
+![A glowing orange swift bird made of code fragments flying across a luminous bridge over a digital canyon, carrying error envelopes that transform shape mid-crossing toward a classic stone software castle](/images/how-swift-error-bridging-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Swift error bridging is the runtime and compiler machinery that converts between Swift's typed `Error` values and Foundation's `NSError` objects — automatically in both directions — so that a thrown Swift enum case can travel through Objective-C APIs as a domain, a code, and a userInfo dictionary, and an `NSError` produced by a framework can be caught in Swift with `do`/`catch`, with customization protocols letting you control exactly what the bridged form contains.
+</Callout>
+
+## Why two systems exist
+
+To understand bridging, start with why the systems differ. `NSError` was designed for a dynamically typed language with no exceptions in normal use. Objective-C methods signal failure by returning `NO` or `nil` and, if the caller passed a non-null `NSError **` out-parameter, filling it with an error object. The error itself is deliberately loosely structured: a domain string namespaces the error space (conventionally reverse-DNS, like `NSURLErrorDomain` or `com.example.myapp`), an integer code identifies the specific failure within that domain, and `userInfo` carries everything else — localized descriptions, underlying errors, file paths, recovery suggestions — as untyped key-value pairs. This design is flexible and language-agnostic, which is why it survived for decades, but it pushes a lot of knowledge into documentation: the compiler cannot tell you which codes a domain defines or what types hide in `userInfo`.
+
+Swift's designers wanted something more structured. The `Error` protocol is intentionally minimal — it has no required methods at all — because the type system itself carries the structure. An enum like `enum DownloadError: Error { case offline; case httpStatus(Int); case corrupted(underlying: Error) }` documents its own failure modes, carries strongly typed payloads, and lets `catch` clauses pattern-match exhaustively. Throwing is built into the language: `throws` is part of a function's type, `try` marks call sites, and the compiler enforces that errors are handled or propagated. Where `NSError` is a runtime convention, Swift errors are a compile-time discipline.
+
+The tension is obvious. Swift's model is better for Swift code, but the entire Apple platform — Foundation, UIKit, AppKit, Core Data, networking, file management — speaks `NSError` underneath, and mixed-language codebases are the norm rather than the exception. Rewriting every framework was never an option, and forcing Swift programmers to handle `NSError **` out-parameters would have thrown away the new language's advantages. Bridging is the compromise: each side keeps its native model, and the boundary translates. The interesting questions are all about fidelity — how much of a Swift error's structure survives translation into domain-plus-code-plus-dictionary, and how much of an `NSError`'s dictionary survives translation back into a typed Swift value.
+
+## What bridging actually does
+
+Bridging happens at three distinct layers, and keeping them separate clears up most confusion.
+
+The first layer is **value conversion**: turning a Swift `Error` existential into an `NSError` object, and vice versa. This is what happens when you write `error as NSError`, when you pass a Swift error to an API expecting `NSError`, or when Foundation hands you an error that you catch in Swift. The second layer is **method signature transformation**: the compiler rewriting `throws` methods so Objective-C can call them, and rewriting `NSError **` methods so Swift sees them as `throws`. The third layer is **semantic convention**: the shared understanding of domains, codes, and `userInfo` keys that makes a bridged error meaningful rather than merely well-formed — `NSLocalizedDescriptionKey`, `NSUnderlyingErrorKey`, `NSLocalizedRecoverySuggestionErrorKey`, and the rest.
+
+A useful way to think about it: the compiler handles the plumbing, the runtime handles the packaging, and conventions handle the meaning. Bugs and surprises usually come from assuming one layer does another layer's job — expecting the compiler to preserve your associated values (it cannot; that is packaging), or expecting the runtime to invent a good localized description (it will not; that is convention, and it is your responsibility).
+
+It is also worth distinguishing bridging from mere casting. When you write `someError as NSError`, Swift does not reinterpret memory; it calls into the runtime to produce an `NSError` representation, allocating an object if one does not already exist. When you write `nsError as Error`, no conversion is needed at all in the common case, because `NSError` itself conforms to `Error` — the object simply travels as a Swift error value wrapping the same instance. This asymmetry — Swift-to-`NSError` constructs, `NSError`-to-Swift wraps — explains many observed behaviors, including why identity is preserved in one direction and not obviously in the other.
+
+## From Swift Error to NSError
+
+When a Swift error value needs to become an `NSError`, the runtime function commonly known as `_swift_stdlib_bridgeErrorToNSError` takes over. What it produces depends on what your error type offers.
+
+The simplest case is when the Swift error already wraps an `NSError` — for example, an error you caught from a Foundation API and are now passing back across the boundary. In that case the runtime unwraps and returns the original object. Identity is preserved, the domain and code are untouched, and `userInfo` is exactly what the framework set. This round-trip fidelity is essential: without it, errors would accumulate layers of wrapping every time they crossed the boundary, and code checking `error.domain == NSURLErrorDomain` would break after a single Swift detour.
+
+The next case is an error type that conforms to `CustomNSError`. This protocol, from Foundation, lets a Swift error declare its own `errorDomain`, `errorCode`, and `errorUserInfo`. When bridging, the runtime constructs a genuine `NSError` subclass instance — internally a stored-error type — populated with exactly those values. This is the high-fidelity path for errors you design yourself, and we will return to it in detail below.
+
+The default case, when your type conforms to neither, is where surprises live. The runtime synthesizes a domain from your type's fully qualified name — something like `MyApp.DownloadError` — and derives a code from the value. For a simple enum without associated values, the code is typically the case's ordinal position, so the third case becomes code 2. For errors with associated values or class and struct errors, the runtime stores the original Swift value inside a private `NSError` subclass (you will see it in the debugger as `_BridgedStoredNSError`) so that bridging back can recover it. The synthesized `userInfo` is minimal. Notably, unless your type provides a localized description through `LocalizedError`, the bridged error's `localizedDescription` falls back to the generic template: "The operation couldn't be completed. (MyApp.DownloadError error 2.)" That sentence, familiar to every Apple platform developer, is the sound of default bridging with no customization.
+
+<Callout title="The generic message is a bridging symptom" tone="amber">
+If users or logs show "The operation couldn't be completed. (SomeDomain error N.)", a Swift error crossed into `NSError` territory without providing a localized description. The fix is almost never at the display site; it is on the error type itself — conform to `LocalizedError` and provide `errorDescription`, or conform to `CustomNSError` and put `NSLocalizedDescriptionKey` in `errorUserInfo`. Every error type that might reach UI, logs, or another framework should make this decision deliberately.
+</Callout>
+
+There is one more subtlety: bridging is lazy and cached in some paths. The runtime may attach the produced `NSError` to the error value's storage so repeated bridging returns the same object, which matters for code that compares errors by identity. But you should not rely on identity across separate bridging operations as a design principle; equality of errors is better expressed through domain and code, or through your own typed comparisons on the Swift side before bridging ever happens.
+
+## From NSError to Swift Error
+
+The reverse direction is simpler mechanically and trickier semantically. Because `NSError` conforms to `Error`, any `NSError` can be thrown, caught, and stored as a Swift error without conversion. When a Foundation API fails and Swift imports it as throwing, the `NSError` the framework produced is what lands in your `catch` block, wrapped in the `Error` existential. Pattern matching on it directly is limited — you typically cast: `catch let error as NSError where error.domain == NSURLErrorDomain` — or use the typed wrapper structs Foundation provides for its major domains.
+
+Those wrappers deserve attention because they are bridging done well. `URLError`, `CocoaError`, `POSIXError`, and similar types are Swift structs that wrap an `NSError` and expose its code as a typed enum, with properties that pull known `userInfo` entries out into typed accessors. `URLError.Code.notConnectedToInternet` is really `NSURLErrorDomain` code -1009 wearing a Swift interface. When you catch a `URLError`, you are holding the original `NSError` inside a typed shell; bridging it back returns the same object. This is the pattern to imitate for your own domains if other Swift code needs to interpret your errors precisely: a struct wrapping `NSError`, a `Code` enum, and computed properties for the `userInfo` payloads you define.
+
+What does not happen automatically is interpretation. Swift will not turn an arbitrary `NSError` into your custom enum just because the domain matches. If Objective-C code or a framework produces errors in your domain, and you want them as typed Swift cases, you write that conversion yourself — typically an initializer that switches on `error.code` and extracts associated values from `userInfo`. Bridging gives you transport; interpretation remains your code. Keeping that distinction in mind prevents a common design error: assuming that because errors cross the boundary, their meaning crosses too.
+
+## How the compiler rewrites methods
+
+Value conversion is only half the story. The other half is how method signatures transform at the language boundary, because most errors cross inside method calls rather than explicit casts.
+
+When Swift imports an Objective-C method, it applies a well-known rule: if the method's last parameter is an `NSError **` (more precisely, `NSError * _Nullable * _Nullable`) and the return type is `BOOL`, an object pointer, or another type with an obvious failure value, Swift imports the method as `throws`, removes the error parameter, and makes the return type non-optional where appropriate. The classic example is `NSData`'s `writeToFile:options:error:` becoming `write(to:options:) throws` in Swift. At the call site, the compiler generates the out-parameter, checks the return value, and if the method reported failure, throws the `NSError` it filled in. If the Objective-C method fails but leaves the error pointer untouched — a real bug pattern in older code — Swift synthesizes a generic error so that `catch` still receives something. Conversely, Objective-C methods that take `NSError **` but do not follow the pattern (for example, returning `void`, or taking the error parameter in a non-final position) are imported literally, and Swift callers must pass an `NSError?` pointer themselves. Knowing the pattern explains why some APIs feel native in Swift and others feel like transliterated Objective-C.
+
+In the other direction, when you mark a Swift method `@objc` and it `throws`, the compiler generates an Objective-C-visible thunk with a `BOOL` return (or an optional object return) and a trailing `NSError **` parameter. Inside, the thunk calls your Swift implementation; if it throws, the thunk bridges the error to `NSError`, writes it through the out-parameter if the caller provided one, and returns the failure value. Two constraints follow. First, only errors that bridge meaningfully are useful to Objective-C callers, which is another argument for `CustomNSError` on public error types. Second, the thunk can only exist for methods whose other parameters and return types are representable in Objective-C, so a `throws` method taking a Swift-only struct cannot be exposed this way at all — the error bridging is fine, but the rest of the signature is not.
+
+Asynchronous code adds a wrinkle. Completion-handler APIs in Objective-C often deliver `(result, error)` pairs, and Swift's concurrency importer turns suitable ones into `async throws` functions, throwing the bridged error when the handler receives one. The error value itself is the same `NSError` either way; only the delivery mechanism changes. Similarly, when Swift code bridges an `async throws` function back to Objective-C through generated interfaces, thrown errors become `NSError` values delivered to completion handlers. In all cases the rule is constant: the moment an error must be visible to Objective-C or to a framework expecting `NSError`, bridging packages it; the moment Swift catches it, it travels as an `Error` existential that may or may not still wrap the original object.
+
+## CustomNSError: controlling the bridged form
+
+`CustomNSError` is the protocol that turns bridging from something that happens to you into something you design. It has three requirements: a static `errorDomain` string, an instance `errorCode` integer, and an instance `errorUserInfo` dictionary. When your error conforms, the bridged `NSError` carries exactly those values, which means Objective-C callers, frameworks, logs, and analytics all see a stable, documented representation instead of a synthesized type name and ordinal.
+
+Designing a good `CustomNSError` conformance means treating the domain and codes as public API. The domain should be a reverse-DNS string you own, such as `com.meridianparagon.downloads`, and it should never change once shipped, because other code — including your own future code reading old logs or persisted errors — may match on it. Codes should be assigned explicitly and stably, not derived from case order, so that inserting a new enum case in the middle does not silently renumber existing errors. The `userInfo` dictionary is where associated values go: if your case is `httpStatus(Int)`, put the status code in `userInfo` under a documented key; if it wraps an underlying error, put that error — bridged — under `NSUnderlyingErrorKey` so that standard tooling can walk the chain.
+
+A typical implementation looks like this in spirit: the enum declares its cases; `errorDomain` returns the constant string; `errorCode` switches over `self` returning fixed integers; `errorUserInfo` builds a dictionary per case, including `NSLocalizedDescriptionKey` with a human-readable message and any payload keys. Notice that providing the localized description inside `errorUserInfo` and conforming to `LocalizedError` are complementary: `LocalizedError` governs what Swift-side code sees through `error.localizedDescription` when the value is still a Swift error, while `userInfo` governs the bridged object. In practice, implementing both, driven by the same underlying strings, keeps the two worlds consistent.
+
+One caution: `errorUserInfo` values must be Objective-C-representable objects — strings, numbers, arrays, dictionaries, `NSError` itself. Arbitrary Swift structs cannot ride in `userInfo`; they must be decomposed into plist-like values or encoded. This constraint is the packaging layer asserting itself, and it is healthy: it forces you to decide what the portable, loggable, cross-language representation of your error actually is.
+
+<Callout title="Treat domains and codes as published API" tone="blue">
+Once an error domain and its codes ship, they are a contract. Logs, analytics pipelines, support scripts, and other teams' code will match on them. Assign codes explicitly, never renumber, deprecate rather than reuse, and document the `userInfo` keys you emit. Renaming a Swift enum case is a refactor; changing its bridged code is a breaking change.
+</Callout>
+
+## LocalizedError and the human-facing side
+
+Bridging is not only about machines. The `userInfo` dictionary carries the human-facing payload: `NSLocalizedDescriptionKey` for the main message, `NSLocalizedFailureReasonErrorKey` for why it happened, `NSLocalizedRecoverySuggestionErrorKey` for what to do next, and `NSLocalizedRecoveryOptionsErrorKey` plus the `RecoverableError` protocol for actionable choices. On the Swift side, `LocalizedError` exposes `errorDescription`, `failureReason`, `recoverySuggestion`, and `helpAnchor`; when a `LocalizedError` bridges to `NSError`, Foundation assembles these into the corresponding `userInfo` entries, and `localizedDescription` on either side returns your text instead of the generic template.
+
+The practical rule is simple: any error that can reach a user interface, an alert, a log that humans read, or a support report must provide a real description. Errors that are purely internal control flow — caught and converted before anyone sees them — can skip it, but be honest about which category each error is in. The generic "operation couldn't be completed" message in a shipped app almost always traces back to an internal error that escaped its intended boundary without a description, and bridging faithfully carried the emptiness across.
+
+Localization deserves a specific mention. The strings you place in `errorDescription` or `NSLocalizedDescriptionKey` should already be localized at the point of creation, using your app's normal localization machinery, because the bridged `NSError` carries finished strings, not keys. Framework errors handle this internally; your errors are your responsibility. If the same error might be displayed in different contexts with different wording, that is a sign the error type should carry structured data and let the presentation layer compose the message — bridging then transports the data, and each side formats appropriately.
+
+## What survives the crossing, and what does not
+
+It is worth cataloguing fidelity explicitly, because most bridging bugs are fidelity assumptions.
+
+**Domain and code** survive perfectly when you use `CustomNSError`, and survive in synthesized form otherwise. They are the most reliable cross-boundary identity an error has, which is why matching on domain-plus-code is the standard technique in Objective-C and in log analysis.
+
+**Associated values** survive only if you put them in `userInfo`. The runtime does store the original Swift value inside the bridged object for default bridging, so bridging back to Swift within the same process can recover the full enum — but that stored value is opaque to Objective-C, invisible in logs, and gone if the error is serialized, persisted, or sent across a process boundary. If a payload matters outside Swift, it must be in `userInfo` under a documented key.
+
+**Underlying errors** survive if you chain them with `NSUnderlyingErrorKey`. Foundation tooling, including the debugger and `os_log` error formatting, knows how to walk this chain. If you instead flatten an underlying error into a string, or drop it, debugging becomes archaeology. Chaining is cheap; always chain.
+
+**Identity** survives in the `NSError`-to-Swift-to-`NSError` round trip, because the original object is unwrapped. It does not reliably survive Swift-to-`NSError`-to-Swift unless the stored-value path applies, and even then you recover an equal value, not necessarily the identical object. Design comparisons around values, domains, and codes, not pointer identity.
+
+**Type information** survives only partially. On the Swift side, `catch let error as DownloadError` works when the thrown value really is that enum. Once an error has been bridged to `NSError` and handed back — through a framework, a completion handler, or Objective-C code — the cast to your enum will generally fail, because what returns is an `NSError` (possibly a stored-error subclass), not your type. Code that assumes the cast always succeeds is a classic source of "impossible" branches being taken in production. The defensive pattern is to catch broadly, then interpret: check domain and code, or convert through your own initializer.
+
+**Equality** follows from the above. `NSError` equality is domain, code, and `userInfo` equality. Two bridged copies of the same Swift error are equal if their packaged forms match. Swift enum equality, if you derive `Equatable`, compares cases and payloads. These usually agree, but `userInfo` containing non-equatable or identity-sensitive values can make bridged copies unequal even when the Swift values match — another reason to keep `userInfo` to simple, comparable values.
+
+| Aspect | Swift Error side | Bridged NSError side | Survives crossing? |
+| --- | --- | --- | --- |
+| Identity of failure kind | Enum case | Domain + code | Yes, if codes are stable |
+| Payload data | Associated values | userInfo entries | Only if you place them there |
+| Human message | LocalizedError text | NSLocalizedDescriptionKey | Only if provided |
+| Cause chain | Wrapped error case | NSUnderlyingErrorKey | Only if chained |
+| Type for pattern matching | Your enum type | NSError (or stored subclass) | No, interpret by domain/code |
+| Object identity | Value semantics | NSObject identity | Round trip from NSError only |
+| Serialization | Your Codable conformance | Domain/code/userInfo plist values | Only the packaged form |
+
+## Typed throws and the modern boundary
+
+Swift 6 introduced typed throws — `throws(DownloadError)` — which lets a function declare the exact error type it throws, restoring compile-time exhaustiveness for callers. Typed throws interacts with bridging in an instructive way: the moment a typed-throws function is exposed to Objective-C or its error enters an `NSError`-expecting API, the type precision is necessarily surrendered, because `NSError` has no place to record "this came from `DownloadError` specifically" beyond the domain string. Typed throws is therefore a within-Swift discipline. It makes Swift call sites safer and documentation clearer, but it does not change the bridged representation, and public APIs that cross the boundary should still design their `CustomNSError` conformance as carefully as before.
+
+The same applies to `Result<Success, Failure>` where `Failure` is a concrete error type. Inside Swift, `Result` preserves full type information. Bridging a `Result` failure into an Objective-C completion handler converts the failure to `NSError` and loses the static type. None of this is a flaw; it is the boundary doing what boundaries do. The design lesson is to place the boundary consciously: keep typed errors inside your Swift modules, convert deliberately at the edges, and make the conversion lossless enough — domain, code, payload, description, underlying chain — that nothing important is stranded on the wrong side.
+
+## Bridging in practice: patterns that work
+
+A few patterns recur in well-built mixed-language codebases, and they are worth adopting wholesale.
+
+**One error enum per module, with full conformances.** Each module defines its error type, conforms to `CustomNSError` and `LocalizedError`, assigns stable codes, chains underlying errors, and documents its `userInfo` keys. Callers in Swift pattern-match; callers in Objective-C match domain and code; logs show real messages. The conformance code is boilerplate, but it is boilerplate that pays for itself the first time an error crosses a boundary you did not anticipate — and errors always cross boundaries you did not anticipate.
+
+**Convert at the edge, not everywhere.** Inside a Swift module, throw and catch typed errors freely. At the module's public boundary — especially where Objective-C, frameworks, or persistence are involved — ensure the bridged form is complete. This concentrates the packaging decisions in one place instead of scattering `as NSError` casts through the codebase, each with its own assumptions.
+
+**Wrap framework errors, do not rethrow them naked.** When a Foundation call fails inside your module, catching its `NSError` and throwing your own case with the framework error chained as underlying gives callers a stable vocabulary — your domain, your codes — while preserving the original for debugging. Rethrowing naked `NSError`s leaks framework domains into your API contract, and every caller ends up matching on `NSURLErrorDomain` internals you never promised to keep stable.
+
+**Log the bridged form.** Whatever you log, log domain, code, and description at minimum, and the underlying chain when present. Logging only `localizedDescription` loses the machine-readable identity; logging only the Swift case name loses everything once the error came from a framework. The bridged representation is the common denominator that exists for every error, which is exactly why it makes a good log format.
+
+**Test the crossing.** Unit tests should assert the bridged domain, code, and key `userInfo` entries for each public error case, and should verify that errors you receive from Objective-C or frameworks are interpreted correctly by domain and code. These tests feel pedantic until the day a refactor renumbers your cases and silently breaks an analytics dashboard or a partner integration. Bridging contracts deserve the same regression protection as any other public API.
+
+## Debugging bridged errors
+
+When an error looks wrong — opaque type, missing payload, generic message — a short diagnostic routine usually finds the cause. Print the error as `NSError` and inspect domain, code, and the full `userInfo` dictionary; this shows exactly what the other side of the boundary sees. Check whether the type is a stored-error subclass, which tells you default bridging packaged a Swift value without customization. Walk the underlying chain to see whether causes were chained or dropped. If a cast to your enum is failing, ask where the error has been: if it passed through Objective-C, a framework, a completion handler, or serialization, expect `NSError` and interpret by domain and code instead. If the message is generic, look for the missing `LocalizedError` conformance or `NSLocalizedDescriptionKey`. And if codes look shifted by one or renumbered, suspect synthesized ordinal codes after a case insertion — the argument for explicit codes made earlier.
+
+The debugger helps here: `po error as NSError` in LLDB shows the bridged form, and Foundation's error formatting in the console and in `os_log` will render domain, code, and description together when you log the error object itself rather than a string you composed. Let the platform format errors; it knows the conventions and will include the chain.
+
+<Callout title="A practical rule of thumb" tone="green">
+Design every public error type as if it will be read by three audiences: Swift callers pattern-matching cases, Objective-C and framework code matching domain and code, and a human reading a log at 2 a.m. If the type serves all three — typed cases, stable `CustomNSError` packaging, real localized descriptions, chained underlying errors — bridging becomes invisible, which is the highest compliment boundary machinery can earn.
+</Callout>
+
+## Frequently asked questions
+
+### What happens when I cast a Swift error to NSError with `as NSError`?
+
+The runtime produces an `NSError` representation of the value. If the Swift error wraps an existing `NSError`, you get that original object back. If your type conforms to `CustomNSError`, you get an `NSError` with your declared domain, code, and `userInfo`. Otherwise, the runtime synthesizes a domain from your type name, derives a code (often the enum case ordinal), and stores the original Swift value inside a private subclass so it can be recovered if bridged back within the process. It is a real conversion that allocates an object, not a reinterpretation of memory.
+
+### Why does my error show "The operation couldn't be completed"?
+
+Because the bridged `NSError` has no localized description, so Foundation falls back to its generic template built from the domain and code. This happens when a Swift error type provides neither `LocalizedError.errorDescription` nor `NSLocalizedDescriptionKey` in its `CustomNSError` userInfo. Add a real, localized description to the error type itself; fixing it at the display site leaves logs and other consumers still staring at the generic message.
+
+### Do associated values survive bridging to NSError?
+
+Only if you put them in `userInfo`. Default bridging stores the original Swift value inside the bridged object, so bridging back to Swift in the same process can recover the full enum with its payloads — but that stored value is invisible to Objective-C, absent from logs, and lost across serialization or process boundaries. For any payload that matters outside Swift, conform to `CustomNSError` and place the values in `errorUserInfo` under documented keys, using Objective-C-representable types like strings, numbers, and nested errors.
+
+### Why does `catch let error as MyError` sometimes fail for errors I threw as MyError?
+
+Because the error traveled through territory that only carries `NSError` — an Objective-C method, a framework callback, a completion handler, or storage — and what came back is an `NSError`, not your enum. Pattern matching on the concrete type only works when the value stayed within Swift the whole way. The robust approach is to catch broadly and interpret by domain and code, or provide an initializer that converts an `NSError` in your domain back into your typed cases.
+
+### How do throwing Swift methods appear to Objective-C callers?
+
+When a Swift method is exposed with `@objc` and declared `throws`, the compiler generates an Objective-C thunk that returns `BOOL` (or an optional object) and takes a trailing `NSError **` out-parameter. If your implementation throws, the thunk bridges the error to `NSError`, writes it through the out-parameter when provided, and returns the failure value. This only works when the rest of the signature is Objective-C-representable, and it is a strong reason for public error types to conform to `CustomNSError`, so Objective-C callers receive a meaningful domain and code.
+
+### Does typed throws change how errors bridge?
+
+No. Typed throws, `throws(MyError)`, is a compile-time discipline within Swift that lets callers handle errors exhaustively. The moment the error crosses into `NSError` territory — an Objective-C caller, a framework API, a log — it is packaged as domain, code, and `userInfo` exactly as before, because `NSError` has no field for the static Swift type. Use typed throws to make Swift call sites safer, and still design the bridged representation deliberately for everything beyond the boundary.
+
+## Conclusion
+
+Swift error bridging is the quiet machinery that lets two error-handling philosophies share one platform. Swift's typed, pattern-matchable `Error` values and Foundation's domain-code-dictionary `NSError` objects each serve their native callers well, and the bridge — compiler signature rewriting, runtime packaging, and shared `userInfo` conventions — moves failures between them automatically. The automation is good enough to be invisible in simple cases and subtle enough to punish assumptions in complex ones: associated values that never made it into `userInfo`, casts that fail after a trip through Objective-C, generic messages where a description should be, codes that shifted when a case was inserted.
+
+The craft is in designing for the crossing rather than discovering it. Give public error types stable domains and explicit codes through `CustomNSError`, real localized descriptions through `LocalizedError`, payloads in documented `userInfo` keys, and underlying errors chained with `NSUnderlyingErrorKey`. Keep typed errors inside Swift modules, convert deliberately at boundaries, interpret returning errors by domain and code, log the bridged form, and test the contract. Do that, and bridging fades into the background where it belongs — your Swift callers get their enums, your Objective-C callers get their domains and codes, your users get sentences instead of templates, and your future self, reading a log long after the fact, gets the whole story. By Ayman AL Aziz, writing for MeridianParagon readers building Apple platform software.
+
+## Free tools from MeridianParagon
+
+Working on Swift and mixed-language codebases means constantly formatting, testing, and checking code and data. MeridianParagon offers free browser-based tools that fit naturally into that workflow:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code for readability.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model code.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — build and verify regular expressions against sample text.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — clean up and indent SQL queries.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes for strings and data.

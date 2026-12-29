@@ -1,0 +1,382 @@
+import { Callout } from '@/components/Callout';
+
+## Two languages, two ideas of failure
+
+Every Go programmer learns the same reflex early: a function that can fail returns an `error`, and the caller checks it. The error is an ordinary value. It can be wrapped with context, compared against sentinel values with `errors.Is`, unwrapped to recover a typed cause with `errors.As`, logged, retried, or returned up the stack. Failure in Go is explicit, typed, and composable, and the language gives you no other channel: there are no exceptions to catch, and a panic is reserved for bugs, not for routine problems like a missing file or a refused connection.
+
+C, the language on the other side of a cgo call, has almost the opposite philosophy. A C function signals failure through whatever convention its author chose decades ago. One function returns -1 and sets the thread-local variable `errno`. Another returns a null pointer. A third returns a nonzero error code directly and never touches `errno` at all. A fourth returns a perfectly good value and expects you to notice that `errno` changed. Some libraries keep a human-readable message in a global buffer that the next call overwrites. A few report errors through callbacks, output parameters, or, in C++ libraries exposed through a C interface, exceptions that must never be allowed to unwind into Go frames. None of these mechanisms produce a Go `error` value on their own. Somebody has to translate, and that somebody is you.
+
+![Illustration of a glowing bridge between a Go code world and an older C machine room, with a red error signal traveling back across the bridge through a checkpoint gate](/images/how-go-cgo-error-handling-works.jpg)
+
+This article explains how error handling works when Go calls C through cgo, and how to build wrappers that turn C's scattered conventions into clean, idiomatic Go errors. We will look at the two-value return form cgo generates for `errno`, why `errno` is only meaningful under strict conditions, how to translate return codes and library-specific error strings, what happens when C calls back into Go and something fails there, and why panics, `longjmp`, and C++ exceptions must never cross the boundary. We will also cover the unglamorous parts that cause real production bugs: memory ownership on error paths, interrupted system calls, blocking calls that ignore context cancellation, and testing strategies for failure modes that only exist on the C side. The goal is a wrapper layer where Go callers see ordinary errors and never have to know that C was involved at all.
+
+## A short tour of the boundary itself
+
+Before errors, it helps to be precise about what a cgo call is. When a Go source file contains `import "C"`, the comment block immediately above that import, called the preamble, is treated as C code. It can include headers, declare functions, and even define small static helper functions. The `C` pseudo-package then exposes the declared C functions and types to Go: `C.size_t`, `C.char`, `C.malloc`, and so on. A call such as `C.strlen(s)` is not a normal Go function call. The generated glue code switches the goroutine into a state where it may block in foreign code, adjusts the stack, follows the platform C calling convention, invokes the C function on an operating system thread, and then returns control to the Go runtime.
+
+Three consequences of that machinery matter for error handling. First, the call runs on a real OS thread, and anything thread-local in C, above all `errno`, belongs to that thread at that moment. Second, the Go scheduler treats the call roughly like a blocking system call: the thread is occupied until C returns, however long that takes, and no Go-level timeout or context cancellation can interrupt it from the outside. Third, the two runtimes have separate ideas about memory and control flow. The Go garbage collector does not scan C heap allocations, C code does not know about goroutines, and neither side can safely unwind the other's stack frames. Every error-handling rule in this article is, underneath, a consequence of one of those three facts.
+
+<Callout title='The one-sentence version' tone="green">
+cgo gives you exactly one piece of automatic error plumbing, capturing `errno` into a Go `error` immediately after the call, and everything else, return codes, error strings, callbacks, cleanup, and cancellation, is a translation problem your wrapper code must solve deliberately.
+</Callout>
+
+## The errno two-value form
+
+The single most useful feature cgo provides for error handling is easy to miss because it does not look like anything in the C declaration. When you call a C function through cgo, you may receive two results instead of one: the function's return value, and a Go `error` built from the value of `errno` captured immediately after the C function returned. If the C function returns `void`, the call yields just the error. The capture happens inside the generated glue, on the same thread, before any other C code can disturb `errno`, which is exactly the discipline C programmers are supposed to apply by hand and frequently forget.
+
+```go
+package main
+
+/*
+#include <unistd.h>
+#include <errno.h>
+*/
+import "C"
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+func writeAll(fd int, data []byte) error {
+	for len(data) > 0 {
+		n, err := C.write(C.int(fd), unsafe.Pointer(&data[0]), C.size_t(len(data)))
+		if n > 0 {
+			data = data[n:]
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("write to fd %d: %w", fd, err)
+		}
+		return fmt.Errorf("write to fd %d: wrote zero bytes", fd)
+	}
+	return nil
+}
+```
+
+Here `err` is a `syscall.Errno` value when `errno` was nonzero, and `nil` when it was zero. Because `syscall.Errno` implements the `error` interface, it prints as a readable message such as "resource temporarily unavailable", it can be wrapped with `%w`, and callers can test it with `errors.Is` against the familiar constants from the `syscall` or `os` packages, for example `errors.Is(err, syscall.EAGAIN)`. That is a remarkably smooth landing for a mechanism invented in the 1970s, and for the large family of POSIX functions that follow the "return -1 and set `errno`" convention, the two-value form is nearly all the plumbing you need.
+
+Nearly, but not quite, because of a subtlety that bites almost everyone once: the error result reflects `errno`, not success or failure. If the C function fails but does not set `errno`, or sets it to zero, the error result is `nil` even though the call failed. If the C function succeeds but leaves a stale nonzero `errno` behind from some earlier internal operation, the error result is non-nil even though the call succeeded. The C standard is explicit that successful library calls are not required to clear `errno`, and many do not. The correct pattern is therefore always the same: check the return value first, according to the function's documented failure indication, and only consult the error result when the return value says the call failed.
+
+```go
+// Wrong: trusts errno alone.
+_, err := C.some_function()
+if err != nil {
+	return err // may fire on success, may miss real failure
+}
+
+// Right: the return value decides, errno explains.
+rc, err := C.some_function()
+if rc == -1 {
+	if err != nil {
+		return fmt.Errorf("some_function: %w", err)
+	}
+	return fmt.Errorf("some_function: failed without setting errno")
+}
+```
+
+<Callout title='errno explains, it does not decide' tone="amber">
+Treat the cgo error result as an explanation that is only valid after the return value has told you the call failed. Checking `err != nil` by itself is a bug: it produces false alarms from stale `errno` values on success and silent misses when a failing function never sets `errno` at all.
+</Callout>
+
+## The many dialects of C failure
+
+POSIX `errno` is only one dialect. Real C libraries speak several, and a robust wrapper starts by identifying which dialect each function uses. The common ones are worth cataloguing, because each demands a slightly different translation.
+
+The first dialect is the classic: return -1, or a null pointer, and set `errno`. Most system calls and much of the C standard library work this way, from `open` and `read` to `malloc` returning `NULL` with `errno` set to `ENOMEM`. For these, the two-value form plus a return-value check is the complete recipe.
+
+The second dialect returns the error code directly and does not set `errno`. The entire POSIX threads API works this way: `pthread_mutex_lock` returns zero on success or an error number such as `EDEADLK` on failure, and reading `errno` afterward tells you nothing. Many modern libraries copied this style because it is thread-safe by construction and composes better. The translation is to convert a nonzero return into `syscall.Errno(rc)` yourself, so callers still get a standard, comparable error value.
+
+The third dialect is the library-specific status code: an enum or integer whose meanings are defined by the library, not by POSIX. SQLite returns result codes such as `SQLITE_BUSY` and `SQLITE_CONSTRAINT`, OpenSSL has its own error queue, and `getaddrinfo` returns `EAI_*` codes that are explicitly not `errno` values and must be rendered with `gai_strerror`, not `strerror`. Feeding these codes into `syscall.Errno` produces confidently wrong messages, which is worse than no message. These need a dedicated error type that preserves the raw code and renders it with the library's own string function.
+
+The fourth dialect reports through output parameters or global state. A function returns a boolean, and the details live in a struct you passed in, or in a "last error" function you must call immediately, such as `dlerror` after a failed `dlsym`, or `sqlite3_errmsg` on a database handle. The trap here is lifetime: the message buffer usually belongs to the library and is overwritten by the next call on that handle, so the wrapper must copy the string into Go memory before doing anything else.
+
+The fifth dialect, thankfully rarer, is failure with no channel at all: a function that returns a value that might be wrong, sets a flag somewhere, or simply aborts the process on error. Wrapping these safely sometimes means writing a small C shim in the preamble that converts the library's behavior into a convention Go can consume, for example by checking the flag and returning a code. Writing shims is a normal, respectable part of cgo work, not a defeat.
+
+| C convention | Example | How failure is detected | Go translation |
+| --- | --- | --- | --- |
+| Return -1 or NULL, set errno | `read`, `malloc`, `fopen` | Check return value | Two-value form, wrap the `syscall.Errno` |
+| Return error number directly | `pthread_mutex_lock` | Nonzero return | `syscall.Errno(rc)` built by hand |
+| Library status code | `sqlite3_step`, `getaddrinfo` | Code not equal to success | Custom error type holding the raw code |
+| Boolean plus last-error query | `dlsym` with `dlerror` | Null result | Copy message string immediately |
+| Output parameter | `strtol` end pointer, COM-style APIs | Inspect the out value | Convert to typed error or sentinel |
+| No channel, may abort | Some embedded and legacy libraries | Cannot detect reliably | C shim, subprocess isolation, or avoid |
+
+## Designing the Go side of the wrapper
+
+The wrapper's job is to make the C dialect invisible. A caller in pure Go should receive errors that behave like errors from the standard library: wrapped with context, comparable with `errors.Is` where that makes sense, and carrying structured detail where a program might reasonably react differently to different failures. Three design decisions determine whether that happens.
+
+First, preserve the cause. When the underlying failure is an `errno`, wrap it with `%w` rather than flattening it into a string with `%v` or, worse, `errors.New(err.Error())`. The difference decides whether a caller can write `errors.Is(err, os.ErrNotExist)`-style logic, retry on `EAGAIN`, or distinguish "permission denied" from "disk full" without parsing message text. Message text is for humans; the wrapped value is for programs, and a good wrapper supplies both.
+
+Second, decide which failures deserve sentinel errors or typed errors. If your package's callers will plausibly branch on a condition, give that condition a name: `ErrWouldBlock`, `ErrClosed`, `ErrConstraint`. Map the C codes onto those sentinels inside the wrapper, and keep the original code available through wrapping or a field. If callers need detail, such as which constraint failed or how many bytes were written before the failure, define a struct error type with fields and an `Error` method, and let `errors.As` recover it. What you should not do is invent a sentinel for every code the library defines; that leaks the C API surface into Go and freezes it there.
+
+Third, keep the raw code. Even with sentinels and friendly messages, include the numeric code in the error value or message. When a user reports "operation failed: code 14" from a machine you cannot access, the raw code is often the only clue that survives, and library documentation is indexed by code, not by your paraphrase of it.
+
+```go
+// Error is the typed error returned by this package. Code is the raw
+// library status code; Op names the operation that failed.
+type Error struct {
+	Op   string
+	Code int
+	Msg  string
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("%s: %s (code %d)", e.Op, e.Msg, e.Code)
+}
+
+// Is lets callers test for the conditions they can act on without
+// knowing the library's numeric codes.
+func (e *Error) Is(target error) bool {
+	switch target {
+	case ErrBusy:
+		return e.Code == C.SQLITE_BUSY
+	case ErrConstraint:
+		return e.Code == C.SQLITE_CONSTRAINT
+	}
+	return false
+}
+```
+
+A detail in that sketch deserves emphasis: comparing against `C.SQLITE_BUSY` rather than the literal number keeps the code correct across platforms and library versions, where constants occasionally differ. The same applies to `errno` values, which are not portable numbers. `EAGAIN` is 11 on Linux and 35 on macOS. Any wrapper that hard-codes numeric error codes is a portability bug waiting for a second platform, and cgo makes the correct constants available precisely so you never have to.
+
+## Error strings and their lifetimes
+
+When a library offers a human-readable message, the wrapper should capture it, but capturing it correctly requires attention to ownership and thread safety. The classic `strerror` function returns a pointer to a static buffer that other threads may overwrite; the POSIX answer is `strerror_r`, which writes into a buffer you supply, though its exact signature differs between the POSIX and GNU variants, a portability wrinkle that often pushes people to write a tiny C shim that normalizes it. In practice, for pure `errno` reporting you rarely need either, because `syscall.Errno` already renders a message in Go. The string functions matter for library-specific codes, where only the library knows what its numbers mean.
+
+The pattern for those is always the same three steps: call the library's message function, copy the C string into Go memory with `C.GoString`, and do both before any other call into the library that could overwrite the buffer. `C.GoString` copies, so the resulting Go string is safe to keep forever. What is not safe is storing the `*C.char` pointer itself in an error value and converting it later, because by then the buffer may hold a different error, or freed memory. Errors are values that travel; anything they reference must have a lifetime at least as long as the error's, and C buffers almost never qualify.
+
+```go
+rc := C.sqlite3_exec(db, sql, nil, nil, &errMsg)
+if rc != C.SQLITE_OK {
+	msg := C.GoString(errMsg) // copy before freeing
+	C.sqlite3_free(unsafe.Pointer(errMsg))
+	return &Error{Op: "exec", Code: int(rc), Msg: msg}
+}
+```
+
+Notice the ordering discipline in that fragment, because it generalizes: copy first, release second, return third, and make sure the release happens on every path. The `sqlite3_exec` error message is allocated by the library and must be freed with the library's own allocator, `sqlite3_free`, not Go's memory management and not plain `free`. Mismatched allocators are a classic source of heap corruption that manifests far from the mistake. Every C API has an ownership contract for its error artifacts just as it does for its success artifacts, and the wrapper author has to read that contract for both paths, not just the happy one.
+
+## When C calls back into Go
+
+Error handling gets genuinely interesting when control flows the other way. Many C libraries accept callbacks: a comparison function for sorting, a progress handler, a log sink, a data source that the library pulls from. With cgo, a Go function can be exported to C using a `//export` directive, and C code can then call it, possibly on a thread the Go runtime did not create. Now the failure can originate in Go, inside the callback, and it has to be reported back through a C-shaped channel, because the C library knows nothing about Go error values.
+
+The exported function's signature is constrained by C types, so the usual design is to return an integer status code, or to write a code through an output pointer, and to stash the real Go error somewhere the outer wrapper can retrieve after the C call returns. A common pattern keeps a small struct, registered in a map keyed by an integer handle passed through the callback's context pointer, holding the first error the callback encountered. When the library call finishes and reports failure, the wrapper looks up the handle and returns the stored Go error, wrapped with context. The C code sees only "callback failed, stop", while the Go caller sees the precise, typed cause. Getting this right also means handling the case where the library ignores the callback's failure indication and keeps calling; the callback should then fail fast, returning the error code immediately without doing more work, because the operation is already doomed.
+
+The darker hazard in callbacks is the panic. A Go panic must never unwind through C stack frames. The Go runtime's unwinding machinery does not understand C frames, and a panic that tries to cross them will crash the process, typically with a message about a panic during a cgo callback or a corrupted stack. This is not a theoretical concern: any callback that indexes a slice, dereferences a pointer, or calls code that might panic is a crash waiting for the right input. The defense is mechanical and non-negotiable. Every exported callback begins with a deferred recover that converts a panic into the callback's error channel.
+
+```go
+//export goProgressCallback
+func goProgressCallback(handle C.uintptr_t, done C.int) C.int {
+	defer func() {
+		if r := recover(); r != nil {
+			storeCallbackError(handle, fmt.Errorf("progress callback panicked: %v", r))
+		}
+	}()
+	if err := runProgress(handle, int(done)); err != nil {
+		storeCallbackError(handle, err)
+		return -1 // tell C to stop
+	}
+	return 0
+}
+```
+
+The mirror-image rule applies to C++ libraries behind a C interface: exceptions must be caught on the C++ side and converted to error codes before returning to Go, because a C++ exception unwinding through Go frames is equally fatal. The same goes for C's `longjmp`, which teleports the stack pointer past Go frames without giving the runtime a chance to clean up; a library that `longjmp`s over your cgo call has effectively corrupted the goroutine. If a library's error strategy involves any of these mechanisms, the wrapper needs a C shim that contains them entirely on the C side of the boundary. Control flow, like memory, must be translated at the border, not allowed to leak across it.
+
+<Callout title='Nothing unwinds across the border' tone="orange">
+Go panics, C++ exceptions, and C `longjmp` all assume they own the stack they unwind. Across a cgo boundary none of them do. Recover panics inside every exported callback and convert them to error codes, and insist that C++ shims catch every exception before returning. A crash from unwinding looks like memory corruption and is miserable to debug after the fact.
+</Callout>
+
+## Memory ownership on the error path
+
+Error paths are where memory bugs breed, because they are the paths developers test least and reason about last. A cgo wrapper typically juggles several allocations at once: Go values converted to C strings with `C.CString`, buffers allocated with `C.malloc`, handles created by the library, and output parameters the library fills in. Each has an owner and a required release function, and an early return on failure must release exactly the ones that were acquired, no more and no fewer.
+
+Go's `defer` is the natural tool, and it works across the boundary because deferred calls run when the Go wrapper returns, regardless of what happened in C. The discipline is to defer each release immediately after its acquisition, before the next operation that could fail. That ordering turns a nest of cleanup branches into straight-line code and makes the error path automatically correct.
+
+```go
+func lookup(name string) (string, error) {
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+
+	var result *C.char
+	rc := C.library_lookup(cName, &result)
+	if rc != 0 {
+		return "", &Error{Op: "lookup", Code: int(rc), Msg: lastErrorMessage()}
+	}
+	defer C.library_free_string(result)
+	return C.GoString(result), nil
+}
+```
+
+Two subtleties hide in that simple shape. First, `C.CString` allocates with the C allocator and must be freed with `C.free`; forgetting is a leak the Go garbage collector will never reclaim, and in a long-running server a leak on an error path is a slow-motion outage triggered precisely when the system is already distressed. Second, pointers passed into C are governed by the cgo pointer rules: Go memory passed to C must not contain pointers to other Go memory, and C must not retain Go pointers after the call returns unless they are pinned or passed through the handle mechanism. Violating these rules does not produce a tidy error; it produces crashes under garbage collection pressure, often only in production. The `GODEBUG=cgocheck=1` setting, enabled by default in many configurations, catches some violations at runtime and is worth keeping on during development and testing.
+
+There is also an allocation failure case that Go programmers rarely think about because Go itself panics on out-of-memory: `C.malloc` can return `NULL`, and `C.CString` can fail the same way. A wrapper that dereferences the result without checking has converted a recoverable condition into a segfault. Checking for null after every C allocation, and returning a wrapped `ENOMEM` error, is cheap insurance, particularly in code that allocates sizes influenced by untrusted input.
+
+## Interrupted calls, would-block, and retry logic
+
+Two `errno` values deserve special treatment because they do not mean the operation failed in any final sense. `EINTR` means a signal interrupted the call before it completed; the correct response is almost always to retry, which is what the Go standard library does internally for its own system calls. A cgo wrapper around a blocking C function that can be interrupted should loop on `EINTR` rather than surfacing it, because Go callers have no signal-handling context in which `EINTR` is meaningful, and surfacing it leaks an implementation detail as a spurious failure. The exception is when the interruption is your intended cancellation mechanism, a design discussed below.
+
+`EAGAIN`, also spelled `EWOULDBLOCK` on most platforms, means a nonblocking operation could not proceed right now. What to do with it depends on the wrapper's contract. If the Go API is meant to block, the wrapper should wait for readiness, ideally by integrating with Go's network poller through `os.NewFile` and its deadline machinery, so the goroutine parks efficiently instead of spinning or occupying a thread in a C-level poll. If the Go API is explicitly nonblocking, `EAGAIN` should be translated into a sentinel such as `ErrWouldBlock` that callers can test with `errors.Is`. What it should never become is a bare, undocumented error that callers must string-match. And a busy retry loop on `EAGAIN` without waiting is a CPU fire; it occasionally appears in hastily written wrappers and is always wrong.
+
+Retry logic in general needs a budget. Retrying `EINTR` forever is fine because each retry makes the same progress guarantee as the original call. Retrying `EAGAIN` needs waiting. Retrying a library's "busy" code, such as `SQLITE_BUSY`, needs backoff and a deadline, because the contention may never clear. The wrapper is the right place to encode these policies once, rather than making every caller rediscover which codes are transient. But the policy should be visible in the API documentation, because a wrapper that retries silently for thirty seconds will surprise someone whose own deadline was five.
+
+## The cancellation problem: C does not know about context
+
+The hardest error-handling problem in cgo is not translating failures; it is abandoning operations. Idiomatic Go APIs accept a `context.Context` and promise to stop promptly when it is canceled. A blocking C call honors no such promise. Once a goroutine enters C, it stays there until the C function returns, and neither context cancellation, nor a timer, nor `runtime.Goexit` can extract it. A wrapper that advertises context support while calling a C function that can block for minutes is making a promise it cannot keep, and the failure mode is nasty: the caller times out and moves on, but the goroutine and its OS thread remain stuck, and enough such leaks exhaust the thread limit and wedge the process.
+
+There are four honest strategies, and choosing among them is a design decision to make explicitly. The first is to not offer cancellation: document that the call blocks until completion, and let callers who need timeouts run it in a goroutine they are willing to abandon, understanding the resource cost. For fast, bounded operations, this is perfectly respectable.
+
+The second strategy is to use the C library's own timeout or interruption facility, if it has one. Many libraries accept a timeout parameter, a progress callback that can request abort, or a separate interrupt function callable from another thread, as SQLite does with `sqlite3_interrupt`. The wrapper then spawns a watcher goroutine that waits on the context and invokes the interrupt mechanism when it fires. The callback-abort variant is elegant because the library itself unwinds cleanly and returns its "interrupted" code, which the wrapper translates back into `ctx.Err()` so callers see the cancellation they asked for rather than a mysterious library error.
+
+The third strategy is to make the underlying operation nonblocking and poll it in slices: set a short timeout on the C call, loop in Go, and check the context between iterations. This trades a little latency and CPU for genuine responsiveness, and it works with libraries that support timeouts but not interrupts. The slice length is a tuning knob; too short wastes cycles, too long makes cancellation sluggish.
+
+The fourth strategy, closing the file descriptor or socket from another goroutine to force the blocked call to fail, is the one to treat with suspicion. It can work, but descriptor reuse races mean the blocked call may wake up operating on a different, newly opened file that recycled the number, and many C libraries are not safe against their handles being destroyed concurrently. It is a last resort that demands careful synchronization, not a default technique.
+
+Whichever strategy is chosen, one rule is absolute: after cancellation, the wrapper must still wait for the C call to actually return before releasing any memory the C code might touch. Returning early while C still holds pointers to Go or C allocations that the caller then frees is a use-after-free with extra steps. Cancellation in cgo means asking C to stop and then waiting for confirmation, never walking away from a live call.
+
+<Callout title='Cancellation is a request, not an extraction' tone="blue">
+A context cannot pull a goroutine out of a C call. Either the library offers an interrupt or timeout you can trigger, or the call blocks until it finishes. Design the API around that truth, translate the library's interrupted code back into `ctx.Err()`, and never free memory until the C call has genuinely returned.
+</Callout>
+
+## Threads, errno, and LockOSThread
+
+Because `errno` is thread-local, and cgo's two-value form captures it on the calling thread immediately, ordinary wrappers do not need to think about threads at all. Thread affinity becomes an issue when a C API's state is implicitly per-thread and spread across multiple calls: a library that expects initialization, use, and teardown on the same thread, or one where error details are retrieved by a separate call that must happen on the thread that failed. Between two cgo calls, the goroutine may migrate to a different OS thread, and the second call would then read another thread's state, producing wrong errors or worse.
+
+The tool for this is `runtime.LockOSThread`, which pins the goroutine to its current OS thread until the matching unlock. The pattern is to lock at the start of a sequence that must stay on one thread, defer the unlock, and keep the locked region as short as the API allows, because a locked goroutine that blocks also blocks that thread for the whole process. Locking is also the standard approach for C libraries with thread-local contexts, such as OpenGL, and for code that must run on the main thread. What locking is not is a general safety blanket: it does not make a thread-unsafe library thread-safe, and sprinkling it over every wrapper adds contention without buying correctness. Reach for it when the library's contract demands thread affinity, and document why.
+
+A related trap is assuming the error message function and the failing call are a matched pair across goroutines. If goroutine A calls the library and fails, and the wrapper then asks goroutine B, or a later call on a migrated thread, for the last error, the answer belongs to someone else. The fix is structural: capture everything about the failure, code, message, and any detail struct, synchronously inside the wrapper before returning, so the error value that travels up the Go stack is complete and self-contained. Errors should be snapshots, not queries deferred to a stateful library.
+
+## A worked example: wrapping a configuration parser
+
+Pulling the threads together, consider wrapping a small C library that parses a configuration file. Its API returns an integer status, writes a detailed message into a caller-supplied buffer on failure, and distinguishes file problems, which set `errno`, from syntax problems, which do not. That mixture is realistic, and it is exactly the kind of API that produces confusing wrappers when handled casually.
+
+```go
+package config
+
+/*
+#include <stdlib.h>
+#include "cfgparse.h"
+*/
+import "C"
+
+import (
+	"errors"
+	"fmt"
+	"unsafe"
+)
+
+var ErrSyntax = errors.New("config: syntax error")
+
+type ParseError struct {
+	Path string
+	Line int
+	Msg  string
+}
+
+func (e *ParseError) Error() string {
+	return fmt.Sprintf("parse %s:%d: %s", e.Path, e.Line, e.Msg)
+}
+
+func (e *ParseError) Is(target error) bool { return target == ErrSyntax }
+
+func Parse(path string) (*Config, error) {
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+
+	var out *C.cfg_config
+	var line C.int
+	msgBuf := make([]byte, 256)
+
+	rc, errnoErr := C.cfg_parse_file(
+		cPath, &out, &line,
+		(*C.char)(unsafe.Pointer(&msgBuf[0])), C.size_t(len(msgBuf)),
+	)
+	switch rc {
+	case C.CFG_OK:
+		defer C.cfg_free(out)
+		return convert(out), nil
+	case C.CFG_ERR_IO:
+		// The return code decided; errno explains.
+		if errnoErr != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, errnoErr)
+		}
+		return nil, fmt.Errorf("parse %s: I/O error", path)
+	case C.CFG_ERR_SYNTAX:
+		return nil, &ParseError{
+			Path: path,
+			Line: int(line),
+			Msg:  cStringFromBuffer(msgBuf),
+		}
+	default:
+		return nil, fmt.Errorf("parse %s: unexpected status %d", path, int(rc))
+	}
+}
+```
+
+Every rule from this article appears in that one function. The return code decides which dialect applies. The `errno` error is consulted only in the branch where the library promises it is meaningful, and it is wrapped with `%w` so callers can test for `os.ErrNotExist` or permission failures. The syntax failure becomes a typed error carrying the line number, testable against a sentinel with `errors.Is` and recoverable with `errors.As`. The message buffer is Go memory, copied into a Go string before return, so its lifetime is never in question. Allocations are released with deferred calls placed immediately after acquisition. And the default branch refuses to guess: an unrecognized status becomes an error containing the raw code, which is the most useful thing a wrapper can do with a failure it does not understand. A caller of `Parse` needs to know none of this; they write ordinary Go error handling, which is the entire point.
+
+## Testing failure paths that live in C
+
+A wrapper whose error paths are untested is a hypothesis. The challenge is that C failures are often hard to trigger from Go tests: you cannot easily make `malloc` fail, force a library into its busy state, or produce every status code on demand. Three techniques cover most of the ground.
+
+The first is to test through real, controllable conditions: nonexistent files for `ENOENT`, directories without write permission for `EACCES`, malformed input files for syntax errors, a locked database for busy codes. These tests exercise the genuine boundary and catch dialect mistakes, such as consulting `errno` in a branch where the library never sets it.
+
+The second technique is a fake at the Go level. Structure the package so the cgo calls sit behind a small internal interface or a set of function variables, and let tests substitute implementations that return chosen codes and errors. This tests the translation logic, the sentinel mapping, the wrapping, and the cleanup ordering, without needing C to cooperate. It does not test the cgo glue itself, which is why it complements rather than replaces the first technique.
+
+The third technique is fault injection in a C shim compiled only for tests, using build tags to swap the real library calls for scripted ones that fail on the Nth invocation. This is heavier machinery, justified for wrappers where error-path resource handling is intricate, because it is the only way to prove that the seventh allocation failing does not leak the first six. Whichever techniques you use, run the tests with the race detector for the Go side, consider AddressSanitizer builds for the C side where your toolchain supports them, and keep `cgocheck` enabled. The race detector cannot see inside C, and a clean Go race report says nothing about data races between your callbacks and the library's threads; that gap is worth remembering when a wrapper passes tests and still corrupts memory under load.
+
+<Callout title='Test the translation, not just the success' tone="green">
+For every branch in a wrapper's error switch, there should be a test that reaches it, by real conditions where possible and by fakes or fault injection where necessary. Untested error branches are where leaks, double frees, and wrong-dialect `errno` reads hide, and they surface during incidents, when the error path is the only path running.
+</Callout>
+
+## Costs, and when to avoid the boundary entirely
+
+Error handling quality is not the only consideration; cgo itself has a price. Each call crosses between runtimes, with overhead measured in tens of nanoseconds on modern hardware, far more than a Go function call and enough to matter in a hot loop that calls C per byte or per element. The usual remedy is batching: design the wrapper so one crossing processes a buffer, a batch of records, or a whole operation, which also tends to simplify error handling because there are fewer, larger failure units. Error construction itself allocates, since wrapped errors and message strings are heap values, but that cost is paid only on failure, where it is almost never the bottleneck. Optimizing the success path by deferring message formatting until an error is actually printed is possible with lazy error types, though it complicates the code and is rarely worth it outside measured hot spots.
+
+It is also worth asking, before writing any of this, whether the boundary needs to exist. Pure Go implementations avoid the entire category of problems: they cross-compile trivially, they respect context cancellation, their errors are native, and the race detector sees everything. The standard library and ecosystem now cover many domains that once required C, from SQLite drivers to image codecs, sometimes at some performance cost and sometimes at none. Other options include running the C code as a subprocess and communicating over pipes, which converts crashes and hangs into ordinary process errors at the cost of latency and deployment complexity, or compiling the C library to WebAssembly and running it in a Go-hosted runtime, which sandboxes memory and control flow while keeping a single binary. None of these is universally right. The point is that cgo error handling, done well, is a real engineering investment, and it should be spent where the C library genuinely earns its place: a mature codec, a vendor SDK, a database engine, a hardware interface. Where it does earn its place, the patterns in this article are how you keep its failure modes from becoming your failure modes.
+
+## Best practices, condensed
+
+The habits that separate robust cgo wrappers from fragile ones fit on an index card. Check the return value first and let it decide whether `errno` is meaningful. Wrap causes with `%w` and preserve raw codes. Copy error strings into Go memory immediately, before any further library call. Give callers sentinels and typed errors for conditions they can act on, and keep the library's full code list out of your public API. Defer every release immediately after its acquisition, check every C allocation for null, and match each allocator with its own free function. Recover panics inside every exported callback and convert them to error codes. Retry `EINTR`, translate `EAGAIN` deliberately, and put budgets on every other retry. Treat cancellation as a request the library must cooperate with, and never free memory a live C call might touch. Lock the OS thread only when the library's contract demands affinity. Finally, test every error branch, because in production the error path is not the exception; during the worst hour of the system's life, it is the main path.
+
+## Frequently asked questions
+
+### Why is my cgo error non-nil even though the C call succeeded?
+
+Because the error result reflects the value of `errno` after the call, and successful C functions are not required to clear `errno`. A nonzero value left over from an earlier operation, possibly inside the library itself, will surface as a non-nil error. Always check the function's return value first, according to its documented failure indication, and only consult the error result when the return value says the call failed. This single discipline eliminates most mysterious cgo error reports.
+
+### How do I compare a cgo error against a specific errno value?
+
+The error result is a `syscall.Errno`, so after wrapping it with `%w` in your own error, callers can test it with `errors.Is` against constants such as `syscall.EAGAIN` or the portable aliases in the `os` and `io/fs` packages where they exist. Use the named constants rather than numeric literals, because `errno` values differ between operating systems. If your wrapper translates codes into its own sentinel errors, document that mapping so callers test against your sentinels instead of reaching through to the raw `errno`.
+
+### What should I do when a C function returns an error code but never sets errno?
+
+Convert the code yourself. If the code is a genuine `errno`-style number, as with the POSIX threads functions, wrap it as `syscall.Errno(rc)` so callers get standard behavior. If the code belongs to the library's own numbering, such as SQLite result codes or the `EAI_*` codes from `getaddrinfo`, define a typed error that stores the raw code and renders the message with the library's own string function. Never feed library-specific codes into `syscall.Errno`, because the resulting message will be confidently wrong.
+
+### Can a Go panic safely propagate through a C callback?
+
+No. A panic must never unwind through C stack frames; the Go runtime cannot unwind foreign frames, and the result is a process crash rather than a recoverable panic. Every function exported to C with `//export` should begin with a deferred recover that converts any panic into the callback's error channel, typically a nonzero return code plus a stored Go error that the outer wrapper retrieves and returns. The same rule applies in reverse: C++ exceptions and `longjmp` must be contained on the C side and converted to error codes before returning to Go.
+
+### How do I support context cancellation for a blocking C call?
+
+Only with the library's cooperation. If the library offers an interrupt function, a progress callback that can request abort, or a timeout parameter, a watcher goroutine can trigger it when the context fires, and the wrapper translates the library's interrupted status back into `ctx.Err()`. If the library offers none of these, the honest options are to document that the call blocks until completion or to poll a nonblocking variant in time slices, checking the context between iterations. In all cases, wait for the C call to actually return before freeing any memory it might touch.
+
+### Do I need runtime.LockOSThread for correct errno handling?
+
+Not for ordinary calls. cgo captures `errno` on the calling thread immediately after the function returns, inside the generated glue, so the two-value form is correct without any locking. Locking becomes necessary when a library keeps implicit per-thread state across multiple calls, or when error details must be retrieved by a separate call on the same thread that failed. In those cases, lock for the shortest region that satisfies the library's contract, and capture the complete error snapshot before unlocking or returning.
+
+## Conclusion
+
+Error handling across the cgo boundary is translation work, and like all translation, it fails when it is done word by word without regard for meaning. C reports failure through return codes, `errno`, null pointers, output parameters, last-error queries, and library-specific status numbers, each with its own rules about when the information is valid and how long it lives. Go expects a single composable value that callers can wrap, compare, and inspect. cgo bridges exactly one gap automatically, capturing `errno` into an error at the right instant on the right thread, and leaves the rest to the wrapper author: deciding from the return value whether that error means anything, converting foreign codes into typed errors and sentinels, copying messages before they evaporate, containing panics and exceptions at the border, releasing every allocation on every path, and being honest about cancellation that C cannot honor.
+
+Done well, that work disappears. Callers of a good cgo wrapper write the same error handling they would write for a pure Go package, test for the conditions they can act on, and never learn which dialect the underlying library speaks. The failures still happen, because files go missing, disks fill, locks contend, and networks refuse, but they arrive as information rather than as crashes, leaks, or silently wrong messages. That is the standard to hold a wrapper to, and it is achievable with the disciplined, unglamorous patterns described here. It is the same respect for the person on the receiving end that Ayman AL Aziz builds into the free browser-based utilities published through MeridianParagon, where small, focused tools handle everyday developer tasks cleanly and report problems in plain language.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon pair nicely with the programming and debugging work in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format messy source code into a clean, readable layout.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON data into typed code structures for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — tidy SQL queries into a clean, readable layout.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes for text and data in your browser.

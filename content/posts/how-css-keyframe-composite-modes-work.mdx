@@ -1,0 +1,197 @@
+import { Callout } from '@/components/Callout';
+
+## The animation that erased the layout
+
+Every front-end developer eventually writes an animation that works perfectly in isolation and then breaks the moment it meets the rest of the page. A card is centered with a transform. A badge is nudged into place with a transform. A hero element is scaled down slightly by a utility class so it sits comfortably inside its container. Then someone adds a gentle floating animation, a hover lift, or an entrance effect — and the element jumps. The centering vanishes. The nudge disappears. The scale resets. Nothing is wrong with the keyframes themselves; the problem is that, by default, a CSS animation does not cooperate with the value underneath it. It replaces it.
+
+That default behavior is called **replace compositing**, and for most of CSS history it was the only behavior available to stylesheet authors. If two animations targeted the same property on the same element, the one later in the animation list won outright, and the underlying style — the value from your normal cascade — was ignored for as long as the animation applied. Designers who wanted layered motion, such as an idle bob combined with a hover lift combined with a one-time entrance, had to merge all of those motions into a single set of keyframes by hand, or wrap the element in extra nested elements so each layer of motion could live on its own box. Both workarounds are brittle. Hand-merged keyframes cannot be reused across components, and wrapper-element soup pollutes markup, breaks layout assumptions, and makes accessibility and hit-testing harder than they need to be.
+
+![Illustration of three layered CSS animation tracks merging over a browser window, one replacing a moving shape, one adding a second motion path, and one accumulating repeated rotations into a spiral](/images/how-css-keyframe-composite-modes-work.jpg)
+
+**Keyframe composite modes** are the platform's answer to this problem. Defined in the Web Animations model and exposed to CSS through the `animation-composition` property, and to JavaScript through the `composite` option of the Web Animations API, they let you declare *how* an animation's value combines with whatever is underneath it. There are three modes: `replace`, `add`, and `accumulate`. Replace is the familiar default. Add layers the animation's value on top of the underlying value using the addition operation for that property's type. Accumulate goes one step further and merges values component by component, which matters most for transform lists and other list-valued properties. Used well, these three keywords turn animation from a winner-takes-all contest into a stack of cooperating layers — closer to how audio mixing, image compositing, and game-engine animation blending have worked for decades. This article explains the model underneath the keywords, where each mode shines, where each one bites, and how to build layered motion systems that stay predictable as a design system grows.
+
+## The mental model: an effect stack, not a single value
+
+To understand composite modes, stop thinking of an animated property as having one value at a time. Instead, picture a **stack**. At the bottom sits the **underlying value**: the value the property would have from the ordinary cascade — your stylesheets, inline styles, and inheritance — if no animation were running. Above that base, each animation that targets the property contributes an **effect value** for the current moment in its timeline, computed by interpolating between its keyframes. The browser then folds the stack from bottom to top: start with the underlying value, combine it with the first animation's effect value according to that animation's composite mode, take the result as the new base, combine it with the next animation, and so on. The final folded result is the **computed value** the layout and paint systems actually use.
+
+Order in this stack is deterministic. Within CSS, animations apply in the order they appear in the `animation-name` list (and its companion longhand lists): the first animation in the list sits lower in the stack, and later animations composite on top of earlier ones. Animations created through the Web Animations API join the same stack with their own ordering rules relative to CSS animations and transitions, defined by the specification's composite order. The practical takeaway is simple: **list order is layer order**. When you write `animation: float 3s infinite, lift 0.3s forwards;` you are declaring that `float` is the lower layer and `lift` composites above it, exactly as if you had stacked two transparent sheets.
+
+<Callout title="The one-sentence version" tone="green">
+  Composite modes decide how each animation layer combines with everything beneath it: `replace` discards what is below, `add` layers on top of it, and `accumulate` merges with it component by component. The underlying style is the bottom layer of the stack, not a bystander.
+</Callout>
+
+This stack model also explains a classic confusion: why an animation with `animation-fill-mode: none` seems to "snap back" when it ends. While the animation is active or filling, its layer is present in the stack. When it stops applying, the layer is removed, and the folded result is suddenly just whatever remains below — often the plain underlying value. With replace mode that snap can be dramatic, because the animation was hiding everything beneath it. With add mode the snap is only the size of the added contribution, which is usually the difference between a jarring jump and a gentle settle. Understanding the stack turns these behaviors from mysteries into arithmetic.
+
+## Replace: the default, and when it is exactly right
+
+In `replace` mode, the animation's effect value simply becomes the result, ignoring the accumulated value below it for that property. This is the historical behavior of CSS Animations, and it remains the default for both CSS (`animation-composition: replace`) and the Web Animations API (`composite: "replace"`). Replace is not a legacy mistake; it is the correct choice for a large class of animations. When an element's opacity should fade from 0 to 1 regardless of what any class says, replace gives you absolute, predictable values. When a progress bar's width is driven entirely by keyframes, replace guarantees the bar shows exactly what the timeline says. When a design specifies precise keyframed positions for a choreographed sequence, replace ensures no stray utility class can offset the choreography.
+
+The cost of replace appears when independent concerns want to animate the same property. Consider a toast notification that slides in from the right (an entrance animation on `transform`) and also needs a subtle shake when the user tries to dismiss it prematurely (a second animation on `transform`). With replace, starting the shake erases the slide-in's final position, and the toast teleports. Developers historically solved this by baking the final slide position into the shake keyframes — coupling two animations that have nothing to do with each other — or by animating `translate` in one and `transform` in the other, exploiting the individual transform properties as accidental layers. That second trick actually works, because `translate`, `rotate`, and `scale` are separate properties that the browser combines with `transform` in a fixed order. But it gives you at most a handful of layers with fixed semantics, and it collapses the moment a third concern arrives.
+
+Replace also interacts awkwardly with responsive design. Suppose a component's resting transform changes across breakpoints — a decorative shape sits at `translateX(2rem)` on desktop and `translateX(0)` on mobile — while a looping animation pulses its scale. With replace keyframes that hard-code the full transform, you must duplicate the keyframes inside media queries or accept that the animation overrides the responsive positioning. The underlying value already encodes the responsive decision; replace throws that information away. Add and accumulate exist precisely so the animation can express only its own contribution — "pulse by this much" — and let the cascade keep owning the resting state.
+
+## Add: layering motion on top of the cascade
+
+In `add` mode, the browser combines the effect value with the value beneath it using the **addition operation** defined for that property's type. For numeric properties the meaning is the obvious one: lengths add, angles add, numbers add. If the underlying `translate` is `10px` and the animation's current keyframe value is `5px`, the result is `15px`. If a rotation animation contributes `30deg` on top of an underlying `rotate: 45deg`, the element renders at 75 degrees. For opacity, the values sum and then clamp to the valid range, so adding `0.3` to an underlying `0.8` yields a fully opaque `1`, not an error.
+
+The interesting cases are the structured types. For the `transform` property, addition is defined as **concatenation of transform lists**: the underlying transform functions come first, and the animation's transform functions are appended after them. If the cascade says `transform: translate(-50%, -50%)` to center an element, and an add-mode animation contributes `scale(1.05)`, the composed result is `translate(-50%, -50%) scale(1.05)` — centered, and slightly enlarged, with the scale applied in the already-translated coordinate system. This single behavior eliminates the most common animation bug on the web, the disappearing centering transform, without wrapper elements or duplicated keyframes.
+
+```css
+.card {
+  /* Resting state owned by the cascade */
+  transform: translateY(0);
+  animation: float 3s ease-in-out infinite alternate;
+  animation-composition: add;
+}
+
+@keyframes float {
+  from { transform: translateY(-4px); }
+  to   { transform: translateY(4px); }
+}
+```
+
+Here the float animation expresses only its own contribution — a few pixels of vertical drift — and whatever resting transform the cascade provides, today or after next quarter's redesign, survives underneath. The same keyframes can be reused on a centered modal, a rotated badge, or a scaled thumbnail, because the animation no longer presumes what the resting state is. That reusability is the deepest benefit of add mode: keyframes become **deltas** rather than absolute poses, and deltas compose.
+
+Add mode is equally powerful for stacking two animations. An idle animation can own a slow rotation while a state-change animation adds a quick positional hop, each authored, timed, and eased independently:
+
+```css
+.spinner-badge {
+  animation:
+    spin 8s linear infinite,
+    hop 0.45s ease-out;
+  animation-composition: add, add;
+}
+```
+
+Because `animation-composition` is a list-valued property that pairs with the animation list, each layer declares its own combining rule. The spin contributes its rotation, the hop contributes its translation, and the transform lists concatenate in stack order. Neither animation's author needed to know the other existed. In a design system, this is the difference between a motion library of composable primitives — float, pulse, shake, lift, spin — and a combinatorial explosion of hand-merged keyframe sets for every pair of effects a product team might request.
+
+<Callout title="Order matters: addition is not always commutative" tone="orange">
+  For numbers, `a + b` equals `b + a`. For transform lists, concatenation order changes the result: `translateX(100px) rotate(45deg)` orbits the element around a distant origin, while `rotate(45deg) translateX(100px)` moves it along a rotated axis. In a composite stack, lower layers' functions come first. When layered motion looks wrong, check the layer order before you check the keyframes.
+</Callout>
+
+There are types where addition is not defined or not useful. For properties whose values cannot be added — keywords, many discrete properties, unregistered custom properties — the specification falls back to replace behavior for that combination, which is safe but can surprise you if you expected layering. Colors do have an addition operation defined channel by channel, which occasionally produces results that clip against gamut boundaries in ways designers did not intend. Filters add by concatenating filter function lists, similar to transforms, which is genuinely useful for stacking a blur state under a brightness pulse. The rule of thumb: add mode is at its best for transforms, translations, rotations, scales, opacity, and filters — the compositor-friendly properties you should be animating anyway — and should be applied deliberately, not blanket-enabled, elsewhere.
+
+## Accumulate: merging component by component
+
+If add is concatenation for lists, **accumulate** is pairwise merging. When both the underlying value and the effect value are lists of the same length with matching components, accumulate combines corresponding entries using each component's accumulation operation. The canonical example is again `transform`. Suppose the underlying value is `translateX(10px) scale(2)` and an accumulate-mode animation currently contributes `translateX(5px) scale(1.5)`. Add mode would produce the four-function list `translateX(10px) scale(2) translateX(5px) scale(1.5)`, whose visual result involves the second translation happening inside the doubled coordinate system — a 10-pixel effective move, not 5. Accumulate instead merges pairwise: `translateX(15px) scale(3)`, where translations sum and scales multiply. The result matches what most authors intuitively mean by "a bit more translation and a bit more scale."
+
+For plain numeric values, accumulate and add coincide: adding lengths and accumulating lengths both produce the sum. The distinction only surfaces for list-valued properties — transforms above all, and certain other list types — where "append" and "merge" are genuinely different operations. This is why accumulate is the mode to reach for when an animation is meant to *adjust* an existing transform of known shape, while add is the mode for *appending an independent motion* whose coordinate frame should nest inside whatever came before.
+
+A practical scenario: a data-visualization marker is positioned by the cascade with `transform: translate(x, y)`, and a highlight animation should grow it slightly. If the highlight keyframes animate `scale()` with add mode, the composed list is `translate(x, y) scale(s)`, and the marker grows around its own positioned origin — exactly right. Now imagine instead a gauge needle whose resting transform is `rotate(base-angle)`, and an animation that sweeps an additional rotation. With add, you get `rotate(base) rotate(sweep)`, which renders identically to a single summed rotation because rotations about the same axis commute. Accumulate would merge them into `rotate(base + sweep)` — same picture, tidier value. The modes converge in many everyday cases and diverge exactly when transform lists have multiple functions whose interaction you care about.
+
+Where accumulate truly earns its keep is in combination with its sibling concept, **iteration compositing**, covered next. It is also the mode that matches how many native animation systems think: a skeletal animation system accumulates bone rotations component-wise rather than concatenating transform chains. If you are porting motion design from tools that blend poses, accumulate will feel like home.
+
+| Mode | How it combines | Transform example | Best for |
+| --- | --- | --- | --- |
+| `replace` | Effect value wins; below is ignored | `scale(1.05)` replaces `translate(-50%,-50%)` | Absolute choreography, fades, progress |
+| `add` | Addition operation; lists concatenate | `translate(-50%,-50%) scale(1.05)` | Layering independent motions, preserving resting state |
+| `accumulate` | Pairwise merge of matching components | `translateX(15px) scale(3)` from two two-function lists | Adjusting a known-shape transform, pose blending |
+
+## Composite versus iteration-composite: two different stacks
+
+Newcomers often conflate `composite` with `iterationComposite`, and the confusion is understandable because both accept the value `accumulate`. They operate on different axes. **Composite** describes how an animation combines with what is *beneath it in the effect stack* — the underlying value and lower animations — at a single moment in time. **Iteration-composite** describes how an animation combines with *itself across iterations*: whether each new iteration starts fresh from the keyframes (the default, `replace`) or builds on the final value of the previous iteration (`accumulate`).
+
+Iteration accumulation is the answer to a classic problem: a rotation that should keep spinning beyond 360 degrees, or a counter that should keep climbing, without authoring ever-larger keyframe values. With `iteration-composite: accumulate` in CSS, or `iterationComposite: "accumulate"` in the Web Animations API, keyframes that go from `rotate(0deg)` to `rotate(90deg)` produce 90, 180, 270, 360 degrees at the ends of successive iterations, because each iteration's values accumulate on top of the previous iteration's end state. Without it, the value snaps back to the start of the keyframes at every iteration boundary, which is correct for a pulsing effect and wrong for a ratchet.
+
+```js
+element.animate(
+  [{ transform: 'rotate(0deg)' }, { transform: 'rotate(90deg)' }],
+  {
+    duration: 600,
+    iterations: Infinity,
+    iterationComposite: 'accumulate',
+    composite: 'add'
+  }
+);
+```
+
+Note that the two settings compose orthogonally: this animation accumulates across its own iterations *and* adds onto whatever transform the cascade and lower animations provide. Keeping the axes separate in your mind — vertical stacking versus temporal stacking — prevents a whole category of "why is it spinning twice as fast" bugs. A useful diagnostic: if the wrongness appears immediately, suspect composite; if it grows iteration by iteration, suspect iteration-composite.
+
+<Callout title="The drift warning" tone="orange">
+  Accumulating iterations are unbounded by design. A ratchet that adds 90 degrees per iteration will, given enough time, produce enormous angle values, and floating-point precision in transform matrices eventually degrades. For infinite animations, prefer keyframes that wrap cleanly (0 to 360 degrees with replace) unless you truly need monotonic growth — and if you do, consider periodically committing and restarting the animation from a normalized value.
+</Callout>
+
+## The JavaScript side: composite in the Web Animations API
+
+Everything described so far is available imperatively through `element.animate()` and the `KeyframeEffect` constructor, where `composite` and `iterationComposite` are options alongside `duration`, `easing`, and `fill`. The API also lets you specify composite per keyframe in some cases, and — importantly — lets you inspect and adjust running animations: `element.getAnimations()` returns the live animation objects, each exposing its effect, timing, and composite settings. This makes layered motion debuggable and dynamic in ways pure CSS is not. A drag interaction, for example, can maintain a persistent add-mode animation representing the user's drag offset, update it as the pointer moves, and let a CSS idle animation keep floating underneath, with neither system knowing about the other.
+
+```js
+const drag = element.animate(
+  [{ transform: 'translate(0px, 0px)' }],
+  { duration: 1, fill: 'forwards', composite: 'add' }
+);
+// As the pointer moves, rewrite the single keyframe's offset:
+drag.effect.setKeyframes([
+  { transform: `translate(${dx}px, ${dy}px)` }
+]);
+```
+
+This pattern — a one-keyframe, add-mode, fill-forwards animation used as a writable layer — is a clean alternative to stomping on `element.style.transform`, because it composes with stylesheet animations instead of fighting them, and it can be cancelled or finished to remove the layer cleanly. The same trick works for programmatic opacity offsets, rotation corrections, and filter adjustments. It is, in effect, giving each subsystem its own transparent sheet to draw on.
+
+When the interaction ends and you want the final composed value baked into the element's style, `animation.commitStyles()` writes the current folded result into the inline style, after which the animation can be cancelled without a visual jump. Commit-then-cancel is the tidy way to hand control back to the cascade. Skipping the commit and simply cancelling removes the layer and snaps the element back to whatever remains in the stack — occasionally desired, usually a bug.
+
+## Building a layered motion system
+
+Composite modes reward teams that treat motion as a system. A practical architecture separates animations into **layers with named responsibilities**, each layer owning one concern and declaring its composite mode accordingly. A typical component might have a *placement* layer owned by layout CSS (the underlying value), an *entrance* layer that runs once with add mode so it can slide or fade relative to the resting state, an *idle* layer that loops a subtle float or pulse with add mode, and an *interaction* layer — hover lift, press squash, error shake — also add mode, triggered by state classes or the Web Animations API. Because every layer is a delta, layers can be enabled, disabled, reordered, or retimed independently, and a component can opt out of idle motion for reduced-motion users without disturbing its entrance.
+
+Naming the layers in code reviews and design tokens pays off. When a designer says "the card should lift more on hover," the team knows exactly which layer's keyframes to adjust, and knows the change cannot break centering, because centering lives in the underlying value and the hover layer only adds. When performance profiling shows jank, the team can disable layers one at a time. When a new surface needs the same entrance on a differently positioned element, the keyframes transfer unchanged. This is the same separation-of-concerns dividend that component architecture paid for markup and styling, finally available for motion.
+
+Two disciplines keep the system honest. First, **decide the stack order once and document it**: entrance below idle below interaction is a sensible default, because interaction feedback should visually dominate ambient motion. Second, **keep deltas small and purposeful**. Add mode makes it easy to stack five motions until an element swims queasily around the screen; the platform will happily compose nonsense. Layered motion should still read as one coherent movement to the user, which means the layers' amplitudes and timings need design coordination even though their code is independent.
+
+## Pitfalls, edge cases, and debugging
+
+Several traps recur in real codebases. The first is **fill mode amnesia**: an add-mode entrance animation with `fill: backwards` but not `forwards` will remove its layer the instant it finishes, snapping the element by the size of its final delta. If the final keyframe is the identity (zero translation, unit scale), the snap is invisible — which is why delta-style keyframes should usually *end at identity* when they represent a transient disturbance, like a shake that settles back to rest. Conversely, a lift that should persist needs `fill: forwards` or a state class that moves the resting value itself.
+
+The second trap is **opacity and color clamping**. Adding opacity contributions is convenient until three layers each add 0.4 and everything saturates at fully opaque, destroying the intended hierarchy of translucency. Multiplication would be the natural combine operation for opacity, but the platform defines addition with clamping; design layer amplitudes with that ceiling in mind, or keep opacity in replace mode under a single owner.
+
+The third trap is **transform-origin interaction**. Composite modes combine transform *values*; the `transform-origin` property still applies to the final composed transform as a whole. A scale added on top of a translation scales around the element's origin as transformed by the preceding functions, which is usually what you want — but if a layer was authored assuming a different origin, the composed motion will arc unexpectedly. When layered transforms misbehave, inspect the origin before rewriting keyframes.
+
+Debugging tooling has caught up with the model. Browser DevTools animation inspectors show the list of running animations per element and let you scrub them; the computed-style panel shows the final folded transform matrix, which you can compare against your expectation for the stack. Programmatically, `getComputedStyle(element).transform` returns the composed matrix, and `element.getAnimations()` enumerates the layers with their composite settings, so a quick console script can print the stack and settle arguments about which layer contributed what. When a value looks wrong, reproduce the fold by hand: underlying value first, then each layer in order, applying replace, add, or accumulate as declared. The arithmetic is never mysterious once the stack is written down.
+
+Finally, respect **reduced-motion preferences**. Layered ambient motion is precisely the kind of movement that `prefers-reduced-motion` users ask to minimize, and a layered architecture makes compliance easy: disable or damp the idle and entrance layers under the media query while keeping essential state feedback. Because layers are independent, accessibility adjustments stop being all-or-nothing.
+
+## Browser support and progressive enhancement
+
+The `animation-composition` property and the Web Animations `composite` option are part of the modern platform baseline in Chromium-based browsers and are supported in recent Safari and Firefox releases as well, but support arrived at different times and older browsers simply ignore the property — falling back to replace behavior, which can reintroduce the disappearing-transform bug on those engines. Treat composite modes as progressive enhancement with a designed fallback. Feature-detect in CSS with `@supports (animation-composition: add)` and provide, inside the negative branch, either wrapper-free keyframes that bake in the resting transform or a simplified animation that still communicates state. In JavaScript, passing `composite` to an engine that does not understand it is harmless — the option is ignored — but the visual result reverts to replace, so test the fallback appearance rather than assuming it.
+
+A pragmatic migration path for an existing codebase is to start where replace hurts most: components whose resting transform is load-bearing, such as centered dialogs, anchored popovers, and badges positioned by transform. Convert their animations to add-mode deltas, verify the fallback, and only then generalize the pattern into the design system's motion tokens. Each conversion deletes a class of bugs rather than merely restyling them, which makes the work easy to justify.
+
+## Frequently asked questions
+
+### What is the difference between add and accumulate for transforms?
+
+Add concatenates the transform lists: the underlying functions run first, then the animation's functions run inside the coordinate system the underlying functions established. Accumulate merges matching functions pairwise: translations sum, rotations sum, scales multiply. Use add when the animation is an independent motion that should nest inside the resting transform, such as scaling a centered element. Use accumulate when the animation adjusts a transform of known shape and you want component-wise arithmetic.
+
+### Does animation-composition affect transitions too?
+
+No. `animation-composition` governs CSS Animations, and the `composite` option governs Web Animations API effects. CSS Transitions occupy their own place in the effect stack and combine according to the specification's ordering rules; you cannot set a transition to add mode. If you need a transition-like effect that layers, implement it as a Web Animations API animation with `composite: "add"`, or transition a registered custom property that feeds a transform calculation.
+
+### Why did my element jump when the animation ended?
+
+Almost certainly a fill-mode issue. When an animation stops applying — it finishes without `fill: forwards`, or it is cancelled — its layer leaves the stack and the composed value drops by that layer's contribution. Fix it by ending delta keyframes at the identity value, by filling forwards when the end state should persist, or by calling `commitStyles()` before cancelling a programmatic animation.
+
+### Can I composite animations on custom properties?
+
+Only meaningfully if the custom property is registered with `@property` with a numeric or length syntax, which gives the browser a type it can interpolate and add. Unregistered custom properties are treated as opaque token streams; they animate discretely and composite by replacement. Registering properties such as `--lift` as `<length>` unlocks smooth, additive, layered motion driven by variables.
+
+### Which properties work best with add mode?
+
+Transform and its individual counterparts (`translate`, `rotate`, `scale`), opacity, and filter are the sweet spot: they have well-defined addition, they are compositor-friendly, and they cover nearly all interface motion. Length-valued layout properties can add too, but animating them triggers layout work; prefer transform deltas. Keyword and discrete properties fall back to replace, so do not rely on layering there.
+
+### How do I choose the layer order for multiple animations?
+
+List order is stack order: earlier animations sit lower, later ones composite on top. Put ambient, long-running motion low in the stack and direct interaction feedback high, so user-driven movement dominates. For transforms, remember that lower layers' functions execute first and establish the coordinate system for everything above them, so order changes the geometry, not just the priority.
+
+## Conclusion
+
+Keyframe composite modes replace a winner-takes-all model with a stack of cooperating layers. Replace remains right for absolute choreography. Add turns keyframes into reusable deltas that respect the resting state the cascade worked out, ending the era of disappearing centering transforms and wrapper-element soup. Accumulate merges structured values component by component for pose-like adjustments, and iteration-composite extends the same thinking across time for ratchets and counters. Together they let a design system treat motion the way it treats layout and color: as named, composable primitives with predictable combination rules. Start with the components where replace hurts, convert their animations to deltas, document your layer order, and your motion code will get smaller as your interfaces get richer — which is the surest sign a platform feature is doing its job.
+
+*Written by Ayman AL Aziz for MeridianParagon.*
+
+## Free tools from MeridianParagon
+
+- [CSS Grid Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator) — build grid and flexbox layouts visually and copy the CSS.
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator) — tune layered shadows with live preview.
+- [Gradient Maker](https://meridianparagon.com/gradient-maker) — create smooth CSS gradients for backgrounds and text.
+- [HTML Minifier](https://meridianparagon.com/html-minifier) — shrink markup for faster page loads.
+- [CSS Minifier](https://meridianparagon.com/css-minifier) — compress stylesheets without changing behavior.

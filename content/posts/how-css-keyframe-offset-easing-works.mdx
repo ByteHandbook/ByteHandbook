@@ -1,0 +1,203 @@
+import { Callout } from '@/components/Callout';
+
+## The part of CSS animation most people never quite learn
+
+Almost every web developer has written a keyframe animation at some point. You declare a `@keyframes` rule with a `from` block and a `to` block, attach it to an element with the `animation` shorthand, pick a duration, and the element moves. That much is easy, and for simple fades and slides it is all you need. The confusion begins the moment an animation has more than two stops. You add a 40 percent keyframe and a 70 percent keyframe, set `animation-timing-function: ease-in-out`, and then watch the result and think: why does the motion ease at every stop instead of easing once across the whole animation? Why does the element seem to pause and restart its acceleration at each keyframe? And if you move the timing function inside a keyframe block, why does it appear to affect the segment after that keyframe rather than the segment before it?
+
+These questions all point at the same underlying model, and once you understand that model, CSS animation stops feeling like guesswork. The key insight is that a keyframe animation is not one continuous motion with a single easing curve stretched over it. It is a chain of independent segments, one segment between each pair of neighboring keyframe offsets, and every segment gets its own easing. The offset percentages decide where the segment boundaries fall in time. The timing function attached to the keyframe at the start of a segment decides how progress is reshaped inside that segment. Everything else — the familiar named easings, cubic Bézier curves, stepped animations, the newer `linear()` function, interpolation of individual properties, and even the way browsers fill in missing keyframes — follows from those two facts.
+
+This article explains how CSS keyframe offset easing works from first principles. We will build the timeline model step by step, look at exactly where easing declarations can live and which segment each one governs, take apart cubic Bézier curves and the `steps()` and `linear()` functions, examine how properties interpolate when different properties appear at different offsets, and work through a realistic multi-stop animation in detail. We will also cover the perceptual side of easing — why some curves feel physical and others feel robotic — along with performance, accessibility, debugging, and the mistakes that cause most broken animations in production code.
+
+![Illustration of a cubic-bezier easing curve with control points above a timeline marked with glowing keyframe diamonds at several percentage offsets, with a ball and motion trails showing acceleration and deceleration between keyframes](/images/how-css-keyframe-offset-easing-works.jpg)
+
+## Keyframes are stops on a timeline, not a path
+
+A `@keyframes` rule defines a set of keyframes, and each keyframe has two ingredients: an offset, written as a percentage (or the keywords `from` and `to`, which mean 0 percent and 100 percent), and a block of declarations describing the element's style at that moment. The offset is a position in the animation's timeline, expressed as a fraction of one iteration's duration. If the duration is two seconds, the 40 percent keyframe describes the element's style at 0.8 seconds into each iteration, the 70 percent keyframe at 1.4 seconds, and so on. The offsets say nothing directly about distance or position on screen; they are purely temporal. A keyframe at 90 percent that moves an element only a few pixels means the element spends most of the animation nearly still and then covers the remaining distance in the last tenth of the time, which is exactly how you would author a long anticipation followed by a sudden snap.
+
+Between two neighboring offsets, the browser interpolates. For each animatable property that appears in the keyframes, it computes the value at the start of the segment and the value at the end, then blends between them according to how far through the segment the current time has progressed — after that progress fraction has been passed through the segment's easing function. This last clause is the heart of the whole topic. Time flows linearly, but eased progress does not. At the midpoint in time of a segment with an `ease-in` curve, the element has covered much less than half the distance between the two keyframe values, because the curve starts slowly. With `ease-out`, it has covered much more than half. The keyframe values themselves are always hit exactly at their offsets; easing only redistributes how the values are approached and departed within each segment.
+
+It is worth pausing on the word "segment," because it corrects the most common mental model. Developers often imagine the timing function as a property of the whole animation, like a single acceleration profile from beginning to end. That is how transitions work: a transition has one start state, one end state, and one easing curve across the entire change. Keyframe animations generalize transitions by chaining many of them together. Each pair of adjacent keyframes behaves like a miniature transition with its own start value, end value, duration (the offset gap multiplied by the total duration), and easing. When you set `animation-timing-function` on the element, you are not setting one global curve; you are setting the default curve that every segment will use unless a keyframe overrides it. That is why `ease-in-out` on a five-stop animation produces a gentle pulse of acceleration and deceleration at every stop instead of one smooth swell across the whole motion.
+
+<Callout title="The one-sentence version" tone="green">
+A keyframe animation is a chain of segments between neighboring offsets, and each segment is eased independently by the timing function declared on the keyframe where that segment begins, so easing redistributes progress inside each segment while the keyframe values themselves are always reached exactly at their offsets.
+</Callout>
+
+## The timeline around the segments
+
+Before zooming into easing, it helps to place the segments inside the full animation timeline, because several animation properties change how offsets map to real time. The `animation-duration` sets the length of one iteration, and offsets are fractions of it. The `animation-delay` shifts the start; during a positive delay, the element shows either its natural style or, if `animation-fill-mode` includes `backwards`, the style of the first keyframe as determined by the direction. The `animation-iteration-count` repeats the whole offset sequence, and with `animation-direction: alternate`, odd iterations play the offsets in reverse, which also reverses each segment and mirrors its easing — an `ease-in` segment played backwards behaves like `ease-out`, because the curve is traversed from the other end. Fractional iteration counts stop mid-segment, which is a neat trick for ending an animation partway through a motion, though the final resting state then depends on the fill mode.
+
+The `animation-fill-mode` property decides what happens outside the active interval: `forwards` holds the final keyframe's values after the animation ends, `backwards` applies the first keyframe during the delay, and `both` does each. None of these change easing inside the segments, but they interact with it in one subtle way: the value held by `forwards` is the value at the 100 percent offset (or 0 percent when the direction ends reversed), and easing never alters endpoint values, so the held state is exactly what you declared. Similarly, a negative delay starts the animation partway through, as if it had already been running, which drops the element into the middle of some segment with that segment's easing already partially traversed. Negative delays are the standard tool for synchronizing looping animations, such as a row of loading dots that share one keyframe rule but start at different phases.
+
+One more piece of the model matters: multiple animations can run on the same element at once, each with its own keyframes, duration, and easing, listed comma-separated in the animation properties. When two animations affect the same property, the one later in the list wins while both are applying, unless `animation-composition` is used to add or accumulate their effects. This makes it possible to layer a slow positional drift under a fast opacity pulse, each eased independently. The segment model applies per animation, so reasoning about one animation at a time remains valid even in a stack.
+
+## Where easing declarations live, and which segment they govern
+
+There are exactly two places to declare a timing function for a keyframe animation. The first is on the element, through `animation-timing-function` or the `animation` shorthand. This value becomes the default easing for every segment. The second is inside a keyframe block itself, where `animation-timing-function` is one of the few properties allowed that does not describe the element's appearance. A timing function declared inside a keyframe governs the segment that starts at that keyframe — the interval from that offset to the next offset. It does not govern the segment that ends there. This is the single most surprising rule in the whole system, and it is worth internalizing with an example.
+
+Suppose a bouncing ball animation has keyframes at 0, 50, and 100 percent: the ball starts at the top, reaches the floor at 50 percent, and returns to the top at 100 percent. Physically, the fall should accelerate, so the first segment wants `ease-in`, and the rise should decelerate, so the second segment wants `ease-out`. To achieve that, you declare `animation-timing-function: ease-in` inside the 0 percent keyframe, because that keyframe starts the falling segment, and `animation-timing-function: ease-out` inside the 50 percent keyframe, because that keyframe starts the rising segment. A timing function inside the 100 percent keyframe would govern a segment that does not exist, so it has no effect at all — a fact that regularly confuses people who put the easing on the destination keyframe expecting it to describe how the element arrives there.
+
+The rule makes sense once you think of each keyframe as the start state of a miniature transition. In a transition, the timing function is declared alongside the transition definition, conceptually attached to the journey rather than the destination. Keyframes inherit that convention: the easing travels with the starting point of each leg. It also means the element-level `animation-timing-function` is best understood as a fallback that fills in any segment whose starting keyframe does not specify its own curve. In practice, polished animations often set a sensible default on the element and then override individual segments where the motion character changes — a snap here, a settle there.
+
+<Callout title="The destination trap" tone="amber">
+If your easing seems to apply to the wrong half of the motion, you probably declared it on the destination keyframe. Easing inside a keyframe always shapes the segment that begins at that offset. To change how the element arrives at a keyframe, edit the timing function on the previous keyframe, or on the element as the default.
+</Callout>
+
+## Cubic Bézier curves: the engine under the named easings
+
+Most easing functions in CSS are cubic Bézier curves, defined by two control points in a unit square: `cubic-bezier(x1, y1, x2, y2)`. The curve starts at the origin and ends at (1, 1). The horizontal axis is time progress within the segment, from 0 to 1, and the vertical axis is value progress, from the segment's start value to its end value. The two control points pull the curve toward themselves, and the shape of that pull determines the motion character. The x coordinates of the control points must lie between 0 and 1, which guarantees the curve is a function — every moment in time maps to exactly one progress value — while the y coordinates may go outside that range, which is how overshoot and anticipation effects are created: a y value above 1 makes the animated value shoot past its target and come back, and a negative y makes it wind up in the opposite direction before moving.
+
+The five named easings are simply preset Bézier curves. `linear` is the identity, progress equals time, and it feels mechanical for most interface motion, though it is correct for things like rotating spinners and progress bars that represent genuinely constant rates. `ease` is the historical default, a gentle curve that starts moderately fast, speeds up slightly, and settles softly; it was designed to feel pleasant for generic interface changes. `ease-in` starts slowly and accelerates, which suits elements leaving the screen, because the eye cares less about where something goes than where it came from. `ease-out` starts fast and decelerates into place, which suits elements entering, because the important information — the final position — arrives quickly and then settles. `ease-in-out` accelerates and then decelerates symmetrically, suiting elements that move between two visible positions, such as a panel sliding from one side to another.
+
+Custom curves let you tune the personality of a motion far beyond the presets. A curve like `cubic-bezier(0.22, 1, 0.36, 1)` — often called ease-out-quint in design systems — launches quickly and glides to a long, soft stop, which reads as premium and calm. A curve with a y overshoot, such as `cubic-bezier(0.34, 1.56, 0.64, 1)`, pops past the target and settles back, giving buttons and cards a springy, playful character. Because easing applies per segment, these personalities compose: a card entrance might use an overshoot curve on its first segment, from off-screen to slightly past its resting place, and a plain `ease-out` on the short settling segment that follows. Understanding that composition is what separates animations that feel designed from animations that feel defaulted.
+
+| Easing | Equivalent definition | Motion character | Typical use |
+| --- | --- | --- | --- |
+| `linear` | `cubic-bezier(0, 0, 1, 1)` | Constant speed | Spinners, marquees, progress |
+| `ease` | `cubic-bezier(0.25, 0.1, 0.25, 1)` | Gentle overall softness | Generic interface changes |
+| `ease-in` | `cubic-bezier(0.42, 0, 1, 1)` | Slow start, fast finish | Elements exiting |
+| `ease-out` | `cubic-bezier(0, 0, 0.58, 1)` | Fast start, soft landing | Elements entering |
+| `ease-in-out` | `cubic-bezier(0.42, 0, 0.58, 1)` | Symmetric swell | Movement between visible states |
+| Overshoot | `cubic-bezier(0.34, 1.56, 0.64, 1)` | Passes target, settles back | Playful pops, badges, cards |
+| `steps(4, jump-end)` | Four discrete jumps | No interpolation, holds then jumps | Sprite sheets, typewriter effects |
+
+## Steps and linear(): easing beyond smooth curves
+
+Not every easing is a smooth curve. The `steps()` function divides a segment into a fixed number of equal intervals and holds the value constant within each interval, jumping discretely between them. This is the right tool whenever interpolation itself is unwanted: animating a sprite sheet by shifting `background-position` frame by frame, revealing text character by character in a typewriter effect, or blinking a cursor with a hard on-off switch. The second argument, the jump term, controls where the jumps land. `jump-end` (the default, also written `end`) holds each value and jumps at the end of each interval, so the final value appears only at the very end of the segment. `jump-start` jumps immediately at the start of each interval, so the first step is skipped past at time zero. `jump-none` distributes the steps so that both the start and end values are held for a full interval, and `jump-both` adds a hold at both ends, effectively inserting extra pauses. The keywords `step-start` and `step-end` are shorthand for a single step with the corresponding jump behavior, handy for blinking and toggling.
+
+Because steps apply per segment like every other easing, combining offsets with steps gives fine control: a sprite animation can hold one frame longer by giving it a wider offset gap, or a loading indicator can tick through discrete states at uneven times. The important mental shift is that `steps()` is not a special animation mode; it is just another function mapping time progress to value progress, one whose graph is a staircase instead of a curve.
+
+The newer `linear()` easing function generalizes in the opposite direction. It accepts a list of progress values, optionally pinned to specific time percentages, and interpolates linearly between those points, producing a piecewise-linear easing curve with as many bends as you care to define. This makes it possible to approximate springs, bounces, and other physics-flavored motions that a single cubic Bézier cannot express, because a Bézier curve can overshoot only once, while a `linear()` function can oscillate with decaying amplitude like a real spring settling. Tools now generate `linear()` approximations of spring physics that you can paste into a stylesheet, and because it is still just an easing function, it can be declared on the element or inside individual keyframes, governing one segment at a time. A springy entrance, for example, can be a single segment from 0 to 100 percent whose easing is a `linear()` spring curve, replacing what used to require a dozen hand-tuned keyframe stops. Browser support for `linear()` is now broad in evergreen browsers, but as with any newer feature, it is worth confirming support for your audience and providing a Bézier fallback declaration before it, so older engines use the fallback and newer ones use the spring.
+
+<Callout title="Springs without JavaScript" tone="blue">
+A single cubic Bézier curve can overshoot only once, which is why CSS springs used to need many keyframe stops. The `linear()` easing function can describe a full decaying oscillation in one segment, so a spring entrance becomes one segment with a spring-shaped easing instead of a chain of hand-placed offsets.
+</Callout>
+
+## How properties interpolate across offsets
+
+So far we have spoken as if every property appears in every keyframe, but real animations are rarely that tidy. The actual rule is per property: for each animated property, the browser collects the keyframes that specify that property, sorts them by offset, and builds that property's own segment chain. A property mentioned only at 0 and 100 percent interpolates across the whole animation as a single segment, even if other properties have stops at 30, 55, and 80 percent. A property mentioned at 0, 60, and 100 percent has two segments with a boundary at 60 percent, regardless of what other properties do. This independence is powerful: an element can fade in over the first third of an animation while sliding for the full duration, simply by placing opacity keyframes at 0 and 33 percent and transform keyframes at 0 and 100 percent, all inside one `@keyframes` rule.
+
+Which easing governs a property's segment when the property's own offsets do not align with the keyframes that declare timing functions? The timing function is taken from the keyframe at the start of that property's segment — the keyframe whose offset begins the interval over which the property is interpolating. If a property interpolates from 0 to 100 percent while another property has a stop at 50 percent with its own timing function, the first property's single segment is governed by the timing function at the 0 percent keyframe (or the element default), and the 50 percent timing function affects only segments that begin at 50 percent for properties that actually have a segment boundary there. This follows naturally from the segment model, but it surprises people who expect a mid-animation timing function to reshape everything passing through that moment.
+
+Missing endpoints are filled in automatically. If a property has no keyframe at 0 percent, the browser constructs one from the element's current computed style — the value the property would have without the animation — and likewise for 100 percent. This is why an animation that only declares a 50 percent keyframe still works: the element eases from its natural style to the 50 percent style and back again, with two segments. It is also a common source of bugs, because the implicit keyframe captures the underlying style, so changing a base style later silently changes the animation's endpoints. Explicit 0 and 100 percent keyframes make animations self-contained and predictable, and most style guides recommend declaring them even when the values match the element's natural state.
+
+Interpolation itself depends on the property type. Lengths, numbers, and percentages blend numerically. Colors blend channel by channel in their color space. Transforms interpolate function by function when the transform lists match, and fall back to matrix decomposition when they do not, which can produce unexpected rotation paths if you are careless about keeping transform lists consistent across keyframes. Some properties are not interpolable at all and flip discretely at the segment's midpoint — or, more precisely, at the point where eased progress crosses one half, which means easing shifts the flip moment earlier or later in time. Visibility is the famous special case: it interpolates so that `visible` wins for any progress strictly between the endpoints, which is what makes fade-out-then-hide patterns work when `visibility` is keyframed alongside opacity.
+
+## A worked example: a card entrance with three segments
+
+Let us put the model to work on a realistic interface animation: a notification card that slides up from below, overshoots slightly, and settles, while fading in quickly at the start. The total duration is 600 milliseconds. We want the card to travel most of the distance fast, pass its resting position by a few pixels, and then ease back. Three transform stops accomplish this: at 0 percent the card is translated down 24 pixels and fully transparent; at 70 percent it has risen to 4 pixels above its resting place; at 100 percent it sits at zero. Opacity, however, should finish early, so it gets stops at 0 and 40 percent only, going from transparent to opaque, and then holds — remembering that a property with no later keyframe gets an implicit 100 percent keyframe from the natural style, which for opacity is fully opaque, so it simply stays there.
+
+Now the easing decisions. The first transform segment, from 0 to 70 percent, is the big travel; it should launch decisively and decelerate as it approaches the overshoot point, so an ease-out-quint style curve fits. That curve is declared inside the 0 percent keyframe, because that keyframe starts the segment. The second transform segment, from 70 to 100 percent, is the settle back down 4 pixels; it should be gentle and symmetric, so `ease-in-out` declared inside the 70 percent keyframe works well. The opacity segment runs from 0 to 40 percent and is governed by the timing function at the 0 percent keyframe — the same ease-out curve as the transform's first segment — which is fine here, since a fast-starting fade matches the fast-starting slide. If we wanted the fade eased differently from the slide, we would need to separate them into two animations on the element, each with its own keyframes and timing functions, because within one animation the easing belongs to the segment, not to the property.
+
+In code, the animation looks like this:
+
+```css
+@keyframes card-in {
+  0% {
+    opacity: 0;
+    transform: translateY(24px);
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  40% {
+    opacity: 1;
+  }
+  70% {
+    transform: translateY(-4px);
+    animation-timing-function: ease-in-out;
+  }
+  100% {
+    transform: translateY(0);
+  }
+}
+
+.card {
+  animation: card-in 600ms both;
+}
+```
+
+Notice what is not in the code: there is no timing function on the element, because both transform segments declare their own, and the opacity segment inherits the 0 percent curve by the segment-start rule. Notice also that the 40 percent keyframe declares no timing function, because no property has a segment starting at 40 percent except opacity's implicit segment from 40 to 100 percent, across which opacity does not change, so its easing is irrelevant. Reading keyframe code with the segment model in mind turns it from a list of snapshots into a readable description of motion: stops, legs, and the character of each leg.
+
+## Easing and the perception of motion
+
+Easing curves are not merely mathematical decoration; they encode assumptions about physics, and the human visual system is exquisitely sensitive to whether motion obeys those assumptions. Real objects have mass. They cannot start or stop instantaneously, because that would require infinite force. A linear animation therefore reads as robotic or weightless — appropriate for a conveyor belt or a loading spinner, wrong for almost anything that pretends to be a physical object. Ease-out reads as an object arriving with momentum and friction bringing it to rest. Ease-in reads as an object being pulled away by a growing force, like gravity. Ease-in-out reads as a deliberate, controlled movement, like a hand sliding a panel. When an interface animation feels "off" and nobody can say why, the cause is very often an easing curve that contradicts the physical story the rest of the design is telling.
+
+Duration and easing interact. Short animations, in the 150 to 250 millisecond range typical for micro-interactions, need pronounced curves to register at all, because there is little time to perceive gradual acceleration. Long animations can afford subtle curves, and indeed need them, because a strong ease-in over a full second leaves the element apparently frozen for the first half. Distance matters too: an element traveling across the whole screen with ease-in-out will reach very high peak velocity in the middle, which can feel violent, whereas the same curve over a 16-pixel nudge feels gentle. Design systems encode these relationships as tokens — a small set of named curves paired with duration scales — so that motion stays consistent across a product. The segment model helps here as well, because a token curve can be applied per segment, keeping the character of each leg consistent with the system's motion language.
+
+Overshoot deserves special mention because it is the most misused tool in the box. A small overshoot on an entering element signals elasticity and playfulness, and it draws the eye to the element's final position by bracketing it. But overshoot on text-bearing elements hurts readability during the settle, overshoot on large surfaces feels cartoonish, and overshoot combined with a long duration feels like the interface is wasting the user's time. The professional habit is restraint: overshoot measured in a few pixels or a degree or two, reserved for small elements and moments of delight, with plain ease-out doing the everyday work.
+
+<Callout title="Match the curve to the story" tone="green">
+Entering elements generally want ease-out, exiting elements want ease-in, and elements moving between two visible positions want ease-in-out. If a motion feels wrong, check whether the curve contradicts the physical story before you change the duration or the distances.
+</Callout>
+
+## Performance: easing is cheap, layout is not
+
+Easing computation itself is essentially free; evaluating a Bézier curve per frame is trivial arithmetic. What costs performance is which properties the eased values drive. Animating `transform` and `opacity` lets the browser composite the element on the GPU without repainting or reflowing the page, so those animations stay smooth even on modest hardware. Animating layout properties such as `width`, `height`, `top`, or `margin` forces layout recalculation on every frame, and animating paint properties such as `box-shadow` or `background-color` forces repaints. The easing curve cannot rescue an animation that thrashes layout; a beautifully eased width animation still janks. The standard practice is to express motion with transforms — translate instead of top and left, scale instead of width and height — and to reserve layout-property animation for cases where the layout genuinely must change and the affected subtree is small.
+
+Two related habits help. First, `will-change: transform` can promote an element to its own compositor layer ahead of the animation, avoiding a hitch on the first frame, but it consumes memory and should be applied sparingly and removed when the animation ends, not sprayed across a stylesheet. Second, keep keyframe animations declarative where possible rather than driving them from JavaScript timers, because the browser's animation engine runs on the compositor thread and stays smooth even when the main thread is busy. When JavaScript control is genuinely needed — scrubbing, physics, interruption handling — the Web Animations API exposes the same model programmatically: `element.animate()` accepts keyframes with offsets and per-keyframe easing, following exactly the rules described in this article, which means everything you learn about offset easing in CSS transfers directly to the API.
+
+## Accessibility: motion is optional for some users
+
+For users with vestibular disorders, large or fast motion on screen can cause genuine physical discomfort, including dizziness and nausea. The `prefers-reduced-motion` media query lets the operating system communicate that the user wants minimal animation, and respecting it is a baseline professional obligation, not an enhancement. The usual pattern is to wrap non-essential animations so they are disabled or replaced with gentle opacity fades under reduced motion, while keeping essential state changes instant and clear. A fade is generally considered safe; sliding, zooming, parallax, and spinning are the motions to remove. Easing plays a role here too: even where some motion remains, softer curves with lower peak velocity are gentler than snappy overshoots.
+
+```css
+@media (prefers-reduced-motion: reduce) {
+  .card {
+    animation: none;
+  }
+}
+```
+
+It is also worth remembering that animation should never be the only channel carrying information. If a card's entrance motion is the only signal that something new appeared, users who disable motion — or who simply look away — miss the message. Motion should reinforce a state change that is also evident from the static result.
+
+## Debugging animations in the browser
+
+Modern browser developer tools include an animations inspector that visualizes running animations as timelines, showing each keyframe offset as a marker and letting you scrub back and forth, slow playback down, and inspect the easing curve of each segment. This is the fastest way to diagnose the classic problems. If an element pauses at a stop, the inspector will show whether the pause comes from two adjacent keyframes holding the same value, from a steps function, or from an ease-in-out curve flattening at both ends of consecutive segments. If easing seems to apply to the wrong leg, scrubbing slowly makes the segment boundaries obvious. If a property jumps instead of blending, the inspector combined with the styles panel reveals whether the property is non-interpolable or whether its transform lists mismatch across keyframes.
+
+A low-tech debugging trick is worth knowing as well: temporarily set the duration to several seconds and add `animation-iteration-count: infinite` with `animation-direction: alternate`. Watching the motion in slow motion, forward and backward, exposes segment boundaries and easing character far more clearly than real-time playback. Many developers keep a utility class for exactly this purpose during development.
+
+## Common mistakes and how to avoid them
+
+The destination trap, discussed earlier, is mistake number one: declaring easing on the keyframe you are arriving at instead of the one you are leaving. Mistake number two is expecting one element-level ease-in-out to produce one smooth swell across a multi-stop animation, when in fact it produces a swell inside every segment; the fix is either fewer stops with a `linear()` spring curve, or per-segment easings chosen so the joins feel continuous — typically ease-out into a stop and ease-in out of it only when a genuine pause in velocity is wanted, and matching curves when the motion should flow through the stop without slowing. That last point is subtle and important: if an element should pass through an intermediate keyframe at full speed, the segment before it should end fast and the segment after it should start fast, which means ease-in on the first segment and ease-out on the second, the opposite of the bounce pattern. Velocity continuity at the joins is what makes multi-stop motion feel like one gesture instead of a series of hops.
+
+Mistake number three is forgetting implicit keyframes, so an animation's endpoints silently depend on the element's base styles. Mistake number four is animating layout properties and blaming the easing for the jank. Mistake number five is mismatched transform lists across keyframes, producing weird rotation or skew paths; keeping the same functions in the same order in every keyframe, even when some values are identity, keeps interpolation predictable. Mistake number six is using `steps()` with the wrong jump term and wondering why the first or last frame never shows; when a sprite animation seems to skip a frame, the jump term is the first place to look. Finally, there is the shorthand trap: in the `animation` shorthand, the first time value is the duration and the second is the delay, and a timing function keyword that collides with a keyframes name can be misparsed, which is one reason many teams prefer longhand properties for complex animations or choose keyframe names that cannot be confused with keywords.
+
+<Callout title="Velocity continuity at the joins" tone="amber">
+To flow through an intermediate keyframe without slowing down, end the incoming segment fast and start the outgoing segment fast: ease-in before the stop, ease-out after it. To bounce or pause at the stop, do the reverse. Most "jerky multi-stop animation" bugs are velocity discontinuities at the joins.
+</Callout>
+
+## Frequently asked questions
+
+### Why does ease-in-out make my multi-stop animation pulse at every keyframe?
+
+Because the element-level timing function is the default easing for every segment, not a single curve stretched over the whole animation. Each leg between neighboring offsets accelerates and decelerates independently, so the element slows near every stop. To get one continuous swell, either reduce the animation to a single segment and shape it with a `linear()` curve, or declare per-keyframe easings that keep velocity continuous through the intermediate stops.
+
+### Where exactly do I put animation-timing-function inside @keyframes?
+
+Inside the keyframe where the segment begins. A timing function declared in the 0 percent keyframe shapes the motion from 0 percent to the next offset; one declared in the 50 percent keyframe shapes the motion from 50 percent onward. A timing function in the 100 percent keyframe has no segment to govern and does nothing.
+
+### What happens if a property is missing from some keyframes?
+
+Each property builds its own segment chain from the keyframes that mention it. If a property has no 0 percent or 100 percent keyframe, the browser constructs one from the element's underlying computed style. This lets different properties animate over different portions of the timeline inside a single `@keyframes` rule, but it also means base-style changes can silently alter your animation, so explicit endpoints are safer.
+
+### How is steps() different from a very fast easing curve?
+
+A fast curve still interpolates continuously; `steps()` does not interpolate at all. It holds each value for an equal slice of the segment and jumps discretely, which is what sprite-sheet animation, typewriter effects, and blinking cursors need. The jump term — `jump-start`, `jump-end`, `jump-none`, or `jump-both` — controls whether jumps happen at the start or end of each slice and whether the endpoints are held.
+
+### Can one easing curve make an element overshoot and bounce several times?
+
+A cubic Bézier curve can overshoot only once, because its shape allows a single excursion past the target. For a decaying multi-bounce spring, use the `linear()` easing function, which describes a piecewise-linear curve with many bends and can approximate spring physics within a single segment. Provide a Bézier fallback declaration first for older browsers.
+
+### Does easing affect the values at the keyframes themselves?
+
+No. Easing only redistributes progress inside a segment; at each offset, the element's style is exactly what that keyframe declares. This is also why fill modes hold precisely the declared endpoint values, and why changing an easing curve never changes where an animation starts or ends, only how it travels.
+
+## Conclusion
+
+CSS keyframe offset easing becomes predictable the moment you replace the picture of one motion with one curve by the picture of a chain of segments, each with its own start value, end value, duration, and easing. Offsets place the segment boundaries in time. The timing function on the keyframe that starts a segment — or the element-level default when the keyframe is silent — reshapes progress within that segment, whether through a named preset, a custom cubic Bézier curve with overshoot, a discrete `steps()` staircase, or a piecewise `linear()` spring. Properties interpolate independently across their own offset chains, missing endpoints are borrowed from the element's base style, and velocity continuity at the joins decides whether multi-stop motion feels like one gesture or a series of hops. Layer on the practical disciplines — transform and opacity for performance, reduced-motion respect for accessibility, and the animations inspector for debugging — and you have complete, intentional control over how interface motion feels. This article was written by Ayman AL Aziz for ByteHandbook, part of the MeridianParagon family of tools and resources for builders on the web.
+
+## Free tools from MeridianParagon
+
+- [CSS Grid and Flexbox Generator](https://meridianparagon.com/css-grid-flexbox-generator)
+- [Box Shadow Generator](https://meridianparagon.com/box-shadow-generator)
+- [Gradient Maker](https://meridianparagon.com/gradient-maker)
+- [HTML Minifier](https://meridianparagon.com/html-minifier)
+- [CSS Minifier](https://meridianparagon.com/css-minifier)
