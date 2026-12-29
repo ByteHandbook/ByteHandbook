@@ -1,0 +1,185 @@
+import { Callout } from '@/components/Callout';
+
+## An error message is a story told in layers
+
+Every nontrivial Go program eventually produces an error that has traveled. A file failed to open deep inside a storage package; the repository layer noticed and added the record it was trying to load; the service layer added the operation it was performing; the HTTP handler finally turned the whole thing into a response and a log line. When that log line reads `load user profile: read config: open /etc/app/config.yaml: no such file or directory`, you are looking at the visible surface of error wrapping — Go's mechanism for attaching context to a failure while preserving the original cause underneath, so that code further up the stack can both explain what happened to a human and programmatically ask what, exactly, went wrong. Error wrapping arrived in its modern form with Go 1.13, which added the `%w` verb to `fmt.Errorf` and the `errors.Is`, `errors.As`, and `errors.Unwrap` functions, and it was extended in Go 1.20 with support for wrapping multiple errors at once and joining errors into trees. Understanding how wrapping actually works — what data structure it builds, how inspection walks that structure, where the sharp edges are, and when wrapping is the wrong tool — is one of the highest-leverage pieces of Go knowledge a working programmer can have, because errors are not an edge case in Go; they are the primary control-flow mechanism for failure, and wrapping is how failure information survives the journey from where it happened to where it is handled.
+
+This article explains Go error wrapping from the ground up. We will look at why plain error strings lose information, how `%w` builds a chain of errors linked by an `Unwrap` method, how `errors.Is` and `errors.As` traverse that chain to match sentinel values and extract typed errors, how custom error types participate, how multiple wrapping and `errors.Join` turn chains into trees, and how to design wrapping discipline across package boundaries so that context accumulates without leaking implementation details. We will also cover the common mistakes — comparing wrapped errors with `==`, wrapping with `%v` by accident, wrapping nil, double-wrapping the same context at every layer — along with performance considerations and testing strategies. By the end you should be able to predict, for any wrapped error, exactly what its message will say, what `errors.Is` and `errors.As` will find inside it, and whether wrapping it was a good idea in the first place.
+
+![Nested translucent layers wrapping around a glowing core error, connected by chain links with an inspection beam tracing the chain to its root cause](/images/how-go-error-wrapping-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Error wrapping in Go attaches context to a failure with `fmt.Errorf("...: %w", err)` while keeping the original error reachable through an `Unwrap` chain, so `errors.Is` can test for a specific cause and `errors.As` can extract a typed cause anywhere inside the chain — context for humans, structure for code, in a single value.
+</Callout>
+
+## Why plain error strings are not enough
+
+Before Go 1.13, the idiomatic way to add context to an error was string formatting: `fmt.Errorf("read config: %v", err)`. The resulting message reads beautifully, but something crucial is destroyed in the process. The original error value — which might have been `os.ErrNotExist`, or a typed error carrying a status code, a retry hint, or the name of the missing file — is flattened into text. Once flattened, the only way for a caller to react programmatically is to match substrings of the message, a brittle practice that breaks the moment anyone rewords a message, translates it, or wraps it in additional context. Programs ended up either giving up on reacting to specific failures or maintaining fragile string-matching logic that nobody dared to touch.
+
+The alternative pre-1.13 style was to return the raw error untouched so callers could compare it with `==` or type-assert it, but then the error arrived at the top of the stack with no indication of which operation produced it. A bare `no such file or directory` in a log tells you almost nothing: which file, opened by which subsystem, during which request? Developers were forced to choose between context and inspectability, and whichever they chose, the other suffered.
+
+Wrapping dissolves that trade-off by making the error a small data structure instead of a flat string. When you write `fmt.Errorf("read config: %w", err)`, you create a new error value whose message includes the context and the inner message, and which additionally holds a reference to the inner error itself. The inner error may itself be a wrapped error holding a reference to something deeper, forming a chain that ends at a root cause. The message you print is the concatenation of every layer's context, read from outermost to innermost; the structure you inspect is the chain of values, walked from outermost to innermost. Both views are derived from the same object, so they can never drift apart.
+
+This design reflects a broader philosophy in Go's error handling: errors are values, and like other values they can be composed, wrapped, and inspected with ordinary code. There is no exception mechanism, no hidden stack unwinding, no separate channel for failure metadata. A wrapped error is just a struct with a message and a pointer to another error, and the standard library provides the traversal functions. Once you internalize that simple model — a linked list of errors, each with a message and an optional child — everything else about wrapping follows naturally.
+
+## The mechanics of %w and the Unwrap chain
+
+The `%w` verb is the heart of the mechanism. In a call such as `fmt.Errorf("open %s: %w", path, err)`, the `%w` consumes the error argument, formats its message into the resulting string exactly as `%v` would, and — unlike `%v` — stores the error value itself inside the returned error. The returned value is of an unexported type in the `fmt` package that implements both the `error` interface and an additional method, `Unwrap() error`, which returns the stored inner error. That single method is the entire contract: any error type that implements `Unwrap() error` participates in wrapping, whether it was created by `fmt.Errorf` or defined by hand in your own package.
+
+The `errors.Unwrap` function exposes one step of this chain: given an error, it returns the result of calling its `Unwrap` method if it has one, or nil if it does not. Repeatedly unwrapping walks the chain layer by layer until reaching an error with no `Unwrap` method or one whose `Unwrap` returns nil — the root cause. It is worth emphasizing that `Unwrap` is a convention discovered through an interface, not a requirement imposed by the `error` type itself. The `error` interface still has exactly one method, `Error() string`. Wrapping layers an optional structural protocol on top, and the inspection functions in the `errors` package are written against that protocol.
+
+A few mechanical details matter in practice. First, `%w` may appear only with an error operand; using it with a non-error value produces a formatting artifact rather than a wrapped error, and `go vet` will flag the mistake. Second, since Go 1.20, a single `fmt.Errorf` call may contain multiple `%w` verbs, producing an error that unwraps to several children — we will examine that tree-shaped variant later. Third, wrapping a nil error with `%w` does not produce nil; it produces a non-nil error whose message contains `%!w(<nil>)`, which is almost never what you want, and is a classic source of bugs when wrapping happens unconditionally. The safe pattern is to check `if err != nil` before wrapping, or to structure the code so wrapping only occurs on the failure path.
+
+The message format deserves attention too. By convention, context is added as a prefix separated by a colon and a space: `"read config: %w"`. Reading the final message left to right moves from the outermost operation to the innermost cause, mirroring how you would describe the failure in a sentence: "loading the profile failed because reading the config failed because the file does not exist." Keeping context phrases short, lowercase, and free of trailing punctuation makes these composite messages read cleanly and keeps log output greppable. The convention is social rather than enforced, but codebases that follow it produce error messages that are genuinely pleasant to debug at 3 a.m.
+
+## errors.Is: asking whether a cause is in the chain
+
+If wrapping builds the chain, `errors.Is` is how you interrogate it. The call `errors.Is(err, os.ErrNotExist)` answers the question: is `os.ErrNotExist` anywhere in this error's chain, including the error itself? It walks the chain from the outermost layer inward, comparing each layer for equality with the target. If a layer defines an `Is(target error) bool` method, that method is consulted as well, allowing an error type to declare equivalence with a sentinel it does not literally contain — for example, a custom "record missing" error that reports itself as matching `sql.ErrNoRows`. The walk stops at the first match or when the chain ends.
+
+This replaces the old `err == os.ErrNotExist` comparison, which only worked when the sentinel reached the caller completely unwrapped — precisely the situation wrapping is designed to move beyond. The moment any intermediate layer adds context, `==` fails silently and the caller's special-case handling stops triggering, often without anyone noticing until production behavior changes. Migrating comparisons to `errors.Is` is therefore not a style preference; it is a correctness requirement in any codebase that wraps. A useful mental rule: `==` asks "is this error exactly that value," while `errors.Is` asks "did this failure happen because of that cause," and the second question is almost always the one you mean.
+
+Sentinel errors — package-level variables like `io.EOF`, `sql.ErrNoRows`, or your own `ErrNotFound` — are the natural targets for `errors.Is`. Because sentinels are part of a package's public API, they should be chosen deliberately: exporting a sentinel commits you to a category of failure that callers may depend on, and wrapping it anywhere inside your package effectively publishes that category through every error that contains it. That is usually desirable — it is how `os` lets callers distinguish "not exist" from "permission denied" without knowing which syscall failed — but it should be a conscious design decision rather than an accident of implementation. If an internal sentinel is not meant for callers, do not wrap it into errors that escape the package; translate it into a public category or a plain message at the boundary.
+
+There is a subtlety in how `errors.Is` handles comparability. It only performs the equality comparison when the target's dynamic type is comparable, guarding against panics from comparing values that contain slices or maps. Custom error types that implement `Is` should keep the method cheap and side-effect free, since it may be called for every layer of every chain the program inspects, including in hot paths like request handlers deciding whether to return a 404 or a 500.
+
+## errors.As: extracting a typed error from the chain
+
+Where `errors.Is` matches a specific value, `errors.As` matches a type. You pass it a pointer to a variable of the error type you are looking for, and it walks the chain looking for the first error whose concrete type is assignable to that variable's type; if found, it assigns the error to your variable and returns true. The canonical example is extracting a `*os.PathError` to learn which path and operation failed, or a `*net.DNSError` to check whether a lookup failure was temporary. In your own code, typed errors are how you attach structured data to a failure — an HTTP status code, a field name for a validation error, a retry-after duration — while still allowing intermediate layers to wrap the error in context.
+
+```go
+var pathErr *os.PathError
+if errors.As(err, &pathErr) {
+    log.Printf("operation %s failed on %s", pathErr.Op, pathErr.Path)
+}
+```
+
+Like `Is`, the `As` mechanism has an optional hook: an error type may implement `As(target any) bool` to provide a value that is not literally present in the chain, which is occasionally useful for presenting a simplified view of a complex internal error. The target argument must be a non-nil pointer to either a type implementing `error` or an interface type; passing anything else panics, which is a deliberate choice to surface programmer error immediately rather than fail silently. Since Go 1.18, the pattern is also commonly wrapped in small generic helpers, but the underlying walk is the same.
+
+Choosing between a sentinel and a typed error is a design decision about how much information callers need. If the caller only needs to know which category of failure occurred — not found, conflict, unauthorized — a sentinel checked with `errors.Is` is enough and keeps the API surface small. If the caller needs data to act — which field failed validation, how long to wait before retrying, which shard was unreachable — a typed error extracted with `errors.As` is the right tool. Many mature packages offer both: typed errors for detail, and `Is` methods on those types so they also match the package's sentinel categories. The combination gives callers a choice of granularity without forcing them to parse messages.
+
+<Callout title="Is for categories, As for data" tone="blue">
+Reach for `errors.Is` when the question is "what kind of failure was this?" and `errors.As` when the question is "what are the details of this failure?" If you find yourself type-asserting an error directly with `err.(*MyError)`, that is a sign the code predates wrapping or forgot about it — the assertion will break as soon as any layer adds context, while `errors.As` keeps working.
+</Callout>
+
+## Custom error types that wrap
+
+Nothing about wrapping requires `fmt.Errorf`. Any type with an `Error() string` method is an error, and any error type with an `Unwrap() error` method is a wrapping error. Defining your own wrapping type is worthwhile when the context you are adding is structured rather than textual — when callers might want the operation name, the entity ID, or the attempt count as data rather than as part of a message. A typical shape stores the context fields plus the inner error, formats them in `Error`, and returns the inner error from `Unwrap`:
+
+```go
+type OpError struct {
+    Op  string
+    ID  string
+    Err error
+}
+
+func (e *OpError) Error() string {
+    return fmt.Sprintf("%s %s: %v", e.Op, e.ID, e.Err)
+}
+
+func (e *OpError) Unwrap() error { return e.Err }
+```
+
+With that definition, `errors.Is` and `errors.As` traverse through `OpError` transparently: a sentinel wrapped inside it is still findable, and the `OpError` itself is extractable with `errors.As` by any caller who wants the operation and ID. This composability is the real power of the protocol-based design. Layers written by different teams, in different packages, at different times, all interoperate because they agree on two tiny interfaces.
+
+Two implementation details separate robust custom types from fragile ones. First, decide whether the type is used as a value or a pointer, and be consistent: `errors.As` matches the exact concrete type, so if some code paths produce `OpError` and others produce `*OpError`, callers must check for both, which they will forget to do. Pointer receivers are the common convention because they avoid copying and give a clear identity. Second, make the `Error` method safe on a partially constructed value. Error formatting happens in logging paths, panic handlers, and test failures — exactly the moments when a secondary panic inside `Error` does the most damage. If the inner error can be nil, format defensively.
+
+It is also worth knowing when not to define a custom type. If the context is purely for human readers and no caller will ever extract it programmatically, `fmt.Errorf` with `%w` is simpler, shorter, and just as effective. Custom types earn their keep when the data has programmatic consumers; otherwise they are ceremony. A good rule of thumb is to start with `fmt.Errorf`, and promote to a typed error when a real caller needs the fields — the wrapping chain makes that promotion safe, because existing `errors.Is` checks keep working unchanged.
+
+## Wrapping multiple errors: trees instead of chains
+
+Real failures are not always singular. A validation pass may find five problems at once; a cleanup routine may fail to close three resources; a fan-out to several replicas may collect an error from each. Before Go 1.20, representing "several errors happened" required either picking one and discarding the rest, or hand-rolling a multi-error type that the standard inspection functions could not see inside. Go 1.20 generalized the protocol: an error may implement `Unwrap() []error`, returning multiple children, and `errors.Is` and `errors.As` traverse the resulting tree depth-first, checking every branch.
+
+Two standard-library entry points produce such trees. The first is `errors.Join`, which takes any number of errors, discards the nil ones, and returns a single error whose message is the children's messages joined by newlines and whose `Unwrap() []error` returns all of them. If every argument is nil, `Join` returns nil, which makes it safe to use unconditionally in cleanup paths. The second is `fmt.Errorf` with multiple `%w` verbs, which wraps several errors under one contextual message — useful when a failure genuinely has two causes, such as an operation that failed and the rollback that also failed, where both facts matter and neither should swallow the other.
+
+Tree-shaped errors change how inspection behaves in ways worth understanding. `errors.Is` now answers "is this cause anywhere in the tree," which is exactly right for validation errors: a caller can ask whether any of the collected problems was a particular sentinel. `errors.As` returns the first matching error in traversal order, which means that if a joined error contains two typed errors of the same type, only the first is extracted; callers who need all of them must walk the tree themselves, typically by unwrapping manually or by defining their own traversal. Message formatting also changes character: joined messages contain newlines, so a joined error printed into a single log line becomes a multi-line entry. That is often desirable for validation reports and surprising in structured logging, so it pays to decide where in your stack joining happens and how the result will be rendered.
+
+The design guidance mirrors the chain case. Join errors when the failures are independent and each deserves visibility; wrap with multiple `%w` when there is a primary failure and secondary failures that provide context about recovery. Do not join errors merely to avoid choosing — a tree that mixes unrelated failures from different abstraction levels is as confusing as a chain that does. And remember that every error you join remains inspectable, so joining internal errors into a value that escapes your package publishes all of their sentinels and types to callers, with the same API-commitment implications as wrapping.
+
+## Wrapping discipline across package boundaries
+
+The hardest questions about wrapping are not mechanical but architectural: where should context be added, how much, and when should an error be translated instead of wrapped? A useful starting principle is that each layer should add the context that only it knows. The storage package knows the file path; the repository knows which record it was loading; the service knows which user request it was serving. If each layer contributes its unique fact exactly once, the final message reads as a coherent narrative. If layers repeat each other's context — "load user: load user: get user: ..." — the message becomes noise, and the repetition usually signals that boundaries between layers are blurry.
+
+The second principle concerns abstraction boundaries. Wrapping exposes the inner error to inspection, which means wrapping an error from a lower layer effectively leaks that layer's error vocabulary — its sentinels and types — to every caller above. Within a single application this is usually fine and often valuable. At a public package boundary, it is an API decision: if your package wraps a database driver's errors with `%w`, your callers can `errors.As` their way to driver-specific types, and you can never change drivers without breaking them. The alternative at such boundaries is translation: inspect the inner error, then return your own sentinel or typed error that describes the failure in your package's vocabulary, using `%v` (or no inner reference at all) so the implementation detail stays hidden. Mature libraries are deliberate about this choice in both directions — the standard library wraps generously where the inner vocabulary is stable and meaningful, and translates where it is not.
+
+A related discipline is deciding which failures are errors at all versus expected outcomes. "Record not found" in a lookup API might be a sentinel error, a boolean return, or a nil result depending on how routine it is. Wrapping cannot fix a muddled contract; it can only preserve information faithfully. Similarly, wrapping should not be used to smuggle control flow: if a caller is expected to branch on a condition routinely, that condition deserves a clear sentinel or typed error documented in the API, not a message substring that happens to survive wrapping.
+
+Finally, context should be added where the error is handled or propagated, not both. A common anti-pattern is logging the error at every layer and also returning it wrapped, producing five log lines for one failure, each with partial context. The cleaner convention is: wrap and return, letting the layer that finally handles the failure log it once with the full chain. The chain exists precisely so that intermediate layers do not need to log defensively — the information they would have logged is preserved in the value itself.
+
+| Technique | Preserves cause for `Is`/`As` | Typical use |
+| --- | --- | --- |
+| `fmt.Errorf("ctx: %w", err)` | Yes | Adding human context while keeping the cause inspectable |
+| `fmt.Errorf("ctx: %v", err)` | No | Translating at a boundary; hiding implementation details |
+| Custom type with `Unwrap` | Yes | Structured context callers may extract programmatically |
+| `errors.Join(err1, err2)` | Yes, all branches | Several independent failures reported together |
+| Returning `err` unchanged | Yes | No new context to add; pass-through layers |
+| New sentinel via `errors.New` | Not applicable | Defining a failure category in your package's API |
+
+## Common mistakes and how to avoid them
+
+The most frequent wrapping bug is using `%v` where `%w` was intended, or the reverse. With `%v`, the message looks identical, tests that check message substrings pass, and everything appears fine — until a caller tries `errors.Is` and finds nothing. The reverse mistake, wrapping with `%w` at a boundary where the inner error was supposed to stay private, leaks implementation types into your API. Because the two verbs differ by one character and produce identical messages, code review should treat every `%w` and `%v` in an error format as a deliberate decision worth a glance, and `go vet`'s printf checks should be enabled to catch malformed usages.
+
+The second classic mistake is comparing wrapped errors with `==` or direct type assertions. This code works in unit tests, where errors are often constructed bare, and fails in production, where they arrive wrapped. The fix is mechanical — `errors.Is` for values, `errors.As` for types — and linters exist that flag direct comparisons against sentinel errors. A related mistake is checking `err != nil` after wrapping unconditionally: since `fmt.Errorf` with a nil `%w` operand returns a non-nil error, code that wraps first and checks later manufactures failures out of successes. Wrap only on the failure path.
+
+Third is context-free or redundant wrapping. `fmt.Errorf("error: %w", err)` adds nothing; `fmt.Errorf("failed to load user: %w", err)` where the caller also wraps with "failed to load user" adds repetition. Good context names the operation and the key parameters — the ID, the path, the address — without restating what the inner message already says. It also avoids embedding sensitive data: error messages end up in logs, and wrapping a full request payload or a credential into a message that will be logged at the top of the stack is a data-leak vector that is easy to create accidentally and hard to audit later. Wrap identifiers, not secrets.
+
+Fourth is wrapping errors that are not yours to wrap — in particular, wrapping `context.Canceled` or `context.DeadlineExceeded` in ways that obscure them, or failing to wrap them so callers cannot distinguish cancellation from genuine failure. The convention is to preserve these sentinels through wrapping so that `errors.Is(err, context.Canceled)` works at every level; handlers rely on it to avoid logging client disconnects as server errors. When a function returns because its context expired, returning `ctx.Err()` directly or wrapping it with operation context are both acceptable, but converting it into a generic failure message is not.
+
+<Callout title="Review checklist for wrapped errors" tone="green">
+For each `%w` in a diff, ask three questions. Does the context add a fact this layer uniquely knows? Is it acceptable for callers to inspect the inner error's sentinels and types — that is, is this inside one application, or a public boundary where translation would be better? And does any caller compare this error with `==` or a type assertion that wrapping would silently break? Those three questions catch the overwhelming majority of wrapping defects.
+</Callout>
+
+## Performance and allocation considerations
+
+Wrapping is not free, but it is cheap in the ways that matter and expensive only where you would expect. Each `fmt.Errorf` call with `%w` allocates: the formatted message string, the wrapper struct, and the interface boxing of the arguments. In a typical request path where errors are exceptional, these allocations are irrelevant — the failure path is already paying for logging, retries, or response rendering that dwarf a few small allocations. The calculus changes in code where errors are routine control flow executed millions of times, such as parsers probing alternatives or iterators signaling exhaustion with `io.EOF`. There, wrapping every expected "error" can add measurable garbage-collection pressure, and the remedy is usually to redesign so expected outcomes are not errors, rather than to micro-optimize the wrapping itself.
+
+Inspection cost is proportional to chain length. `errors.Is` and `errors.As` walk layer by layer, so a chain of fifty wrappers costs fifty comparisons and fifty interface method calls — still trivial in absolute terms, but a reason to keep chains shallow and meaningful rather than wrapping at every function boundary reflexively. Deep chains are usually a symptom of layers adding context they do not uniquely own. If a chain grows beyond roughly five or six layers, it is worth asking which layers are earning their place.
+
+One more practical consideration is message construction. `fmt.Errorf` formats eagerly: the full message string is built when the error is created, even if nobody ever prints it. For errors created on hot paths with expensive formatting arguments, a custom type that formats lazily in its `Error` method can defer that cost until the message is actually needed. This is rarely necessary, but it is a clean escape hatch that the protocol-based design makes available without changing any caller code, since inspection goes through `Unwrap` rather than the message.
+
+## Testing wrapped errors
+
+Tests should assert on structure, not strings. A test that checks `err.Error() == "load user: read config: no such file or directory"` breaks when anyone improves a message, and it verifies the least important property of the error. The durable assertions are: the error is non-nil; `errors.Is` finds the expected sentinel; `errors.As` extracts the expected type with the expected fields; and, where the message genuinely matters for operators, it contains the key context substrings. This style of test survives refactoring of messages and intermediate layers while still pinning down the contract callers depend on.
+
+It is equally important to test the negative space: that an error translated at a package boundary does not expose the inner sentinel, if hiding it was the design intent; that joining preserves every branch; that wrapping nil never happens on success paths. Table-driven tests suit this well, with cases constructing errors through the real code paths rather than hand-assembling chains, so the tests verify the wrapping the program actually performs. When a bug report involves an error that `errors.Is` failed to match, the regression test should reproduce the full chain from the failing scenario, because the defect is almost always a `%v` hiding somewhere in the middle of it.
+
+## Frequently asked questions
+
+### What is the difference between %w and %v in fmt.Errorf?
+
+Both verbs format the error's message into the resulting string identically. The difference is structural: `%w` also stores the error value inside the returned error, reachable through its `Unwrap` method, so `errors.Is` and `errors.As` can find it. `%v` keeps only the text and discards the value. Use `%w` when callers should be able to inspect the cause, and `%v` when you are deliberately translating an error at a boundary and hiding the implementation detail behind your own message.
+
+### When should I use errors.Is instead of comparing with ==?
+
+Whenever the error might have been wrapped — which, in any codebase that adds context, is effectively always. `err == target` only succeeds if the sentinel reached you completely unwrapped, so it silently stops working the moment an intermediate layer adds context. `errors.Is(err, target)` walks the whole chain and answers whether the target caused the failure, which is the question callers almost always mean to ask.
+
+### Can I wrap an error more than once, and how deep should chains get?
+
+Yes — wrapping a wrapped error is the normal case, with each layer adding the context it uniquely knows. There is no hard limit, but chains beyond five or six layers usually indicate redundant context or blurry layer boundaries. Every layer should contribute a distinct fact: the operation, the identifier, the resource. If two adjacent layers would add the same words, one of them should return the error unchanged.
+
+### What does errors.Join do, and when should I use it?
+
+`errors.Join` combines several errors into one value whose message lists all of them and whose unwrap returns all of them, so `errors.Is` and `errors.As` can search every branch. Use it when independent failures all deserve reporting — validation problems, multiple cleanup failures, errors from parallel workers. It discards nil arguments and returns nil if all are nil, making it safe in deferred cleanup. For a primary failure plus a secondary recovery failure, `fmt.Errorf` with two `%w` verbs expresses the relationship under one contextual message.
+
+### Should I define custom error types or just use fmt.Errorf?
+
+Start with `fmt.Errorf` and `%w`; it covers the common case of adding human-readable context while preserving the cause. Define a custom type when callers need structured data from the failure — a status code, a field name, a retry delay — extractable with `errors.As`. Because both approaches participate in the same `Unwrap` protocol, you can promote a `fmt.Errorf` wrap to a typed error later without breaking existing `errors.Is` checks.
+
+### Does wrapping leak implementation details to callers?
+
+It can, and at public package boundaries that is a deliberate API decision. Wrapping with `%w` lets callers inspect inner sentinels and types, committing you to those details. If the inner error comes from a dependency you might replace, translate instead: inspect it yourself and return your own sentinel or typed error, using `%v` or no reference to the original. Inside a single application, wrapping freely is usually the right default.
+
+## Conclusion
+
+Go error wrapping is a small mechanism with outsized consequences. A single verb, `%w`, turns a flat message into a chain of values; two traversal functions, `errors.Is` and `errors.As`, let callers ask that chain what kind of failure occurred and what its details are; an optional `Unwrap` method lets any custom type join the protocol; and multi-error wrapping generalizes chains into trees for failures that arrive in groups. The result is that context and inspectability stop competing: every layer can say what it was doing, and the layer that finally handles the failure can still determine exactly what went wrong and react accordingly.
+
+The craft lies in discipline rather than mechanics. Add the context only your layer knows. Wrap freely inside an application and translate deliberately at public boundaries. Compare with `errors.Is`, extract with `errors.As`, test structure rather than strings, and treat every `%w` versus `%v` choice as the API decision it is. Do those things and your error messages become what they should be: a readable story of the failure for the human on call, backed by a precise structure for the code that has to respond to it. Few features in Go reward careful use as reliably as this one, because failure is where programs are judged — and wrapping is how a Go program explains itself when it matters most.
+
+## Free tools from MeridianParagon
+
+Working with Go code, structured data, and text every day is easier with small, focused utilities. MeridianParagon offers free browser-based tools that pair naturally with the workflows in this article:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code before sharing or reviewing it.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed structs and classes for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — build and debug regular expressions against sample text interactively.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — pretty-print SQL queries so they are easy to read and review.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes of text for checksums and verification.

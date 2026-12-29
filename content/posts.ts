@@ -1,3 +1,23 @@
+import HowMicroringShuffleNetworkSwitchesWork from './posts/how-microring-shuffle-network-switches-work.mdx';
+import HowPlatinumHydrogenBatteryStorageWorks from './posts/how-platinum-hydrogen-battery-storage-works.mdx';
+import HowPromptInjectionDefenseLayersWork from './posts/how-prompt-injection-defense-layers-work.mdx';
+import HowNfcEPaperFleetDisplaySystemsWork from './posts/how-nfc-e-paper-fleet-display-systems-work.mdx';
+import HowCssScrollTimelineRangeInversionWorks from './posts/how-css-scroll-timeline-range-inversion-works.mdx';
+import HowWitnessIdentityAttestationPoliciesWork from './posts/how-witness-identity-attestation-policies-work.mdx';
+import HowDenseContextHashingInCompressionWorks from './posts/how-dense-context-hashing-in-compression-works.mdx';
+import HowUltrasonicHornAmplitudeProfilingWorks from './posts/how-ultrasonic-horn-amplitude-profiling-works.mdx';
+import HowGoNativeErrorHandlingWorks from './posts/how-go-native-error-handling-works.mdx';
+import HowOfflineBanditEstimatorDiagnosticsWork from './posts/how-offline-bandit-estimator-diagnostics-work.mdx';
+import HowMicroringClosNetworkSwitchesWork from './posts/how-microring-clos-network-switches-work.mdx';
+import HowSilverHydrogenBatteryStorageWorks from './posts/how-silver-hydrogen-battery-storage-works.mdx';
+import HowAdversarialPromptingWorks from './posts/how-adversarial-prompting-works.mdx';
+import HowNfcEPaperLogisticsDisplaySystemsWork from './posts/how-nfc-e-paper-logistics-display-systems-work.mdx';
+import HowCssScrollTimelineRangeClampingWorks from './posts/how-css-scroll-timeline-range-clamping-works.mdx';
+import HowWitnessIdentityVerificationPoliciesWork from './posts/how-witness-identity-verification-policies-work.mdx';
+import HowDenseContextModelsInCompressionWork from './posts/how-dense-context-models-in-compression-work.mdx';
+import HowUltrasonicHornAmplitudeControlSystemsWork from './posts/how-ultrasonic-horn-amplitude-control-systems-work.mdx';
+import HowRustNativeErrorHandlingWorks from './posts/how-rust-native-error-handling-works.mdx';
+import HowOfflineBanditEvaluationMethodsWork from './posts/how-offline-bandit-evaluation-methods-work.mdx';
 import HowMicroringBenesNetworkSwitchesWork from './posts/how-microring-benes-network-switches-work.mdx';
 import HowCopperHydrogenBatteryStorageWorks from './posts/how-copper-hydrogen-battery-storage-works.mdx';
 import HowRedTeamPromptingWorks from './posts/how-red-team-prompting-works.mdx';
@@ -709,6 +729,166 @@ const AUTHOR = 'ByteHandbook Team';
 const INITIALS = 'BH';
 
 export const posts: Post[] = [
+  {
+    slug: 'how-microring-shuffle-network-switches-work',
+    tags: ['silicon photonics', 'microring resonators', 'shuffle networks', 'optical switching'],
+    title: 'How Microring Shuffle Network Switches Work',
+    description: 'How microring shuffle network switches route light through Omega-style permutation stages, covering resonance tuning, wavelength routing, loss, crosstalk, and scaling.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-microring-shuffle-network-switches-work.jpg', popular: 90, Content: HowMicroringShuffleNetworkSwitchesWork,
+  },
+  {
+    slug: 'how-platinum-hydrogen-battery-storage-works',
+    tags: ['batteries', 'energy storage', 'hydrogen', 'electrochemistry'],
+    title: 'How Platinum-Hydrogen Battery Storage Works',
+    description: 'How platinum-hydrogen batteries store energy in a reversible hydrogen and oxygen reaction with platinum catalysis, covering efficiency, platinum scarcity, safety, and degradation.',
+    category: 'Technology', date: '2026-12-29', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-platinum-hydrogen-battery-storage-works.jpg', popular: 90, Content: HowPlatinumHydrogenBatteryStorageWorks,
+  },
+  {
+    slug: 'how-prompt-injection-defense-layers-work',
+    tags: ['ai security', 'prompt injection', 'llm safety', 'defense in depth'],
+    title: 'How Prompt Injection Defense Layers Work',
+    description: 'How layered defenses against prompt injection combine instruction hierarchy, input isolation, tool permissions, output validation, and monitoring to contain untrusted instructions.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-prompt-injection-defense-layers-work.jpg', popular: 90, Content: HowPromptInjectionDefenseLayersWork,
+  },
+  {
+    slug: 'how-nfc-e-paper-fleet-display-systems-work',
+    tags: ['e-paper', 'nfc', 'fleet management', 'displays'],
+    title: 'How NFC E-Paper Fleet Display Systems Work',
+    description: 'How NFC e-paper fleet display systems update bistable signs with harvested energy, covering display physics, fleet software, security, and operational limits.',
+    category: 'Technology', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-nfc-e-paper-fleet-display-systems-work.jpg', popular: 90, Content: HowNfcEPaperFleetDisplaySystemsWork,
+  },
+  {
+    slug: 'how-css-scroll-timeline-range-inversion-works',
+    tags: ['css', 'scroll-driven animations', 'animation-timeline', 'web platform'],
+    title: 'How CSS Scroll Timeline Range Inversion Works',
+    description: 'How CSS scroll timeline range inversion happens when named ranges flip on tall subjects, covering range geometry, phase behavior, deliberate inversion, and debugging.',
+    category: 'Web Development', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scroll-timeline-range-inversion-works.jpg', popular: 90, Content: HowCssScrollTimelineRangeInversionWorks,
+  },
+  {
+    slug: 'how-witness-identity-attestation-policies-work',
+    tags: ['transparency logs', 'witnesses', 'attestation', 'supply chain security'],
+    title: 'How Witness Identity Attestation Policies Work',
+    description: 'How witness identity attestation policies bind transparency log witnesses to keys and quorums, covering cosignatures, freshness, rotation, revocation, and collusion limits.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-witness-identity-attestation-policies-work.jpg', popular: 90, Content: HowWitnessIdentityAttestationPoliciesWork,
+  },
+  {
+    slug: 'how-dense-context-hashing-in-compression-works',
+    tags: ['compression', 'context modeling', 'hashing', 'algorithms'],
+    title: 'How Dense Context Hashing in Compression Works',
+    description: 'How dense context hashing maps rich compression contexts into compact tables, covering hash design, collisions, memory budgets, and prediction quality trade-offs.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 20, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dense-context-hashing-in-compression-works.jpg', popular: 90, Content: HowDenseContextHashingInCompressionWorks,
+  },
+  {
+    slug: 'how-ultrasonic-horn-amplitude-profiling-works',
+    tags: ['ultrasonics', 'horn design', 'amplitude', 'manufacturing'],
+    title: 'How Ultrasonic Horn Amplitude Profiling Works',
+    description: 'How ultrasonic horn amplitude profiling measures vibration along a sonotrode, covering nodal points, gain, fatigue, thermal drift, and process control.',
+    category: 'Technology', date: '2026-12-29', readTime: 19, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ultrasonic-horn-amplitude-profiling-works.jpg', popular: 90, Content: HowUltrasonicHornAmplitudeProfilingWorks,
+  },
+  {
+    slug: 'how-go-native-error-handling-works',
+    tags: ['go', 'error handling', 'programming', 'software design'],
+    title: 'How Go Native Error Handling Works',
+    description: 'How Go native error handling uses values, wrapping, errors.Is and As, sentinel and typed errors, panic and recover, and boundary mapping in production code.',
+    category: 'Programming', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-go-native-error-handling-works.jpg', popular: 90, Content: HowGoNativeErrorHandlingWorks,
+  },
+  {
+    slug: 'how-offline-bandit-estimator-diagnostics-work',
+    tags: ['offline evaluation', 'bandits', 'diagnostics', 'machine learning'],
+    title: 'How Offline Bandit Estimator Diagnostics Work',
+    description: 'How offline bandit estimator diagnostics check weights, effective sample size, propensity audits, calibration, sensitivity, and placebo tests before trusting an estimate.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-offline-bandit-estimator-diagnostics-work.jpg', popular: 90, Content: HowOfflineBanditEstimatorDiagnosticsWork,
+  },
+  {
+    slug: 'how-microring-clos-network-switches-work',
+    tags: ['silicon photonics', 'microring resonators', 'clos networks', 'optical switching'],
+    title: 'How Microring Clos Network Switches Work',
+    description: 'How microring Clos network switches use three-stage rearrangeably nonblocking fabrics, covering resonance tuning, routing, loss, crosstalk, and scaling.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 23, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-microring-clos-network-switches-work.jpg', popular: 90, Content: HowMicroringClosNetworkSwitchesWork,
+  },
+  {
+    slug: 'how-silver-hydrogen-battery-storage-works',
+    tags: ['batteries', 'energy storage', 'hydrogen', 'electrochemistry'],
+    title: 'How Silver-Hydrogen Battery Storage Works',
+    description: 'How silver-hydrogen batteries store energy in a reversible silver oxide and hydrogen reaction, covering pressure vessels, efficiency, degradation, and sizing.',
+    category: 'Technology', date: '2026-12-29', readTime: 21, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-silver-hydrogen-battery-storage-works.jpg', popular: 90, Content: HowSilverHydrogenBatteryStorageWorks,
+  },
+  {
+    slug: 'how-adversarial-prompting-works',
+    tags: ['prompting', 'ai safety', 'prompt injection', 'llm security'],
+    title: 'How Adversarial Prompting Works',
+    description: 'How adversarial prompting attacks language models through injection and jailbreaks, and how privilege separation, structured output, and confirmation defend them.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 29, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-adversarial-prompting-works.jpg', popular: 90, Content: HowAdversarialPromptingWorks,
+  },
+  {
+    slug: 'how-nfc-e-paper-logistics-display-systems-work',
+    tags: ['e-paper', 'nfc', 'logistics', 'displays'],
+    title: 'How NFC E-Paper Logistics Display Systems Work',
+    description: 'How NFC e-paper logistics displays update labels without batteries, covering energy harvesting, dynamic tags, rendering, workflows, and failure modes.',
+    category: 'Technology', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-nfc-e-paper-logistics-display-systems-work.jpg', popular: 90, Content: HowNfcEPaperLogisticsDisplaySystemsWork,
+  },
+  {
+    slug: 'how-css-scroll-timeline-range-clamping-works',
+    tags: ['css', 'scroll-driven animations', 'animation ranges', 'web platform'],
+    title: 'How CSS Scroll Timeline Range Clamping Works',
+    description: 'How CSS scroll timeline range clamping keeps animation ranges valid, covering inverted ranges, clamping rules, offsets, and practical patterns.',
+    category: 'Web Development', date: '2026-12-29', readTime: 27, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-css-scroll-timeline-range-clamping-works.jpg', popular: 90, Content: HowCssScrollTimelineRangeClampingWorks,
+  },
+  {
+    slug: 'how-witness-identity-verification-policies-work',
+    tags: ['transparency logs', 'witnesses', 'identity', 'verification'],
+    title: 'How Witness Identity Verification Policies Work',
+    description: 'How witness identity verification policies establish who may cosign transparency log checkpoints, covering key discovery, rotation, and trust governance.',
+    category: 'Cybersecurity', date: '2026-12-29', readTime: 25, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-witness-identity-verification-policies-work.jpg', popular: 90, Content: HowWitnessIdentityVerificationPoliciesWork,
+  },
+  {
+    slug: 'how-dense-context-models-in-compression-work',
+    tags: ['compression', 'context modeling', 'paq', 'information theory'],
+    title: 'How Dense Context Models in Compression Work',
+    description: 'How dense context models in compression combine many overlapping contexts, covering hashing, memory limits, mixing, and prediction accuracy trade-offs.',
+    category: 'Computer Science', date: '2026-12-29', readTime: 24, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-dense-context-models-in-compression-work.jpg', popular: 90, Content: HowDenseContextModelsInCompressionWork,
+  },
+  {
+    slug: 'how-ultrasonic-horn-amplitude-control-systems-work',
+    tags: ['ultrasonics', 'amplitude control', 'sonotrodes', 'industrial processing'],
+    title: 'How Ultrasonic Horn Amplitude Control Systems Work',
+    description: 'How ultrasonic horn amplitude control systems hold vibration amplitude steady under load, covering feedback loops, sensors, tuning, and process stability.',
+    category: 'Technology', date: '2026-12-29', readTime: 22, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-ultrasonic-horn-amplitude-control-systems-work.jpg', popular: 90, Content: HowUltrasonicHornAmplitudeControlSystemsWork,
+  },
+  {
+    slug: 'how-rust-native-error-handling-works',
+    tags: ['rust', 'error handling', 'result', 'programming'],
+    title: 'How Rust Native Error Handling Works',
+    description: 'How Rust native error handling works through Result, Option, the question mark operator, error traits, and panic boundaries in production code.',
+    category: 'Programming', date: '2026-12-29', readTime: 31, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-rust-native-error-handling-works.jpg', popular: 90, Content: HowRustNativeErrorHandlingWorks,
+  },
+  {
+    slug: 'how-offline-bandit-evaluation-methods-work',
+    tags: ['bandits', 'off-policy evaluation', 'machine learning', 'routing'],
+    title: 'How Offline Bandit Evaluation Methods Work',
+    description: 'How offline bandit evaluation methods estimate policy value from logged data, covering importance weighting, doubly robust estimators, and diagnostics.',
+    category: 'Artificial Intelligence', date: '2026-12-29', readTime: 26, author: AUTHOR,
+    authorInitials: INITIALS, image: '/images/how-offline-bandit-evaluation-methods-work.jpg', popular: 90, Content: HowOfflineBanditEvaluationMethodsWork,
+  },
   {
     slug: 'how-microring-benes-network-switches-work',
     tags: ['silicon photonics', 'microring resonators', 'benes networks', 'optical switching'],

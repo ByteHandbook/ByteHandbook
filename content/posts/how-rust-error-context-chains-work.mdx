@@ -1,0 +1,251 @@
+import { Callout } from '@/components/Callout';
+
+## A failure is a story, and the chain is how Rust tells it
+
+When a Rust program fails deep inside a library — a file that does not exist, a socket that times out, a row that violates a constraint — the error value that finally reaches the top of the stack is rarely the error that was born at the bottom. Between the two, the failure has usually crossed several layers of abstraction: an operating-system call inside a storage engine, the storage engine inside a repository, the repository inside a service, the service inside a command-line handler. Each layer knows something the others do not. The bottom layer knows the precise mechanical cause. The middle layers know which operation was being attempted, on which entity, with which parameters. The top layer knows what the user was trying to accomplish. A well-built error context chain preserves all of that knowledge in a single linked structure, so that whoever finally handles the failure — a log file, an error page, a retry policy, a human at 3 a.m. — can read the whole story from the outermost intention down to the innermost cause.
+
+This article explains how error context chains work in Rust, from the ground up. We will start with the `std::error::Error` trait and its `source()` method, which is the single mechanism on which every chaining library is built. We will look at how the question-mark operator propagates errors, how libraries such as anyhow, thiserror, eyre, snafu, and error-stack attach context at each layer, and how the alternate formatting flag and the standard library's `Report` type render a chain for human readers. We will examine the design decisions that separate a useful chain from a noisy one: when to add context and when to stay silent, how to phrase context messages, how typed error enums and boxed dynamic errors interact, how downcasting lets a handler recover concrete types from inside a chain, and how backtraces complement context rather than replacing it. Finally, we will cover testing, observability, security considerations, and the failure modes that turn a diagnostic asset into a liability. The goal is a mental model precise enough to design error handling for a real codebase, not just to sprinkle `.context()` calls and hope.
+
+![A glowing chain of linked amber error cards descending through layers of a Rust program, each link labeled with context, ending at a bright root cause](/images/how-rust-error-context-chains-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A Rust error context chain is a linked list built on the `Error::source()` method: each layer that propagates a failure wraps the error it received in a new error carrying that layer's context, so the final value records both what ultimately went wrong and everything the program was trying to do when it happened.
+</Callout>
+
+## Why a bare error message is not enough
+
+Consider the most common error in all of programming: `No such file or directory (os error 2)`. That message is accurate, precise, and almost useless. Which file? Opened by whom, for what purpose? Was it a configuration file whose absence should abort startup, a cache file whose absence is normal, or a user-supplied path that was simply mistyped? The operating system cannot answer those questions, because it does not know. Only the layers above it know, and if those layers propagate the error upward without adding what they know, the information is lost forever. The handler at the top is left holding a true statement with no actionable content, and the debugging session begins with a search through the codebase for every place that opens files.
+
+The opposite failure is just as common: an error message that has been overwritten at each layer, so only the outermost layer's interpretation survives. A handler reports "failed to start the server," and the actual cause — a port already in use, a malformed TLS certificate, a permission problem on a log directory — has been discarded somewhere in the middle. Now the message is actionable in intent but empty of cause, and debugging begins again from zero.
+
+Context chains exist to refuse that trade-off. The principle is simple: **wrap, don't replace**. Each layer that knows something relevant attaches its knowledge as a new outer layer around the error it received, leaving the inner error untouched and reachable. The result is neither the bare mechanical cause nor the bare high-level intention, but the full path between them. When the chain is printed, it reads like a narration of the failure from the outside in:
+
+```text
+Error: failed to load application configuration
+
+Caused by:
+    0: could not read config file at /etc/myapp/config.toml
+    1: No such file or directory (os error 2)
+```
+
+Every line in that output was contributed by a different layer, and every line earns its place. The top line tells the operator which phase of startup failed. The middle line names the exact path, which immediately suggests checking whether the file was deployed. The bottom line gives the operating system's verdict, which distinguishes "missing" from "permission denied" from "is a directory." Remove any one of the three and the diagnosis gets slower. This is the entire idea; everything else in this article is mechanism and craft.
+
+## The foundation: the Error trait and source()
+
+Rust's standard library defines the contract in `std::error::Error`, a trait that extends `Debug` and `Display` and adds one method that matters for chaining:
+
+```rust
+pub trait Error: Debug + Display {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        None
+    }
+    // ... other methods with defaults
+}
+```
+
+The `source()` method returns the underlying error that caused this one, if any. An error with no source is a root cause: a leaf in the chain. An error with a source is a wrapper: it adds its own `Display` message on top of whatever its source reports. Because the returned type is a trait object, `&(dyn Error + 'static)`, each link in the chain can be a completely different concrete type — an `std::io::Error` wrapped by a custom `ConfigError` wrapped by an anyhow context wrapper — and code that walks the chain needs to know none of those types. It just calls `source()` repeatedly until it reaches `None`. That uniform traversal is what makes chains composable across crate boundaries: a library can wrap errors from its dependencies, an application can wrap errors from the library, and the final printer can render the whole structure without any party knowing the others' internals.
+
+Two design details deserve attention. First, `source()` returns a borrowed reference, not an owned value, which means the chain is a view into a nested ownership structure: each wrapper owns its source, typically as a field, and lends it out for inspection. Second, the `'static` bound means error values cannot borrow from stack frames that are about to unwind — an error must own everything it needs to describe itself, because by the time it is printed, the context that produced it is gone. This is why context messages are usually formatted into owned `String`s at the point of failure: the path, the identifier, the parameter values must be captured into the error value itself.
+
+The standard library also provides `std::error::Report`, a wrapper whose `Display` implementation prints an error followed by its entire source chain, and the `Termination` implementation for `Result` in `main` uses `Debug` formatting, which is why returning an error from `main` prints the `Error: ...` line developers see. Understanding which formatter walks the chain and which prints only the outermost message is essential, because the most common chaining bug in Rust is building a beautiful chain and then printing only its first link. `Display` (`{}`) shows one error's own message. The alternate form (`{:#}`), as implemented by anyhow and eyre, shows the chain joined by colons. `Debug` (`{:?}`) on an anyhow error shows the full multi-line report with the "Caused by" section. Knowing which one your logging call uses is the difference between a chain that helps and a chain that might as well not exist.
+
+## Propagation: the question-mark operator as the chain's conveyor
+
+Chains are built during propagation, and in Rust propagation means the `?` operator. When `?` encounters an `Err`, it converts the error using `From::from` into the enclosing function's error type and returns early. That conversion point is exactly where context gets attached. If the function's error type is a typed enum, a `#[from]` variant wraps the incoming error as its source. If the function's error type is `anyhow::Error`, the conversion boxes the incoming error as the root of a chain that subsequent `.context()` calls extend.
+
+The idiomatic anyhow pattern attaches context at the call site using the `Context` trait, which is implemented for both `Result` and `Option`:
+
+```rust
+use anyhow::{Context, Result};
+
+fn load_config(path: &Path) -> Result<Config> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read config file at {}", path.display()))?;
+    let config: Config = toml::from_str(&text)
+        .context("config file is not valid TOML")?;
+    Ok(config)
+}
+```
+
+Note the two variants: `.context()` takes a message directly, while `.with_context()` takes a closure that is only evaluated if the result is actually an error. The closure form matters when building the message is expensive — formatting a path is cheap, but serializing a request payload for inclusion in a message is not, and you do not want to pay that cost on the success path. This laziness is a small but telling piece of design: context should be nearly free when nothing goes wrong, because most calls succeed and error machinery that taxes the happy path will eventually be removed by someone profiling.
+
+The deeper point is where context attaches. It attaches at the boundary where knowledge exists. `load_config` knows the path; `std::fs::read_to_string` does not know why the file matters. The caller of `load_config` knows that configuration loading is part of startup, and attaches that context in turn. Each layer contributes exactly the fact it uniquely possesses, and no layer repeats what another has said. A chain built this way is a by-product of ordinary, well-factored code: the same function boundaries that organize the program organize its error narration.
+
+## Typed errors with thiserror: chains you can match on
+
+anyhow's chains are optimized for reporting: the error type is erased, and the consumer is expected to print the chain, not to react to its contents programmatically. Libraries, however, often need the opposite — callers must be able to distinguish "not found" from "permission denied" and branch accordingly. That is the domain of typed error enums, and thiserror is the standard tool for defining them without boilerplate:
+
+```rust
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum StorageError {
+    #[error("could not read object {key} from bucket {bucket}")]
+    Read {
+        bucket: String,
+        key: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("object {key} not found")]
+    NotFound { key: String },
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+```
+
+Three mechanisms here build chains. The `#[source]` attribute marks a field as the underlying cause, generating a `source()` implementation that returns it; the variant's own message becomes the context layer. The `#[from]` attribute additionally generates a `From` conversion, so `?` wraps automatically — convenient, but note that an automatic wrap adds no message of its own, so the chain gains a link that contributes only its type. The `#[error(transparent)]` attribute makes the variant's `Display` delegate directly to the inner error, effectively adding no visible layer at all while still allowing the type system to treat the error as part of the enum. Transparent variants are the right choice when a layer genuinely has nothing to add; they keep the chain honest instead of padding it with restatements.
+
+The typed approach gives callers a matchable surface: they can match on `StorageError::NotFound` and recover, while still being able to walk `source()` for diagnostics. The cost is rigidity. Every variant is public API, every new failure mode is a breaking-change consideration, and the enum must anticipate everything its callers might need to distinguish. The conventional division of labor in the Rust ecosystem follows from this trade-off: **libraries expose typed errors with thiserror; applications consume them with anyhow** (or eyre), attaching context as errors rise toward `main`, where they are finally printed as chains. The library's typed variants become links in the application's chain, preserving both matchability where it matters and narration where it matters.
+
+<Callout title="Context is for humans, variants are for code" tone="blue">
+If a caller needs to react differently to a failure — retry, fall back, prompt the user — that distinction belongs in a typed variant it can match on. If a human needs to understand a failure after the fact, that belongs in a context message. Confusing the two produces either string-matching on error messages, which breaks silently, or sprawling enums whose variants nobody matches.
+</Callout>
+
+## The other chain builders: eyre, snafu, and error-stack
+
+anyhow and thiserror dominate, but the design space they occupy is larger, and the alternatives illuminate what the mainstream tools chose to leave out.
+
+**eyre** is a fork of anyhow with a pluggable reporting layer. Where anyhow hard-codes its chain formatting, eyre lets an application install a custom handler that decides how errors are rendered — adding backtraces, span traces from the `tracing` ecosystem, or custom sections — while the error type itself, `eyre::Result`, remains a drop-in replacement. Its companion crate `color-eyre` produces the rich, colored panic-and-error reports familiar from many command-line tools. The lesson of eyre is that chain *construction* and chain *presentation* are separable concerns: the same linked structure can feed a terse log line in production and a lavish diagnostic report in a developer's terminal.
+
+**snafu** takes the typed-enum approach further, generating context selectors — small builder structs named after each variant — so that attaching context is a typed operation rather than a string. Instead of `.context("could not read config")`, snafu code writes `.context(ReadConfigSnafu { path })`, and the compiler checks that the required fields are supplied. This moves context from free-form text into structured data: the path is a field, not a substring of a message, which means it can be extracted programmatically later. The cost is verbosity and a steeper learning curve, which is why snafu thrives in large codebases with strict conventions rather than in small tools.
+
+**error-stack** explores a different data structure entirely: instead of a linear chain, it models errors as a tree of contexts with attachments, designed for situations where several things fail at once or where context accumulates from multiple branches of a computation. It also separates the error's identity from its context layers more rigorously than anyhow does. Most programs never need a tree, but the existence of the design is a reminder that the linear chain is a simplification — real failures sometimes have multiple contributing causes, and a chain forces you to pick one spine.
+
+The standard library, meanwhile, has been slowly absorbing the common denominator. `std::error::Report` renders chains without any dependency. The `Error::provide` API and the request-based downcasting mechanism let errors expose typed data to handlers. Backtrace capture in the standard library means a chain can carry where it was created, not just what it passed through. None of this replaces the ecosystem crates, but it steadily raises the floor: even dependency-free Rust can now build and print a respectable chain.
+
+## Anatomy of a good context message
+
+Mechanism is the easy half; phrasing is where chains succeed or fail in practice. A good context message answers the question the layer below could not: *what was being attempted, on what, with which identifying parameters?* Compare these two chains for the same failure:
+
+```text
+Error: operation failed
+
+Caused by:
+    0: io error
+    1: No such file or directory (os error 2)
+```
+
+```text
+Error: failed to start HTTP server
+
+Caused by:
+    0: could not load TLS certificate from /etc/myapp/tls/cert.pem
+    1: No such file or directory (os error 2)
+```
+
+The first chain has the same number of links and a fraction of the value. Its messages are generic restatements — "operation failed," "io error" — that add length without adding information. The second chain's messages are specific: they name the operation in the vocabulary of the domain (starting a server, loading a certificate) and include the concrete identifier (the path) that a human needs to act. Specificity is the whole game. A context message should contain at least one fact that could not be guessed from the layer below: a path, an ID, a key, a host, a count, a phase name.
+
+Several conventions help. Write messages in lowercase without trailing punctuation, matching the style of standard-library errors, so chains read uniformly. Phrase them as what was being attempted — "could not read config file at X," "failed to connect to database Y" — rather than as conclusions about the cause, which is the inner layers' job. Include identifiers, but be careful with secrets and personal data: a context message that embeds a password, a token, or a full request body will faithfully reproduce it into every log the chain touches, and chains have a way of ending up in bug reports. Redact at construction time, because once a secret is inside an error value, every downstream printer is a leak.
+
+Equally important is knowing when *not* to add context. If a function merely forwards an error from a single call and knows nothing the callee did not, wrapping it adds a link that says nothing — the dreaded chain of five layers all reading "failed to process request." Context earns its place at boundaries where abstraction changes: where a low-level operation becomes a domain operation, where identifiers become available, where the same inner error could arise from several different call sites and the chain must disambiguate which one fired. A useful test: if you deleted the context message, would the diagnosis get slower? If not, delete it.
+
+## Recovering concrete types: downcasting inside a chain
+
+Erasing error types into a chain does not make them unrecoverable. Because every link is a `dyn Error` with a `'static` bound, a handler can ask whether any link in the chain is a specific concrete type, using `downcast_ref`. anyhow exposes this directly: `error.downcast_ref::<std::io::Error>()` searches the chain for an `io::Error`, and `error.chain()` yields an iterator over every link from outermost to root. This is how a top-level handler can print a friendly chain for humans while still reacting programmatically to the one cause it cares about — for example, exiting with a distinct status code when the root cause is a permission error, or suppressing the report entirely when the root cause is a broken pipe from a closed downstream consumer, the classic `head`-truncated pipeline case.
+
+Downcasting has sharp edges worth respecting. It depends on concrete types surviving the journey: if some middle layer converted the original error into a string or a fresh error type without keeping it as a source, the chain is broken and the downcast fails. This is the strongest argument against the anti-pattern of `map_err(|e| anyhow!("{}", e))`, which flattens an error into its message and severs the chain — the text survives, but the type, the source links, and any structured data are gone. The correct habit is to wrap, never stringify: `.context(...)` preserves everything; `format!` preserves only the words.
+
+There is also a design tension. Heavy reliance on downcasting deep inside chains is a sign that a distinction callers need has been buried in context instead of exposed as a typed variant. Downcasting is best treated as an escape hatch for the outermost handler — the place where reporting and process-level decisions happen — rather than as a control-flow mechanism used throughout the codebase. If three different call sites all downcast to check for the same inner type, that check belongs in the library's typed error surface.
+
+## Backtraces: the chain's spatial counterpart
+
+A context chain records the logical path of a failure through abstraction layers. A backtrace records the physical path through call frames. They answer different questions — "what was the program trying to do?" versus "which exact line of code was executing?" — and they complement each other. anyhow captures a backtrace when an error is first created, if the environment enables it via `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE`, and includes it in the `Debug` report. eyre and color-eyre go further, capturing span traces that show the async task context in which the error arose.
+
+Backtraces have real costs. Capturing one involves walking the stack and, for symbolication, consulting debug information; doing that for every error in a hot path — including errors that are expected and handled, like cache misses modeled as `Err` — can measurably slow a program. This is another reason the environment-variable gate exists: production runs pay nothing, and a developer debugging locally flips one variable to get the full picture. It is also a reason to be deliberate about where errors are *created* versus merely propagated. The backtrace is captured at creation, so an error created deep in a library and wrapped five times still points at its birthplace, which is usually what you want; but an error synthesized at a high layer from a string — `anyhow!("invalid state")` — captures the high layer's stack, and its chain has no deeper links because there was no deeper cause. Both are correct behaviors, as long as the author understands which one they are getting.
+
+A subtle interaction: because context wrappers in anyhow are created at propagation time, the chain itself serves as a lightweight, always-on alternative to a backtrace for the common case. Many teams find that a well-built chain makes backtraces unnecessary for routine diagnosis, reserving them for failures where the chain's story does not add up — the signature of a bug rather than an operational problem. That division is healthy. Context is curated narration, written by developers who knew what would matter; a backtrace is raw evidence. You want the narration first and the evidence on demand.
+
+## Chains across async boundaries and threads
+
+Error values routinely cross task and thread boundaries in async Rust: a spawned task fails, and its error must travel back through a `JoinHandle` or a channel to whoever supervises it. For that journey, the error type must be `Send` and `Sync`, so it can be shared and moved between threads safely. anyhow's `Error` satisfies both bounds, which is a major reason it became the default application error type; a hand-rolled `Box<dyn Error>` does not, and the compiler will reject it at the spawn boundary with an error message that has introduced many developers to the `Box<dyn Error + Send + Sync>` spelling.
+
+Async also complicates the narration. A context chain describes a single logical operation, but in a concurrent system many operations interleave, and a bare chain in a log does not say which request it belonged to. The standard remedy is to pair chains with structured logging and tracing spans: the span carries the request ID, user, and route; the chain carries the failure's internal story; the log record joins them. Crates in the `tracing` ecosystem capture span context into eyre reports automatically. The principle generalizes beyond Rust: a chain explains a failure, but correlation identifiers explain *whose* failure it was, and production observability needs both.
+
+Cancellation deserves a specific mention. When an async operation is cancelled — a timeout fires, a client disconnects — the resulting error often propagates through layers that would normally attach context about what they were doing. The chain that emerges ("failed to fetch user profile: operation cancelled") is accurate but can mislead alerting systems into treating routine cancellations as faults. Mature codebases classify cancellation distinctly, often as a typed variant, so that handlers can log it at a lower severity. Context narrates; classification decides. Once again, the two jobs should not be conflated.
+
+## Choosing an approach: a comparison
+
+The main chain-building strategies differ in where context lives — strings, typed fields, or generated reports — and in what callers can do with the result. The table below summarizes the trade-offs that matter when selecting a stack for a new project.
+
+| Approach | Context form | Caller can match on cause? | Chain preserved? | Best fit |
+| --- | --- | --- | --- | --- |
+| anyhow `.context()` | Free-form string | Only via downcasting | Yes, fully | Applications, CLIs, services' top layers |
+| thiserror enum | Variant fields + message template | Yes, by variant | Yes, via `#[source]` | Libraries with stable public APIs |
+| eyre + color-eyre | String, plus pluggable report handler | Only via downcasting | Yes, fully | CLIs wanting rich diagnostic reports |
+| snafu selectors | Typed struct fields | Yes, by variant | Yes, via source field | Large codebases wanting structured context |
+| error-stack | Tree of contexts + attachments | Yes, by context type | Yes, as a tree | Systems with multiple simultaneous causes |
+| `Box<dyn Error + Send + Sync>` | Whatever inner errors provide | Only via downcasting | Yes, if sources are kept | Dependency-free code, simple tools |
+| String errors (`Result<_, String>`) | Flattened message | No | No — chain destroyed | Almost nothing; avoid |
+
+Two rows deserve emphasis. The last one is the only genuinely bad choice: converting errors to strings at layer boundaries destroys types, sources, and structure in one move, and the damage is irreversible downstream. And the first two rows are complements, not competitors — the healthiest Rust codebases use thiserror below the application boundary and anyhow above it, letting typed variants become chain links as errors cross into code whose only job is to report them well.
+
+## Observability: printing chains where they will be read
+
+A chain that is built but never rendered in full is wasted effort, so the rendering points deserve as much design as the construction points. There are typically three audiences. The end user of a command-line tool needs the top line and perhaps one cause, phrased in terms of what they can fix: "could not read config file at X: permission denied" is a complete user-facing report, and dumping a twelve-link chain with internal function names is noise. The operator reading logs needs the full chain, ideally as structured fields — one field per link or a single multi-line message — plus correlation IDs, so that aggregation tools can group by root cause. The developer debugging needs everything: the chain, the backtrace, and the span trace.
+
+Serving all three from one error value is exactly what the formatting split enables. `Display` for the user-facing line, the alternate `{:#}` form for a compact one-line chain in logs, `Debug` for the full report. The failure mode to avoid is the accidental one: logging with `{}` out of habit, silently discarding every link below the first, and discovering during an incident that the logs contain thousands of records reading "failed to process request" with no causes attached. A lint-level convention helps — many teams standardize on logging errors with `?error` in tracing (which uses `Debug`) or explicitly with `{:#}` — and code review should treat a bare `{}` on an error the way it treats an unwrapped `unwrap`: occasionally right, always worth a second look.
+
+Exit codes are the other reporting channel. A chain's root cause often determines the right code: usage errors, missing files, and permission failures conventionally map to different statuses, and scripts depend on the distinction. Downcasting at the top level to classify the root, then printing the chain for humans, gives both audiences what they need from the same value. This is the chain completing its journey: built link by link during propagation, consumed at the boundary by a handler that finally knows enough to act.
+
+## Failure modes: how chains go wrong
+
+Chains fail in characteristic ways, and recognizing them in review is faster than diagnosing them in production.
+
+The first is **context spam**: every function wraps every call, producing chains twelve links deep in which most links restate their neighbors. The report becomes a wall of near-duplicate lines, and readers learn to ignore it — the worst outcome, because the one informative link is buried. The cure is the deletion test described earlier: context only where abstraction changes or identifiers appear.
+
+The second is **the severed chain**: a `map_err` that stringifies, a `map_err(|_| MyError::Failed)` that discards the source, or a `?` conversion into a type whose `From` implementation forgets to store the original. The symptom is a chain that ends abruptly at a generic message while the real cause vanishes. The cure is mechanical: every conversion either stores the source or is transparent, and reviewers grep for `map_err` the way they grep for `unwrap`.
+
+The third is **leaking internals and secrets**: context messages that embed credentials, tokens, full SQL statements with bound parameters, or personal data, faithfully reproduced into logs and bug reports. The cure is redaction at construction and a team rule that identifiers are welcome but payloads are not.
+
+The fourth is **context as control flow**: callers matching on message substrings to decide whether to retry. This couples behavior to phrasing, so an innocent message improvement breaks production logic. The cure is typed variants for every distinction code acts on.
+
+The fifth is **the missing top link**: a chain that is technically complete but never receives the outermost context explaining what the user was doing, so the report begins mid-story — "could not read file X" without "failed to load configuration." The cure is discipline at the boundary: the handler that catches the error for reporting is responsible for the final wrap, because it alone knows the user's intent.
+
+The sixth is **performance blindness**: formatting expensive context eagerly on hot paths, or capturing backtraces for expected, handled errors. The cure is `with_context` closures, environment-gated backtraces, and remembering that errors-as-control-flow in inner loops should be typed and cheap, with narration added only when a failure actually escapes to a layer that reports it.
+
+## Testing your chains
+
+Error paths are code paths, and chains are behavior worth asserting. Three kinds of tests pay for themselves. First, **shape tests**: trigger a failure with a known cause and assert that the chain contains the expected links — that the root downcasts to the right type, that the context mentions the identifier, that the number of links is sane. These tests catch severed chains the moment a refactor introduces one. Second, **snapshot tests** of rendered reports, using a crate such as insta, so that changes to context phrasing are reviewed as diffs rather than discovered by users. Snapshot tests need normalization for variable parts like paths and ports, but the review value is high: error messages are user interface, and they deserve the same change control as any other interface. Third, **classification tests** at the handler boundary: given a chain with a particular root cause, the process exits with the expected code and prints the expected severity. Together these tests treat the chain as what it is — a designed artifact with consumers — rather than as incidental debug output.
+
+## Frequently asked questions
+
+### What is the difference between an error's message and its context?
+
+An error's message, produced by its `Display` implementation, describes that single link: what this layer knows about the failure. Context is the accumulation of messages from every layer the error passed through, linked by `source()` calls. The outermost message states the high-level intention that failed, each inner message adds a more specific fact, and the innermost message is the root cause. Printing only the outermost message gives the intention without the cause; printing the chain gives both, which is the point of building it.
+
+### Should I use anyhow or thiserror?
+
+Use both, at different layers. thiserror defines typed error enums for libraries and for any boundary where callers must react programmatically to specific failure kinds. anyhow (or eyre) serves application code whose job is to propagate failures upward with context and eventually report them to a human. A typed library error converts into an anyhow error automatically via `?`, becoming a link in the application's chain, so the two approaches compose rather than compete.
+
+### How do I print the full chain instead of just the top message?
+
+With anyhow, the `Debug` format `{:?}` prints the multi-line report with the "Caused by" section, and the alternate Display format `{:#}` prints the chain on one line joined by colons. Plain `{}` prints only the outermost message. Without anyhow, `std::error::Report` wraps any error and prints its full chain, or you can walk `source()` yourself in a loop. The most common chaining bug is building a good chain and logging it with `{}`, discarding every link below the first.
+
+### Does adding context everywhere slow my program down?
+
+On the success path, essentially not at all: `.context()` on an `Ok` value is a no-op, and `.with_context()` defers even building the message until an error actually occurs. The costs live on the failure path — allocating the context string, boxing the error, and optionally capturing a backtrace. Backtrace capture is the expensive part, which is why it is gated behind environment variables. For expected, handled errors in hot loops, prefer cheap typed errors and attach narration only when a failure escapes to a reporting layer.
+
+### Can I recover the original error type from inside a chain?
+
+Yes, through downcasting. anyhow's `downcast_ref::<T>()` searches the chain for a link of type `T`, and `chain()` iterates over every link so you can inspect them individually. This works only if every layer preserved its source; a single `map_err` that stringifies the error severs the chain and makes the original type unrecoverable. Reserve downcasting for the outermost handler — exit-code classification, broken-pipe suppression — and expose typed variants for distinctions that ordinary callers need.
+
+### What should a good context message contain?
+
+The operation being attempted, phrased in domain terms, plus the concrete identifier that makes the failure actionable: the path, key, host, or ID involved. It should not restate the inner error's message, speculate about the cause, or embed secrets and payloads. A practical test is deletion: if removing the message would not slow down diagnosis, the message is spam and should be removed. Context belongs at abstraction boundaries, where a layer knows something the layer below did not.
+
+## Conclusion
+
+Rust error context chains are a small mechanism with an outsized effect on how a system fails. The mechanism is just `Error::source()`: each layer wraps the error it received in a new error carrying its own knowledge, and the linked result preserves the full path from the user's intention down to the mechanical root cause. The `?` operator makes propagation the natural moment to attach that knowledge; thiserror gives libraries typed, matchable links; anyhow and eyre give applications effortless narration and rich rendering; downcasting, backtraces, and tracing spans complete the picture at the reporting boundary.
+
+The craft is in the discipline: context at boundaries, identifiers in messages, secrets never, stringification never, typed variants for every distinction code acts on, and full-chain rendering wherever humans or operators will read the result. Applied consistently, a codebase's errors stop being cryptic one-liners that trigger archaeology and become self-explaining reports that name what was attempted, on what, and why it failed. That is the difference between a system that merely fails and a system that explains itself — and in production, the explanation is often worth as much as the fix.
+
+## Free tools from MeridianParagon
+
+Working with Rust code and its error messages means constantly formatting source, converting data structures, and checking patterns. MeridianParagon offers free browser-based tools that fit naturally into that workflow:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code with consistent indentation.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed code structures for your language.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — test and debug regular expressions against sample text.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — format SQL queries into readable, consistently indented statements.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — generate SHA hashes for text and verify checksums quickly.

@@ -1,0 +1,270 @@
+import { Callout } from '@/components/Callout';
+
+## Failure as part of the signature
+
+Every interesting program eventually meets a file that is not there, a network that drops mid-request, a JSON payload whose shape changed overnight, or a user who types letters where a number belongs. The question is never whether failure will happen; it is whether failure is visible in the design of your code or hidden until it crashes in production. Swift's answer is the throwing function: a function whose declaration carries the keyword `throws`, announcing to every caller, in the type system itself, that this operation can fail and that the caller must decide what to do about it. There are no unchecked exceptions silently tunneling up the call stack as in Java's runtime exceptions, no error codes that callers can forget to inspect as in C, and no stack unwinding machinery that makes the happy path pay for the sad one. Instead, Swift treats errors as ordinary values that travel through a dedicated, compiler-checked channel, and it forces the programmer to mark every place where that channel is opened with the keyword `try`. This article explains how Swift throwing functions work from the ground up: how errors are modeled with the `Error` protocol and enums, how `throw`, `throws`, and `try` fit together, how `do`–`catch` pattern matching turns failures into recoverable branches, what `rethrows`, `try?`, and `try!` really mean, how typed throws in Swift 6 sharpen the contract, how throwing interacts with `async` functions, closures, initializers, and `defer`, what the mechanism costs at runtime, and how experienced Swift developers design error types that make large codebases easier rather than harder to reason about.
+
+![An orange swift in flight carrying a glowing error token above branching code pathways, one path succeeding and another diverting through a catch handler shield](/images/how-swift-throwing-functions-work.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+A Swift throwing function declares `throws` in its signature, exits early by `throw`-ing a value that conforms to the `Error` protocol, and forces every caller to acknowledge the possibility of failure with `try` — handling it in a `do`–`catch` block, converting it to an optional with `try?`, asserting it cannot happen with `try!`, or passing it upward by throwing in turn.
+</Callout>
+
+## Why Swift chose this design
+
+To appreciate throwing functions, it helps to remember what they replaced. Objective-C, Swift's predecessor on Apple platforms, reported errors through an `NSError **` out-parameter: the method returned a boolean or `nil` to signal failure and optionally filled in an error object through a pointer. The convention worked, but nothing in the language enforced it. Callers routinely passed `nil` for the error pointer, checked the return value carelessly, or read the error object even when the call had succeeded and its contents were undefined. C-style error codes have the same weakness in a different shape: the failure information sits in the same channel as the result, and ignoring it is the path of least resistance.
+
+At the other extreme, languages with classic exceptions — Java, C++, Python — let a failure deep in a call stack unwind through frames that never mentioned it, executing destructors and `finally` blocks along the way, until some distant handler catches it. That power is seductive, but it makes control flow invisible: reading a function tells you little about where it might exit abnormally, and in C++ the mere possibility of unwinding constrains how code can be optimized and how resources must be managed.
+
+Swift deliberately chose a middle path, sometimes described as "errors as values with syntactic support." A throwing function is, under the hood, a function that returns either its normal result or an error value, much like Rust's `Result` or Haskell's `Either`. The keywords `throws`, `throw`, and `try` are sugar over that two-channel return, but the sugar matters: `throws` in the signature makes failure part of the API contract, `try` at the call site makes every potential exit point greppable, and the compiler refuses to let you call a throwing function without acknowledging it. At the same time, because there is no stack unwinding, a thrown error only ever propagates one frame at a time, through functions that explicitly declared they could pass it along. If a function does not declare `throws`, no error can escape through it, period. That single guarantee makes Swift code unusually easy to audit for failure paths: search for `try`, and you have found every place where control flow can leave the normal track.
+
+## Modeling errors: the Error protocol and enums
+
+Any type can be thrown as long as it conforms to the `Error` protocol, which has no requirements at all — it is a marker that says "values of this type describe failures." In practice, the overwhelmingly common choice is an enum, because an enum lets you enumerate exactly the ways an operation can fail and attach associated values carrying the details a handler needs:
+
+```swift
+enum FileError: Error {
+    case notFound(path: String)
+    case permissionDenied(path: String)
+    case corrupted(line: Int, reason: String)
+    case diskFull
+}
+```
+
+This is already a design statement. A caller handling `FileError` knows the complete menu of failures, and because enums are value types with exhaustive switching, the compiler can check that every case is handled. Associated values turn vague failures into actionable ones: `notFound` carries the path that was missing, `corrupted` carries the line number and an explanation, so a handler can log something precise or show the user a message that actually helps.
+
+Structs and classes can conform to `Error` too, and occasionally that is the right call — a struct wrapping an underlying error plus context, for example, or a class that must interoperate with reference semantics. But enums dominate Swift error design for good reasons: they are cheap, they pattern-match beautifully in `catch` clauses, and adding a new case is a visible, compiler-checked event for every exhaustive handler. For errors that need human-readable descriptions, conforming to `LocalizedError` adds `errorDescription`, `failureReason`, and `recoverySuggestion` properties that frameworks like SwiftUI and AppKit know how to present. A well-designed error type often conforms to both `Error` and `Equatable` or `Sendable` as well, so tests can assert on exact failures and errors can cross concurrency boundaries safely.
+
+One subtlety worth internalizing early: Swift errors are not required to be enums with a fixed set of cases, and the standard library itself throws some surprising things. `CancellationError` signals cooperative task cancellation, `DecodingError` describes JSON mismatches with a detailed context, and many Foundation APIs throw `NSError` values bridged from Objective-C. Your handlers must therefore cope with errors whose exact type they did not design, which is why the catch-all clause exists and why typed throws, discussed later, was such a welcome addition.
+
+## Declaring and throwing: the basic mechanics
+
+A function declares that it can throw by placing `throws` after its parameter list and before its return arrow. Inside the body, the `throw` statement exits the function immediately, delivering an error value to the caller instead of a result:
+
+```swift
+func loadConfiguration(from path: String) throws -> Configuration {
+    guard FileManager.default.fileExists(atPath: path) else {
+        throw FileError.notFound(path: path)
+    }
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    return try JSONDecoder().decode(Configuration.self, from: data)
+}
+```
+
+Several details in this short example carry the whole model. First, `throw` is a statement, not an expression, and it never returns; the compiler understands that code after a `throw` in the same scope is unreachable. Second, the function calls two other throwing operations — `Data(contentsOf:)` and `decode` — and marks each with `try`. Because `loadConfiguration` itself declares `throws`, an error from either call simply propagates out of `loadConfiguration` to its caller unchanged. This is error propagation, and it is the default: a throwing function that does not catch an error passes it upward, and the chain continues until some function handles it or it reaches a context, like the top level of a program or a `Task`, that must deal with it. Third, notice what is absent: no declaration of which errors might be thrown. Classic Swift `throws` is untyped — any `Error` can come out — which keeps signatures simple at the cost of forcing handlers to be defensive.
+
+Throwing is not limited to functions. Initializers can throw, which is how failable construction with rich failure reasons is expressed, as opposed to the older `init?` that only reports success or failure. Computed properties can declare `get throws`, subscripts can throw, and closures can be throwing, which becomes essential when passing work into higher-order functions. In every case the rule is the same: the possibility of failure is written in the declaration, and every use site must write `try`.
+
+## Calling throwing functions: try and do–catch
+
+The caller's side of the contract has three forms, and choosing among them is a design decision, not a syntactic detail. The fullest form is the `do`–`catch` statement:
+
+```swift
+do {
+    let config = try loadConfiguration(from: "settings.json")
+    apply(config)
+} catch FileError.notFound(let path) {
+    print("No configuration at \(path); using defaults.")
+    apply(.default)
+} catch FileError.corrupted(let line, let reason) {
+    print("Configuration is corrupted at line \(line): \(reason)")
+} catch {
+    print("Unexpected error: \(error)")
+}
+```
+
+The `do` block contains the code that may throw; each `try` inside marks a point where execution can jump to a matching `catch` clause, abandoning the rest of the block. Catch clauses are pattern-matching constructs, tried in order, and they can match a specific enum case and bind its associated values, match by type with `catch let error as DecodingError`, add a `where` condition, or fall through to the final catch-all, which binds the error to the implicit name `error`. Because matching is ordered, specific clauses must precede general ones, exactly as in a `switch`.
+
+A crucial rule governs exhaustiveness: if a `do` block can throw errors that no catch clause handles, the enclosing function must itself declare `throws` so the leftovers can propagate. The compiler enforces this. A catch-all clause handles everything, making the statement total; without one, unhandled errors flow upward, and the signature must admit it. This is the mechanism that keeps failure visible across an entire call chain: at every frame, either the error is handled or the frame's signature confesses that it may pass the problem along.
+
+It is worth pausing on the `try` keyword itself, because newcomers sometimes expect it to introduce a block, as in other languages. In Swift, `try` is an expression prefix marking a single call (or a subexpression containing calls) as potentially throwing. You write `let value = try compute()`, and if `compute()` throws, the assignment never happens and control transfers to the enclosing handler. One `try` can cover an expression containing several throwing calls — `try f(g())` where both throw — though style guides often prefer one `try` per call for clarity about which operation failed. What `try` never does is catch anything; it merely acknowledges. Handling is `catch`'s job, propagation is the signature's job, and `try` is the visible seam between the two.
+
+## try? and try!: converting and asserting
+
+Not every failure deserves a handler. Sometimes the right response to an error is simply "no value," and Swift provides `try?` to convert a throwing call into an optional: success yields the wrapped result, failure yields `nil`, and the error itself is discarded.
+
+```swift
+let cached = try? loadConfiguration(from: "cache.json")
+// cached is Configuration? — nil if loading failed for any reason
+```
+
+`try?` shines in fallback chains and best-effort operations: try the cache, fall back to the network; try parsing the user's saved preference, fall back to the default. Its danger is equally clear — it throws away diagnostic information, so using it where the reason matters turns debuggable failures into silent mysteries. A good rule of thumb: `try?` is for failures you genuinely do not care about, and if you find yourself logging inside a surrounding `if let` failure branch, you wanted `do`–`catch` instead. Note also the interaction with optionals: if the throwing function already returns an optional, `try?` flattens the result rather than producing a double optional, a small mercy that prevents a common source of confusion.
+
+At the opposite pole sits `try!`, which asserts that the call cannot fail and crashes the program if it does. This is the right tool for programmer-error situations: loading a resource that ships inside the app bundle, decoding a constant string literal you control, or compiling a regular expression pattern written in source. In those cases, failure means the program is broken, and crashing loudly during development beats limping along with a wrong value. But `try!` on anything influenced by user input, the network, or the file system is a latent crash report. The exclamation mark is a promise you make to the compiler; make sure the promise is about invariants you control, not about hopes you have.
+
+## rethrows: errors that only pass through
+
+Higher-order functions present a puzzle. Consider `map`: it takes a closure and applies it to every element. If the closure can throw, `map` must be able to throw; if the closure cannot, forcing every caller of `map` to write `try` would be absurd. Swift solves this with `rethrows`, a declaration meaning "this function throws only if the closure passed to it throws":
+
+```swift
+func transform<T>(_ values: [Int], using work: (Int) throws -> T) rethrows -> [T] {
+    var result: [T] = []
+    for value in values {
+        result.append(try work(value))
+    }
+    return result
+}
+
+let doubled = transform([1, 2, 3]) { $0 * 2 }          // no try needed
+let parsed = try transform(["1", "x"]) { try parse($0) } // try required
+```
+
+Inside a `rethrows` function, you may only throw errors that came from calling the throwing closure parameter — you cannot invent and throw your own errors, because the whole point is that the function's throwing behavior is inherited. The standard library uses `rethrows` pervasively: `map`, `filter`, `reduce`, `forEach`, `sorted(by:)`, and dozens of others are `rethrows`, which is why everyday Swift code does not drown in `try` keywords yet still propagates closure failures correctly. When you write your own higher-order functions, reaching for `rethrows` instead of plain `throws` is one of the clearest signals of idiomatic Swift API design, because it keeps the failure contract exactly as strong as the caller's own code requires and no stronger.
+
+## Typed throws: naming the failure
+
+Classic Swift's untyped `throws` has a real cost. A handler cannot know, from the signature, which errors to expect; exhaustive handling is impossible without a catch-all; and in performance- or size-sensitive contexts — embedded Swift, for instance — the existential box that carries an arbitrary `Error` may be unacceptable. Swift 6 addressed this with typed throws, proposed in SE-0413: a function can declare `throws(FileError)`, promising that the only errors it throws are `FileError` values.
+
+```swift
+func loadConfiguration(from path: String) throws(FileError) -> Configuration {
+    // only FileError can be thrown from here
+}
+
+do {
+    let config = try loadConfiguration(from: path)
+    apply(config)
+} catch {
+    // error is known to be FileError; switch exhaustively, no catch-all needed
+    switch error {
+    case .notFound(let path): recover(from: path)
+    case .permissionDenied(let path): requestAccess(to: path)
+    case .corrupted(let line, let reason): report(line: line, reason: reason)
+    case .diskFull: freeSpace()
+    }
+}
+```
+
+Typed throws integrates with the rest of the system in thoughtful ways. `throws(Never)` means the function cannot throw at all, which lets generic code express "throws if the closure throws" with full precision. Plain `throws` is exactly `throws(any Error)`. A function with a narrower error type can be used where a wider one is expected, and propagation inside a typed-throws function requires that errors from callees either match the declared type or be caught and converted. The feature is deliberately opt-in: most application code is well served by untyped throws and a catch-all, while libraries with a crisp, stable error domain — parsers, codecs, embedded drivers — gain exhaustive handling and the elimination of existential overhead. The design lesson generalizes: the more precisely a signature describes failure, the more the compiler can help callers respond to it, and typed throws lets you buy that precision exactly where it pays.
+
+## Throwing across concurrency: async throws
+
+Modern Swift code is asynchronous, and throwing composes with `async` so naturally that the combination `async throws` is one of the most common signatures in contemporary codebases. The semantics are exactly what you would hope: the function may suspend, may resume with a value, or may resume by throwing, and the caller writes `try await` — in that order — to acknowledge both possibilities.
+
+```swift
+func fetchProfile(id: String) async throws -> Profile {
+    let (data, response) = try await URLSession.shared.data(from: profileURL(id))
+    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        throw NetworkError.badStatus
+    }
+    return try JSONDecoder().decode(Profile.self, from: data)
+}
+```
+
+Two interactions deserve attention. The first is cancellation. When a task is cancelled, well-behaved asynchronous functions throw `CancellationError` at their next suspension point, and `Task.checkCancellation()` throws it explicitly. This makes cancellation just another error flowing through the same channel, which is elegant, but it creates a trap: a broad `catch` that swallows all errors will also swallow cancellation, leaving a task running that its owner believes is stopped. The idiom is to rethrow `CancellationError` explicitly, or to check `Task.isCancelled` in handlers, whenever a catch clause is broader than the errors it truly intends to recover from.
+
+The second interaction is with `Task` itself. A `Task { ... }` closure that throws produces a task whose `value` property is `async throws`; awaiting it rethrows whatever the closure threw. Structured concurrency extends the idea: a task group whose children throw will propagate the first error to the group's scope, cancelling siblings. In all of these designs, the throwing-function model scales without new concepts — failure remains a value on a checked channel, whether it crosses a function boundary, a suspension point, or a task boundary.
+
+## defer, cleanup, and resource safety
+
+Throwing raises an obvious question: when a function exits early via `throw`, what happens to cleanup code — closing files, releasing locks, restoring state? Swift's answer is `defer`, a block registered to run when the current scope exits, however it exits: normal return, `throw`, `break`, or `continue`.
+
+```swift
+func process(path: String) throws {
+    let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+    defer { try? handle.close() }
+    let data = try handle.readToEnd() ?? Data()
+    try validate(data)
+}
+```
+
+Because there is no stack unwinding beyond the current frame's scopes, `defer` is simple and predictable: deferred blocks run in reverse order of registration, each scope's defers run as that scope exits, and a `defer` block itself cannot throw (hence the `try?` on `close()` above — cleanup failures are usually unactionable, and the language forces you to acknowledge that explicitly). Pairing resource acquisition with an immediate `defer` is the idiomatic Swift pattern, and it is worth contrasting with the RAII destructors of C++ or the `finally` blocks of Java: Swift achieves the same safety with a mechanism that is lexically visible at the acquisition site and impossible to forget once the habit forms. The one caution is that `defer` runs at scope exit, not function exit, so a `defer` inside a loop body or a conditional branch fires earlier than newcomers sometimes expect — which is usually what you want, but worth knowing.
+
+## Result, Optional, and when not to throw
+
+Throwing functions are Swift's primary error mechanism, but they are not the only one, and mature code chooses deliberately among the alternatives. `Result<Success, Failure>` reifies the two-channel return as a first-class value you can store, pass around, and transform with `map` and `flatMap`. It predates widespread `async` adoption as the completion-handler currency, and it remains the right choice when failure must be treated as data: collecting per-item outcomes from a batch operation, caching a computation that may have failed, or bridging callback-based APIs. Converting between the worlds is trivial — `Result { try load() }` captures a throwing call, and `result.get()` throws the stored failure — so the choice is about where the failure needs to live, not about capability.
+
+Optionals answer a narrower question: is there a value or not, with no reason attached. Returning `nil` is right when absence is a normal, expected outcome — a dictionary lookup, a search that may find nothing — and wrong when the caller needs to know why. The dividing line is diagnostic value: if two different failures would prompt two different responses, throw; if every failure prompts the same response, an optional may be honest and simpler.
+
+Finally, some failures should not be errors at all. Violated programmer invariants — an index out of bounds, a switch case that "cannot happen," a nil implicitly unwrapped optional — are handled with `precondition`, `fatalError`, and `assert`, which crash rather than throw, because no caller can meaningfully recover from a bug in the program itself. Throwing is for recoverable, environmental failure: bad input, missing resources, unavailable services. Confusing the two categories produces either crash-prone code that treats user input as an invariant, or mushy code that treats bugs as weather. Keeping them distinct is one of the deepest habits Swift's design encourages.
+
+## What throwing costs at runtime
+
+A natural worry is performance: does marking functions `throws` slow down the happy path? In Swift, essentially no. Because errors travel through a dedicated return channel — on most platforms, an extra register or a hidden out-parameter in the calling convention — a throwing function that succeeds costs the same as a non-throwing one, apart from the caller checking whether the error channel is empty, a single predictable branch. There is no exception table to consult, no unwinding metadata to walk, no heap allocation unless an error is actually thrown and needs boxing into the `any Error` existential. Throwing itself is more expensive than returning — the error value is allocated and propagated frame by frame — but errors are supposed to be exceptional, and the design optimizes ruthlessly for the path where nothing goes wrong.
+
+This is also why Swift forbids throwing across certain boundaries and why typed throws matters for embedded and systems work: an untyped error is an existential, which implies runtime metadata and potentially allocation, while a typed error can travel in registers like any other value. For application code, the practical guidance is simple: never hesitate to use throwing functions for clarity out of performance anxiety, and never use throwing as ordinary control flow in a hot loop, where a `Result` or an optional check will serve better. The mechanism is priced exactly as it should be — free when unused, reasonable when needed, and visible always.
+
+## Bridging to NSError and the Objective-C world
+
+Swift does not live alone; it sits atop decades of Foundation and Objective-C frameworks, and throwing functions are the bridge. When Swift imports an Objective-C method whose last parameter is an `NSError **` out-parameter and whose return type signals failure, the importer automatically presents it as a throwing Swift function. That is why `Data(contentsOf:)`, `FileManager` operations, and countless other Foundation APIs throw even though their implementations predate Swift: the error channel was always there, and Swift's importer gives it first-class syntax. Errors thrown this way arrive as `NSError` values with a domain, a code, and a `userInfo` dictionary, and Swift provides typed wrappers for common domains — `CocoaError`, `URLError`, `POSIXError` — so handlers can pattern-match on meaningful cases instead of comparing integer codes.
+
+The bridge runs in the other direction as well. A Swift error thrown into Objective-C code is wrapped in an `NSError`, with the Swift type preserved inside so that if it travels back into Swift, the original value can be recovered. Customizing that wrapping is possible by conforming to `CustomNSError`, supplying a domain, code, and user info. Most application code never needs this, but library authors shipping mixed-language frameworks should know the mechanism exists, because error identity across the bridge is one of those details that is invisible until the day it is not.
+
+## Designing error types that scale
+
+The mechanics of throwing are easy; the design of what to throw is where codebases succeed or rot. A few principles, distilled from large Swift projects, are worth adopting early.
+
+**Model the domain, not the implementation.** An error enum should describe failures in the vocabulary of the layer that throws it. A networking layer throws `NetworkError.timedOut`, not the raw `URLError` it received; a repository layer throws `RepositoryError.notFound`, not the `DecodingError` from three layers down. Translating errors at layer boundaries — catching the lower error, wrapping it as an associated value or mapping it to a domain case — keeps each layer's contract stable when implementations change, and it is the single most valuable habit in Swift error design. The associated value can carry the underlying error for logging, so no diagnostic information is lost; it simply stops being part of the public contract.
+
+**Attach context, not prose.** Associated values should be structured data — paths, identifiers, status codes, line numbers — rather than pre-formatted message strings. Handlers can then decide how to present the failure: log it, localize it, retry based on it, or ignore parts of it. The moment an error case carries only a `String` message, every consumer is reduced to showing that string or parsing it, and both are dead ends. `LocalizedError` conformance is the place for human-readable text, generated from the structured values at presentation time.
+
+**Keep the case list honest and small.** Every case is a promise that some handler might care about this distinction. An enum with thirty cases, twenty-eight of which every handler treats identically, is noise that makes exhaustive switches painful. Conversely, collapsing genuinely different failures into one `case failed` forces handlers to guess. The right granularity is the granularity of distinct responses: if two failures would always be handled the same way by every plausible caller, they are one case with different associated values.
+
+**Make errors `Sendable` and `Equatable` where possible.** In concurrent code, errors cross task boundaries constantly, and a non-`Sendable` error type will fight the compiler at exactly the moments you least want friction. `Equatable` conformance pays off in tests, where asserting the exact error thrown is far stronger than asserting that something threw. Both are usually free for enums with simple associated values.
+
+## Testing throwing code
+
+Throwing functions are pleasantly testable because failure is a value you can assert on. XCTest provides `XCTAssertThrowsError`, which runs an expression and hands the thrown error to a closure for inspection, and its sibling `XCTAssertNoThrow` for the happy path. Swift Testing, the newer framework, expresses the same ideas with `#expect(throws:)`:
+
+```swift
+@Test func missingFileThrowsNotFound() {
+    #expect(throws: FileError.notFound(path: "nope.json")) {
+        try loadConfiguration(from: "nope.json")
+    }
+}
+```
+
+The deeper testing guidance mirrors the design guidance: test that each error case is thrown under the conditions that should produce it, test that handlers recover correctly, and resist the temptation to test only that "an error is thrown." Because error cases are part of your API contract, they deserve the same coverage as return values — a refactoring that silently changes which error a failure produces is a breaking change, and only precise assertions will catch it.
+
+## Common pitfalls
+
+A handful of mistakes recur in Swift codebases, and naming them is the fastest way to avoid them. The first is the empty catch: `catch {}` or `catch { print(error) }` in production code, which converts a recoverable, diagnosable failure into silent data loss. If a failure truly does not matter, `try?` says so honestly; if it might matter, handle it or propagate it. The second is catching too broadly and swallowing cancellation, discussed earlier — in async code, a bare `catch` that does not rethrow `CancellationError` is a bug waiting for a stuck spinner to reveal it. The third is `try!` creep, where a force-try justified for a bundled resource gets copied to a user-supplied file. The fourth is throwing strings or generic errors — `throw NSError(domain: "app", code: 1)` — which defeats pattern matching and forces handlers into string comparisons. The fifth is forgetting that `defer` cannot throw and quietly dropping cleanup errors that actually matter, such as a failed write flush; when cleanup failure is meaningful, structure the code so the throwing cleanup is explicit rather than deferred. Finally, there is the architectural pitfall of letting low-level errors leak through every layer untranslated, so that a view controller ends up pattern-matching on `DecodingError` — a sign that layer boundaries exist on paper but not in the error design.
+
+| Mechanism | Failure is | Caller must | Best for |
+| --- | --- | --- | --- |
+| `throws` + `do`–`catch` | An `Error` value on a checked channel | Write `try`; handle or propagate | Recoverable failures with distinct responses |
+| Typed `throws(E)` | A specific error type, exhaustively matchable | Write `try`; handle every case | Libraries with a crisp error domain; embedded code |
+| `try?` | Converted to `nil`, reason discarded | Nothing | Best-effort operations and fallback chains |
+| `try!` | A crash if it happens | Promise it cannot fail | Bundled resources and programmer invariants |
+| `Result` | A first-class value | Inspect the value | Storing, batching, or transforming outcomes |
+| `Optional` | Absence, no reason | Unwrap | Expected absence, like a failed lookup |
+| `precondition` / `fatalError` | A crash, by design | Fix the bug | Violated programmer invariants |
+
+## Frequently asked questions
+
+### What is the difference between `throws` and `rethrows`?
+
+A function declared `throws` may throw errors of its own invention, and every caller must write `try`. A function declared `rethrows` throws only if a throwing closure passed to it throws, so callers passing a non-throwing closure need no `try` at all. The standard library's higher-order functions like `map` and `filter` are `rethrows`, which keeps everyday code clean while still propagating closure failures. Inside a `rethrows` function, you may only rethrow errors that came from the closure parameter; you cannot throw new errors of your own.
+
+### Does Swift have exceptions like Java or C++?
+
+No. Swift errors look superficially like exceptions because of the `throw` and `catch` keywords, but the mechanism is entirely different: there is no stack unwinding, no exception tables, and no way for an error to pass through a function that did not declare `throws`. A thrown error is a value returned through a dedicated channel, propagated one frame at a time through functions that explicitly admitted the possibility. The practical consequences are that the happy path costs essentially nothing, every potential failure point is marked with `try` in the source, and control flow is far easier to audit than in exception-based languages.
+
+### When should I use `try?` instead of `do`–`catch`?
+
+Use `try?` when the reason for failure genuinely does not matter and the natural response is simply the absence of a value — reading a cache that may not exist, parsing an optional preference, attempting an optimization that can be skipped. Use `do`–`catch` whenever different failures deserve different responses, whenever you need to log or present the reason, and whenever silently continuing could hide a real problem. A useful test: if you would want to know about this failure while debugging a user report, do not discard it with `try?`.
+
+### What are typed throws, and should I use them?
+
+Typed throws, introduced in Swift 6, let a function declare exactly which error type it throws, as in `throws(FileError)`, instead of the classic untyped `throws` that permits any `Error`. Callers can then handle errors exhaustively without a catch-all, and the error value avoids existential boxing, which matters in embedded and performance-sensitive code. They are most valuable in libraries with a stable, well-defined error domain. For typical application code, where errors from many layers mix and a catch-all handler is appropriate, plain `throws` remains simpler and is still the default choice.
+
+### How do throwing functions work with `async` and cancellation?
+
+An `async throws` function may suspend and later resume either with a value or by throwing, and callers acknowledge both with `try await`. Cancellation is delivered through the same channel: when a task is cancelled, well-behaved asynchronous functions throw `CancellationError` at suspension points, and `Task.checkCancellation()` throws it explicitly. The important habit is to avoid swallowing `CancellationError` in broad catch clauses — rethrow it or check `Task.isCancelled` — so that cancelled work actually stops instead of continuing unnoticed.
+
+### Can initializers and properties throw?
+
+Yes. Initializers can be declared `init(...) throws`, which is preferred over the older failable `init?` when the caller deserves to know why construction failed. Computed properties can declare a throwing getter, and subscripts can throw as well. In every case the rules are the same as for functions: the declaration advertises the possibility of failure, and every use site must write `try`, handle the error, convert it with `try?`, or propagate it from a throwing context.
+
+## Conclusion
+
+Swift throwing functions embody a considered philosophy of failure: errors are values, failure is part of the signature, every call site confesses with `try`, and no error can travel through code that did not agree to carry it. The mechanics — `Error` conformance, enum modeling, `throw` and propagation, `do`–`catch` pattern matching, `try?` and `try!`, `rethrows` for higher-order functions, typed throws for precise contracts, `async throws` for concurrent code, and `defer` for cleanup — form a coherent system in which each piece covers a distinct need without overlapping the others. The craft lies less in the syntax than in the design: modeling errors in the vocabulary of each layer, attaching structured context, translating failures at boundaries, and reserving crashes for bugs and throws for the world's genuine unpredictability. Code written this way does not merely handle failure; it documents, in the type system itself, exactly where failure can occur and who is responsible for it. That is why, in a well-built Swift codebase, you can understand the failure behavior of a whole subsystem by reading signatures — and why throwing functions, far from being boilerplate, are one of the language's most expressive features.
+
+## Free tools from MeridianParagon
+
+These free tools from MeridianParagon are handy companions when you are writing and polishing Swift and other code:
+
+- [Code Beautifier](https://meridianparagon.com/code-beautifier) — format and tidy source code in your browser.
+- [JSON to Code](https://meridianparagon.com/json-to-code) — turn JSON payloads into typed model code, including Swift structs.
+- [Regex Tester](https://meridianparagon.com/regex-tester) — build and test regular expressions against sample text.
+- [SQL Formatter](https://meridianparagon.com/sql-formatter) — clean up and indent SQL queries for readability.
+- [SHA Hash Generator](https://meridianparagon.com/sha-hash-generator) — compute SHA hashes of text instantly.

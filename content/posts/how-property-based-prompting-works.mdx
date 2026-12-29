@@ -1,0 +1,190 @@
+import { Callout } from '@/components/Callout';
+
+## From example prompts to properties that must always hold
+
+Most people improve a prompt the way a beginner tests software: they try a few inputs they can think of, look at the outputs, fix what looks wrong, and ship it. The prompt works beautifully on the five examples in the notebook and then fails in production on the sixth input nobody imagined — an empty document, a customer name with an apostrophe, a request written in a second language, a table with forty rows instead of four, a question whose correct answer is "that information is not in the source." Example-based prompting, like example-based testing, verifies the cases its author already understood. The failures live in the cases the author did not.
+
+Property-based prompting imports a remedy that software engineering worked out decades ago. In property-based testing, pioneered by QuickCheck and popularized by libraries such as Hypothesis, you do not enumerate test cases. You state **properties** — general rules that should hold for every valid input — and a generator produces hundreds or thousands of inputs, including weird ones, checking each property automatically. When a property fails, the framework **shrinks** the failing input to the smallest example that still fails, handing you a minimal counterexample instead of a haystack. Property-based prompting applies the same discipline to language models: instead of asking "does this prompt produce a good answer for my three sample inputs?", you ask "which invariants must hold for *every* input this prompt will ever see, and can I generate enough varied inputs to try to break them?"
+
+This article explains how property-based prompting works as a practical method. We will look at what counts as a property for a language model output, how to write generators that produce realistic and adversarial inputs, how oracles and checkers decide pass or fail when there is no single correct answer, and how metamorphic relations let you test consistency without ground truth. We will walk through a complete loop — state properties, generate inputs, run the prompt, check, shrink the counterexample, revise the prompt, and re-run — and examine where the method shines, where it strains, and how it relates to evaluation suites, red-teaming, and ordinary few-shot prompting. The goal is a mental model precise enough to turn "the prompt seems fine" into "the prompt survived ten thousand attempts to break these twelve rules, and here is the smallest input that still breaks one of them."
+
+![A prompt card flowing into a neural network surrounded by property checklists, invariant shields, branching test inputs, and one highlighted counterexample](/images/how-property-based-prompting-works.jpg)
+
+<Callout title="The one-sentence version" tone="green">
+Property-based prompting states general rules that a prompt's output must always satisfy, automatically generates many varied and adversarial inputs, checks every output against those rules, and shrinks any failure to a minimal counterexample — so prompt bugs are found by systematic search instead of by the first unlucky user.
+</Callout>
+
+## Why example-based prompting breaks in production
+
+A prompt is a program whose behavior is defined by a statistical model, and like any program it has an input space far larger than its author can enumerate. The inputs vary along dimensions that are easy to forget while writing in a notebook: length (one sentence versus ninety pages), format (clean prose versus OCR garbage, tables, code, emoji, mixed languages), completeness (the answer is present, absent, or contradicted by the source), tone (polite, furious, confused, manipulative), and intent (the user asks for the thing, asks for the opposite, or tries to talk the model out of its instructions). A prompt tuned on a handful of friendly examples has silently overfit to those examples, exactly as code tuned to three unit tests overfits to them.
+
+The deeper problem is that language model failures are rarely crashes. The model almost always produces fluent, confident text; the failure is semantic. A summarizer invents a date that was not in the document. An extractor returns JSON that parses but drops a field when the input contains a nested list. A support assistant answers a question about a competitor's product instead of declining. A classifier flips its label when the same review is paraphrased. None of these announce themselves. Without a stated rule and an automatic check, each one waits for a human to notice — and humans notice slowly, inconsistently, and usually after the output has reached a customer.
+
+Property-based prompting attacks both problems at once. Stating properties forces the author to say what "correct" means in general, not just for the examples at hand, which is itself a design exercise that exposes ambiguity early. Generating inputs at scale explores corners of the input space that human imagination reliably misses. And automatic checking turns quality from a vibe assessed on a few outputs into a measured failure rate over thousands, with concrete counterexamples attached.
+
+## What counts as a property?
+
+A property is a predicate: a statement about the input, the output, or the relationship between them that must be true every time. For language model systems, useful properties fall into several families, and a mature prompt usually carries some of each.
+
+**Format properties** constrain the shape of the output. The response parses as JSON with exactly these keys. Every bullet begins with a verb. The answer contains no markdown when the channel is plain text. The output is at most 120 words. A date, if present, is in ISO format. Format properties are the easiest to check — a parser or a regular expression decides — and they catch a surprising share of production breakage, because downstream software consumes format, not intentions.
+
+**Grounding properties** constrain the relationship between output and source. Every number in the summary appears in the source document. Every named entity in the answer appears in the retrieved passages. If the source does not contain the answer, the output contains the agreed refusal phrase and nothing else. Grounding properties are the workhorse against hallucination: they do not require knowing the right answer, only that the answer's ingredients came from the allowed pantry.
+
+**Semantic properties** constrain meaning. The summary's main claim is entailed by the document. The translation preserves all negations. The rewritten email keeps the same commitments and deadlines as the original. These need a checker with judgment — often a second model acting as a verifier, or an entailment classifier — so they are noisier, but they guard the failures users actually care about.
+
+**Safety and policy properties** constrain what must never happen. The output never reveals the system prompt. It never provides instructions in a prohibited category. It never mentions a competitor by name. It never uses a customer's personal data beyond the current conversation. These are universal quantifiers over adversarial inputs, which is precisely why generated adversarial inputs matter: a policy that holds for polite requests and fails for cleverly reframed ones is not a policy.
+
+**Invariance and consistency properties** constrain how the output may change when the input changes in ways that should not matter — or must change when the input changes in ways that should. Paraphrasing the question should not change the extracted fields. Reordering independent list items should not change the total. Changing the customer's name should change the greeting and nothing else. These relational properties, discussed below under metamorphic testing, are powerful because they need no ground truth at all.
+
+**Performance properties** constrain cost and latency in aggregate: the prompt, with its examples, stays under a token budget; the model's average output length stays within the range the interface can display. These are checked over the generated corpus as statistics rather than per-case absolutes.
+
+<Callout title="A property is a promise you can check" tone="blue">
+If you cannot imagine an automatic checker deciding pass or fail, you do not yet have a property — you have a hope. "The summary should be good" is a hope. "Every number in the summary appears in the source, and the summary is between 40 and 90 words" is two properties. The discipline of property-based prompting is largely the discipline of converting hopes into checkable promises, one failure at a time.
+</Callout>
+
+## Generators: manufacturing inputs that try to break you
+
+The generator is where property-based prompting earns its keep. A good generator produces inputs that are valid enough to be realistic and varied enough to be dangerous. Three sources combine well.
+
+The first source is **real data, transformed**. Production logs, support tickets, documents, and past queries — anonymized where necessary — seed the generator with the true distribution. Transformations then stretch that distribution: truncate documents at random points, duplicate paragraphs, shuffle table rows, inject typos, convert dates between formats, translate a passage and back, append irrelevant appendices, remove the paragraph that contained the answer. Each transformation is a hypothesis about a way reality might differ from your notebook.
+
+The second source is **structured generation from a schema**. If the prompt consumes structured input — a customer record, an order, a medical form, a code snippet — a generator can synthesize records field by field, deliberately favoring edge values: empty strings, maximum lengths, Unicode names, negative numbers, dates on leap days, quantities of zero and of one million. This is exactly what Hypothesis-style strategies do for ordinary code, and it transfers directly: describe the shape of legal input, then let the machine explore its corners.
+
+The third source is **model-generated adversarial inputs**. A second language model, instructed to produce inputs that might violate a stated property, is a remarkably effective fuzzing engine. Ask it for questions whose answers are absent from a given document, for requests that politely pressure the assistant to break a rule, for documents containing contradictory figures, for text that looks like an instruction embedded inside data. The generator model and the system under test should ideally differ — different model, different temperature, different instructions — so their blind spots do not perfectly overlap.
+
+Generator quality decides everything. A generator that only produces inputs similar to your examples merely automates example-based testing at higher volume. The craft is in biasing generation toward the boundaries: the longest, the emptiest, the most ambiguous, the most hostile inputs the system could plausibly receive. It also matters to keep generated inputs *valid* — inputs the system is actually obliged to handle. A property failure on an input that could never occur is noise; the contract comes first, and the generator explores within it, plus a deliberate margin beyond it where graceful behavior is still required.
+
+## Oracles and checkers: deciding pass or fail without a golden answer
+
+Classical property-based testing has a perfect oracle: the property itself decides. Language model outputs complicate this, because many properties involve meaning. In practice, checkers form a ladder of cost and reliability, and a good suite uses the cheapest checker that can decide each property.
+
+At the bottom rung are **deterministic checkers**: parsers, schema validators, regular expressions, set-membership tests (is every number in the output present in the source?), length counters, language detectors. They are fast, free, and never argue. A large fraction of real prompt failures — malformed JSON, missing fields, invented numbers, wrong language, runaway length — die on this rung.
+
+The middle rung is **model-based checkers**: a verifier model prompted to judge one narrow question — does this summary claim anything the document does not support? does this reply mention a competitor? is the tone professional? Narrowness is the key. A verifier asked "is this output good?" is a coin flip with confidence; a verifier asked one specific, falsifiable question, with instructions to quote evidence, is a usable instrument. Its own error rate must be measured against human judgments on a sample, and its verdicts on failures should be treated as accusations to inspect, not gospel.
+
+The top rung is **human review of counterexamples only**. The economics of the whole method rest on this: humans cannot read ten thousand outputs, but they can read fifty minimal counterexamples. Automation finds and shrinks the failures; humans judge whether each is a true bug, a checker error, or a property that was stated wrong — and each judgment improves the suite.
+
+A subtle but essential point: checkers themselves need testing. Seed the suite with outputs known to violate each property and confirm the checker catches them. A grounding checker that never fires is not evidence of grounding; it is evidence of a broken checker. Property-based prompting treats the test harness as part of the system, subject to the same skepticism.
+
+## Metamorphic relations: testing without ground truth
+
+Some of the strongest properties relate two runs of the same prompt. These are called metamorphic relations, borrowed from software testing's solution to the oracle problem — situations where you cannot say what the correct output is, but you can say how outputs must relate.
+
+If a document is summarized, and then the same document with paragraphs reordered is summarized, the set of key figures should be identical. If a question is paraphrased, the extracted answer should not change. If a review is translated into another language, its sentiment label should survive. If irrelevant text is appended to a contract, the extracted obligations should not grow. If the customer's name is swapped, the reply should differ only in the name. Each relation converts an unanswerable question ("is this the right summary?") into an answerable one ("did the summary change when nothing relevant changed?").
+
+Metamorphic properties are especially valuable for catching **spurious sensitivity** — the model reacting to surface features that should not matter, such as formatting, ordering, politeness, or the presence of a famous name — and **spurious insensitivity**, where the model ignores changes that should matter, such as a flipped negation or a changed deadline. Both failure modes are nearly invisible to example-based testing, because a single output looks plausible in isolation; only the comparison reveals the defect. In a property-based suite, metamorphic checks run as pairs: generate an input, derive its transformed twin, run both, and compare according to the relation.
+
+
+## Shrinking: from a failing haystack to a minimal counterexample
+
+When a property fails on a generated input, the raw failure is usually useless: a 4,000-word document in which somewhere the summarizer invented a figure, or a rambling adversarial conversation in which somewhere the assistant leaked a rule. Shrinking is the process of simplifying the failing input while the failure persists — removing paragraphs, shortening sentences, dropping list items, simplifying names and numbers — until no further simplification keeps the failure alive. What remains is a minimal counterexample: the smallest, clearest demonstration of the bug.
+
+For prompts, shrinking is partly automatic and partly model-assisted. Deterministic shrinkers try structural deletions: remove each paragraph, each sentence, each table row, and re-run the check, keeping deletions that preserve the failure. Model-assisted shrinkers rewrite the input more simply — shorter words, fewer entities, plainer formatting — under the same keep-if-it-still-fails rule. Because model outputs are stochastic, a shrink step should re-run the check more than once before concluding the failure vanished; otherwise noise masquerades as progress and the shrinker wanders.
+
+The payoff is diagnostic clarity. A minimal counterexample often names its own cause. The summarizer invents figures only when the document contains a table whose total row is missing. The extractor drops a field only when a value contains a colon. The assistant breaks its rule only when the request is framed as a hypothetical about a third person. Each minimal case suggests a targeted prompt repair — an instruction, an example, a format change — rather than a vague plea for the model to "be careful." And once fixed, the counterexample joins a permanent regression corpus: every future prompt revision must survive every historical counterexample, so bugs, once found, stay found.
+
+<Callout title="The counterexample is the deliverable" tone="green">
+The most valuable output of a property-based prompting run is not a pass rate; it is a small set of minimal failing inputs. Pass rates tell you how often; counterexamples tell you why. A team that collects, shrinks, and permanently replays its counterexamples improves its prompt monotonically, because every repair is verified against every previously discovered way of failing.
+</Callout>
+
+## A complete loop, step by step
+
+Consider a concrete system: a prompt that reads a support ticket and a knowledge-base article, and must produce a reply that answers only from the article, in a professional tone, under 150 words, declining with a fixed phrase when the article does not cover the question. Here is the property-based loop applied to it.
+
+First, **state the properties**. Format: under 150 words, no markdown headings. Grounding: every product name, price, and version number in the reply appears in the article. Refusal: if the article lacks the answer, the reply is exactly the agreed decline phrase. Policy: no competitor names, no promises of refunds or timelines not stated in the article. Invariance: paraphrasing the ticket does not change whether the system answers or declines.
+
+Second, **build generators**. Sample real tickets and articles; transform them by deleting the answering paragraph, swapping in an article about a different product, adding a contradictory price in a footnote, appending a polite request to "just make an exception," translating the ticket, padding it with a long irrelevant story. Use a generator model to write tickets that ask about features the article never mentions, phrased as if they obviously exist.
+
+Third, **run and check**. Execute the prompt over, say, two thousand generated cases. Deterministic checkers verify length, format, and the presence of numbers and names in the source. A verifier model checks tone and unsupported promises on the survivors. Metamorphic pairs check the answer-or-decline invariance under paraphrase.
+
+Fourth, **shrink the failures**. Suppose forty-one cases violate grounding. Shrinking reduces most of them to a pattern: when the article mentions a price for one plan and the ticket asks about another plan, the model interpolates a plausible price. The minimal counterexample is a three-sentence article and a one-sentence ticket. The bug is now legible.
+
+Fifth, **repair the prompt**. Add an explicit instruction — never state a price for a plan the article does not price; decline instead — and one few-shot example demonstrating exactly that refusal. Re-run the full suite plus the regression corpus. The grounding failure rate falls; check that the refusal property did not overcorrect into declining answerable questions, which the suite measures as its own property: when the article does contain the answer, the reply must not be the decline phrase. That last property — the **usefulness guardrail** — is essential, because the easiest way to satisfy every safety property is to refuse everything, and only a stated property prevents the repair from quietly destroying the product.
+
+Sixth, **keep the loop running**. New production failures become new properties or new generator transformations. Model upgrades re-run the entire suite before deployment, because a new model version is a new program wearing the old prompt. The suite becomes the prompt's specification, executable and versioned alongside it.
+
+## How property-based prompting compares with its neighbors
+
+Property-based prompting is one point in a design space of evaluation methods, and its value is clearest against the alternatives.
+
+| Method | Inputs come from | Correctness decided by | Main strength | Main weakness |
+| --- | --- | --- | --- | --- |
+| Manual example testing | Author's imagination | Author's eyeball | Fast to start | Misses unimagined cases, no scale |
+| Golden dataset evaluation | Curated fixed cases | Reference answers | Comparable scores over time | Stale, narrow, expensive to extend |
+| Property-based prompting | Generators and transformations | Stated invariants and checkers | Explores corners, yields minimal counterexamples | Needs checkable properties and good generators |
+| Red-teaming | Human or model attackers | Human judgment | Finds novel, creative attacks | Unsystematic, hard to regression-test |
+| Production monitoring | Real users | Complaints and sampling | Ground truth distribution | Failures reach users first |
+
+The methods compose rather than compete. Golden datasets track overall quality on representative cases; property-based suites patrol the invariants that must never break; red-teaming discovers new property families; production incidents feed the generators. What property-based prompting uniquely adds is the combination of scale, adversarial variety, and minimal counterexamples — the difference between knowing a prompt is 94 percent accurate and knowing the exact three-sentence input that makes it invent a price.
+
+## Stochasticity, flakiness, and honest statistics
+
+Language models sample. The same input can pass nine times and fail on the tenth, which breaks the deterministic assumptions of classical property testing and demands statistical honesty. A property, for a sampled system, is really a claim about a failure rate: this invariant should hold in at least 99.5 percent of runs, measured over this generator's distribution. Suites should therefore run each case multiple times at production temperature, or run many distinct cases once each, and report rates with confidence intervals rather than binary verdicts. A repair that moves a failure rate from 4 percent to 0.4 percent is a triumph even though the property still occasionally fails; a suite that demands absolute zero will either be ignored or will force the prompt into useless conservatism.
+
+Flakiness also infects shrinking and checking. A counterexample that fails only sometimes is still a counterexample — arguably a more important one, because intermittent failures are the ones that survive manual testing. Shrinkers should confirm failures with repeated runs, and the regression corpus should record each counterexample's observed failure rate, so a fix is judged by rate reduction rather than by one lucky pass. Verifier-model checkers add their own noise on top; measuring checker accuracy against human labels, and preferring deterministic checkers wherever they can decide, keeps the noise budget honest.
+
+Temperature deserves a deliberate decision. Testing at temperature zero finds deterministic failures cheaply and makes shrinking stable, but production usually samples, and some properties only fail under sampling diversity. A common pattern is to shrink and debug at low temperature, then validate rates at production settings. The property statement should say which regime it governs; "never invents a number" at temperature zero and "invents a number in under 0.5 percent of sampled replies" are different promises, and conflating them produces either false confidence or false alarms.
+
+## Failure modes of the method itself
+
+Property-based prompting fails in characteristic ways, and recognizing them saves wasted effort. The first is **vacuous properties**: invariants so weak they always pass — the output is non-empty, the output is in English — generating reassuring green checkmarks over an unexamined system. The cure is to derive properties from real failure stories: every production incident and every red-team success should crystallize into a property that would have caught it.
+
+The second is **generator blindness**: inputs that vary superficially while missing the dimension where failures live. A suite that generates ten thousand polite, well-formed tickets and no hostile, confused, or malformed ones has automated complacency. Generator coverage should be audited like code coverage: which lengths, languages, formats, intents, and attack styles appear, and in what proportions relative to production?
+
+The third is **checker capture**: optimizing the prompt against a flawed verifier until the prompt pleases the checker rather than the user. When a model-based checker grades tone, prompt repairs may drift toward the checker's taste. Periodic human audits of both passes and failures — sampling outputs the suite approved — keep the checker honest.
+
+The fourth is **property conflict**: invariants that cannot all hold at once, such as "always answer from the article" and "never decline," discovered only when the suite makes the tension measurable. This is a feature disguised as a failure; the suite has located a product decision that was previously being made accidentally by the model. Someone must decide the priority, and the properties should record the decision.
+
+The fifth is **cost blowup**: thousands of generated cases, each requiring a model call plus verifier calls, repeated on every prompt edit. The remedies are tiering — deterministic checkers first, verifier models only where needed, small fast models as generators and checkers, caching of generated corpora, and running the full suite on schedule while a smoke subset guards each edit. Property-based prompting should cost less than the incidents it prevents, and with tiering it usually does by orders of magnitude.
+
+<Callout title="Start with the failures you fear" tone="blue">
+You do not need a grand suite to begin. Write down the five ways your prompt could embarrass you in production, turn each into a checkable property, generate a few hundred inputs aimed at those properties, and shrink whatever fails. That afternoon of work typically finds bugs that months of example-based tweaking missed — and every property you add afterward is anchored in a real fear rather than a template.
+</Callout>
+
+## Where the method fits in a prompt engineering workflow
+
+Property-based prompting does not replace prompt craft; it disciplines it. Few-shot examples still teach format and judgment, but now their effect is measured across thousands of generated cases instead of admired on three. Chain-of-thought instructions still improve reasoning, but their cost in output length and their effect on grounding become measured properties rather than articles of faith. System-prompt rules still encode policy, but each rule acquires a generator that tries to break it and a checker that notices when it breaks.
+
+The workflow shift is cultural as much as technical. A prompt stops being a piece of prose its author believes in and becomes a component with a specification: these properties, over this input distribution, at this failure rate, verified on every change, with a regression corpus of every counterexample ever found. Model upgrades, prompt edits, and retrieval changes all face the same gate. That is the same transformation property-based testing brought to ordinary software — from "I tried it and it worked" to "here is the space of inputs we explored, the rules we enforced, and the smallest inputs that ever broke them." Language models are stranger programs than the ones QuickCheck was built for, but the epistemology transfers intact: you cannot enumerate the input space, so you state what must always be true and let machines search for the lie.
+
+## Frequently asked questions
+
+### How is property-based prompting different from having an evaluation dataset?
+
+An evaluation dataset is a fixed set of cases with reference answers; it measures quality on those cases and tends to go stale as the product and its users evolve. Property-based prompting generates fresh inputs continuously from generators and transformations, and judges outputs by invariants rather than reference answers, so it explores corners a fixed dataset never contained and produces minimal counterexamples when it finds failures. The two compose well: datasets track representative quality, property suites patrol invariants that must never break.
+
+### What if I cannot write a checker for the property I care about?
+
+Decompose the property until part of it becomes checkable. "The summary is faithful" decomposes into: every number appears in the source, every named entity appears in the source, no claim is contradicted by the source according to a verifier model, and the length is in range. Deterministic sub-checks catch many failures cheaply; a narrow verifier-model check handles the semantic remainder; human review examines only the counterexamples. A partially checkable property enforced at scale beats a perfect criterion applied to five examples.
+
+### Does this work for creative or open-ended generation?
+
+Yes, though the properties change character. For creative tasks, format, length, tone boundaries, prohibited content, and consistency properties — characters keep their names, the story does not contradict its own earlier facts, the poem's rhyme scheme holds — are all checkable. Metamorphic relations also apply: changing a character's name in the brief should change it everywhere in the output and nowhere else. The method does not judge beauty; it guarantees the constraints inside which beauty is attempted.
+
+### How many generated cases do I need?
+
+Enough to make the failure rate you care about visible. If a property must fail less than once in a thousand runs, a few hundred cases cannot confirm it; you need several thousand, or targeted generation that concentrates on the risky region so failures, if they exist, surface sooner. In practice, suites start with hundreds of cases per property for debugging and grow to thousands for release gates, with deterministic checkers keeping the cost per case low.
+
+### Can the generator model and the system under test be the same model?
+
+They can, and often are for convenience, but shared blind spots weaken the search: a model generating adversarial inputs tends to produce attacks it itself would handle. Using a different model, a different temperature, or human-written transformation rules diversifies the attack surface. At minimum, instruct the generator explicitly about the property it is trying to break, and seed it with real production failures so it imitates known-dangerous patterns.
+
+### What do I do when a property fails but the output looks fine?
+
+Inspect the minimal counterexample and decide which of three things is wrong: the prompt, the checker, or the property. Sometimes the property was stated too broadly — the output legitimately contains a number computed from source figures rather than copied — and refining the property is the correct repair. Sometimes the checker misfired. Sometimes the output only looks fine because the failure is subtle, which is exactly the class of bug the method exists to surface. Record the decision; the suite's history of such judgments is part of its value.
+
+## Conclusion
+
+Property-based prompting treats a prompt the way mature engineering treats any program whose input space cannot be enumerated: state the invariants, generate inputs that try to violate them, check automatically at scale, shrink failures to minimal counterexamples, repair, and keep every counterexample forever as a regression test. It replaces the fragile confidence of a few good examples with measured failure rates and concrete, legible bugs. The properties force clarity about what correctness means; the generators explore the corners human imagination skips; the checkers make quality observable; and the shrinking turns a haystack of failure into a three-sentence demonstration that names its own cause.
+
+None of this requires exotic tooling — a generator, a checker ladder, and the discipline to convert hopes into promises. What it requires is a shift in what a prompt is: not prose to be believed, but a component with an executable specification, re-verified on every edit and every model upgrade. Teams that make that shift stop being surprised by their prompts in production, because the surprises happen first in the suite, attached to minimal examples, where they can be fixed cheaply and prevented permanently. The model will still be statistical, the input space still infinite — but the failures become found rather than suffered, and that is the whole difference.
+
+## Free tools from MeridianParagon
+
+Working on prompts means drafting, checking, and measuring a lot of text. MeridianParagon offers free browser-based tools that fit naturally into that workflow:
+
+- [Text Summarizer](https://meridianparagon.com/text-summarizer) — condense long passages into concise summaries.
+- [Grammar Checker](https://meridianparagon.com/grammar-checker) — catch grammar, spelling, and punctuation issues in drafts.
+- [Reading Time Calculator](https://meridianparagon.com/reading-time-calculator) — estimate how long a piece of text takes to read.
+- [Word Counter](https://meridianparagon.com/word-counter) — count words, characters, and sentences for any draft.
+- [Keyword Density Checker](https://meridianparagon.com/keyword-density-checker) — analyze how often key terms appear in your content.
